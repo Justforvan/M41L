@@ -74,9 +74,8 @@ impl ReadPool {
             });
         }
 
-        let _permit = self
-            .semaphore
-            .acquire()
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
             .await
             .map_err(|_| CoreError::Runtime {
                 op,
@@ -105,22 +104,24 @@ impl ReadPool {
 
         let pool_conns = Arc::clone(&self.conns);
         let pool_closed = Arc::clone(&self.closed);
-        let join_res = tokio::task::spawn_blocking(move || {
+        let query_res = tokio::task::spawn_blocking(move || {
+            // Keep semaphore permit inside blocking work so dropped futures cannot release drain_and_close early.
+            let _permit = permit;
             let result = f(&conn);
-            (conn, result)
+            if !pool_closed.load(Ordering::Acquire)
+                && let Ok(mut guard) = pool_conns.lock()
+            {
+                guard.push(conn);
+            } else {
+                drop(conn);
+            }
+            result
         })
         .await
         .map_err(|_| CoreError::Runtime {
             op,
             reason: "read_task_panicked",
         })?;
-
-        let (conn, query_res) = join_res;
-        if !pool_closed.load(Ordering::Acquire)
-            && let Ok(mut guard) = pool_conns.lock()
-        {
-            guard.push(conn);
-        }
 
         query_res.map_err(|err| CoreError::from_rusqlite(op, &err))
     }
@@ -284,9 +285,20 @@ fn prepare_pre_migration_backup(db_path: &PathBuf, bak_path: &PathBuf) -> Result
             });
         }
         drop(conn);
-        fs::copy(db_path, bak_path).map_err(|_| CoreError::Storage {
-            op: "backup_pre_migration",
-            kind: StorageErrorKind::BackupFailed,
+        let tmp_bak = bak_path.with_extension("bak.tmp");
+        if fs::copy(db_path, &tmp_bak).is_err() {
+            let _ = fs::remove_file(&tmp_bak);
+            return Err(CoreError::Storage {
+                op: "backup_pre_migration",
+                kind: StorageErrorKind::BackupFailed,
+            });
+        }
+        fs::rename(&tmp_bak, bak_path).map_err(|_| {
+            let _ = fs::remove_file(&tmp_bak);
+            CoreError::Storage {
+                op: "backup_pre_migration",
+                kind: StorageErrorKind::BackupFailed,
+            }
         })?;
     }
     Ok(())
@@ -1013,6 +1025,130 @@ mod tests {
             }
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_inflight_and_cancelled_reads_before_wal_truncate() {
+        let (root, paths) = temp_paths("inflight-drain");
+        let store = SqliteStore::open(paths.clone()).await.expect("open store");
+        let acct_id = AccountId::new_v7().to_string();
+        store
+            .write_immediate("seed_wal", move |conn| insert_test_account(conn, &acct_id))
+            .await
+            .expect("seed row");
+
+        // 1) Active read held open across shutdown() start must delay shutdown until it finishes.
+        let pool = store.read_pool().clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let read_task = tokio::spawn(async move {
+            pool.read("held_read", move |conn| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0))
+            })
+            .await
+        });
+        entered_rx.await.expect("read entered blocking closure");
+
+        // 2) Dropped/cancelled read future still running inside spawn_blocking must also block shutdown.
+        let pool_cancel = store.read_pool().clone();
+        let (cancel_entered_tx, cancel_entered_rx) = tokio::sync::oneshot::channel();
+        let (cancel_release_tx, cancel_release_rx) = std::sync::mpsc::channel();
+        let mut cancel_pinned = Box::pin(pool_cancel.read("cancelled_read", move |conn| {
+            let _ = cancel_entered_tx.send(());
+            let _ = cancel_release_rx.recv();
+            conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0))
+        }));
+        tokio::select! {
+            _ = &mut cancel_pinned => panic!("cancelled_read returned before release"),
+            res = cancel_entered_rx => res.expect("cancelled read entered blocking closure"),
+        }
+        drop(cancel_pinned);
+
+        let mut shutdown_handle = tokio::spawn(store.shutdown());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut shutdown_handle)
+                .await
+                .is_err(),
+            "shutdown must wait while active and cancelled spawn_blocking reads hold permits"
+        );
+
+        release_tx.send(()).expect("release held read");
+        assert_eq!(read_task.await.expect("join read").expect("read ok"), 1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut shutdown_handle)
+                .await
+                .is_err(),
+            "shutdown must still wait for cancelled read's spawn_blocking closure"
+        );
+
+        cancel_release_tx.send(()).expect("release cancelled read");
+        shutdown_handle
+            .await
+            .expect("join shutdown")
+            .expect("shutdown succeeds without SQLITE_BUSY");
+
+        let wal_path = paths.root().join("m41.db-wal");
+        if wal_path.exists() {
+            assert_eq!(std::fs::metadata(&wal_path).expect("wal meta").len(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pre_migration_checkpoints_wal_frames_into_backup() {
+        let (root, paths) = temp_paths("pre-mig-wal");
+        paths.ensure_protected_dirs().expect("dirs");
+
+        // Hold a read-only snapshot while closing the writer so committed WAL frames remain in m41.db-wal.
+        {
+            let writer = SyncConnection::open(paths.db_path()).expect("open v0 writer");
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;\n\
+                     PRAGMA wal_autocheckpoint = 0;\n\
+                     CREATE TABLE legacy_wal (body TEXT);\n\
+                     PRAGMA user_version = 0;",
+                )
+                .expect("init wal v0");
+
+            let reader = SyncConnection::open_with_flags(
+                paths.db_path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .expect("open snapshot reader");
+            reader
+                .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM legacy_wal;")
+                .expect("pin wal snapshot");
+
+            writer
+                .execute("INSERT INTO legacy_wal (body) VALUES ('wal-frame-row')", [])
+                .expect("insert into wal");
+            drop(writer);
+            drop(reader);
+        }
+
+        let wal_path = paths.root().join("m41.db-wal");
+        assert!(
+            wal_path.exists() && std::fs::metadata(&wal_path).expect("wal meta").len() > 0,
+            "seed must leave uncheckpointed frames in m41.db-wal before open"
+        );
+
+        let store = SqliteStore::open(paths.clone()).await.expect("open and migrate");
+        let bak_conn = SyncConnection::open_with_flags(
+            paths.db_backup_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open m41.db.bak");
+        let backed_up: String = bak_conn
+            .query_row("SELECT body FROM legacy_wal", [], |r| r.get(0))
+            .expect("wal frame must have been checkpointed into m41.db.bak");
+        assert_eq!(backed_up, "wal-frame-row");
+        drop(bak_conn);
+
+        store.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

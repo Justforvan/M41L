@@ -2,12 +2,19 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 /// Stable UUIDv7 identifier for a local mail account.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct AccountId(String);
+
+impl<'de> Deserialize<'de> for AccountId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl AccountId {
     /// Generates a fresh UUIDv7 account identifier.
@@ -34,8 +41,15 @@ impl fmt::Display for AccountId {
 }
 
 /// Stable UUIDv7 identifier for a decoupled sender identity.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct SenderIdentityId(String);
+
+impl<'de> Deserialize<'de> for SenderIdentityId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl SenderIdentityId {
     /// Generates a fresh UUIDv7 sender identity identifier.
@@ -227,4 +241,35 @@ pub struct AccountSummary {
 pub struct AppSnapshot {
     pub settings: AppSettings,
     pub accounts: Vec<AccountSummary>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use serde::de::IntoDeserializer;
+    use serde::de::value::Error as DeError;
+
+    use super::{AccountId, SenderIdentityId};
+
+    #[test]
+    fn id_deserialization_validates_uuids() {
+        let acct = AccountId::new_v7();
+        let ident = SenderIdentityId::new_v7();
+
+        let acct_ok: Result<AccountId, DeError> =
+            AccountId::deserialize(acct.as_str().into_deserializer());
+        let ident_ok: Result<SenderIdentityId, DeError> =
+            SenderIdentityId::deserialize(ident.as_str().into_deserializer());
+        assert_eq!(acct_ok.expect("valid acct"), acct);
+        assert_eq!(ident_ok.expect("valid ident"), ident);
+
+        let empty_acct: Result<AccountId, DeError> = AccountId::deserialize("".into_deserializer());
+        let bad_acct: Result<AccountId, DeError> =
+            AccountId::deserialize("not-a-uuid".into_deserializer());
+        let bad_ident: Result<SenderIdentityId, DeError> =
+            SenderIdentityId::deserialize("bad".into_deserializer());
+        assert!(empty_acct.is_err());
+        assert!(bad_acct.is_err());
+        assert!(bad_ident.is_err());
+    }
 }

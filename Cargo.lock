@@ -2096,6 +2096,7 @@ name = "mail-ui"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "iced_runtime",
  "mail-core",
  "ring",
  "rustls",

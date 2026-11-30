@@ -78,11 +78,44 @@ impl CoreHandle {
 
     /// Gracefully checkpoints SQLite WAL (`TRUNCATE`), closes handles, and cleans `tmp/`.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
-        let store = self.store.lock().await.take();
+        let mut guard = self.store.lock().await;
         let _ = self.control_tx.is_closed();
-        match store {
+        match guard.take() {
             Some(store) => store.shutdown().await,
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::CoreHandle;
+    use crate::domain::AccountId;
+    use crate::storage_paths::AppPaths;
+
+    #[tokio::test]
+    async fn boot_purges_stale_tmp_entries_and_concurrent_shutdown_completes_cleanly() {
+        let root = std::env::temp_dir().join(format!("m41l-service-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        paths.ensure_protected_dirs().expect("ensure dirs");
+
+        let stale = paths.tmp_dir().join("crash-leftover.html");
+        std::fs::write(&stale, b"<html>stale</html>").expect("seed stale tmp");
+
+        let core = Arc::new(CoreHandle::boot(paths.clone()).await.expect("boot core"));
+        assert!(!stale.exists(), "boot must purge stale tmp/ files");
+
+        let (res_a, res_b) = tokio::join!(core.shutdown(), core.shutdown());
+        assert!(res_a.is_ok(), "first shutdown failed: {res_a:?}");
+        assert!(res_b.is_ok(), "second shutdown failed: {res_b:?}");
+
+        let wal_path = paths.root().join("m41.db-wal");
+        if wal_path.exists() {
+            assert_eq!(std::fs::metadata(&wal_path).expect("wal meta").len(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

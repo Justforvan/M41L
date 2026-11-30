@@ -81,12 +81,20 @@ impl RotatingLogWriter {
         })
     }
 
-    /// Writes a single redacted line directly (used by the panic hook).
+    /// Writes a single redacted line atomically under one lock acquisition (used by the panic hook).
     pub fn write_line(&self, line: &str) {
-        let mut guard = self.make_writer();
-        let _ = guard.write_all(line.as_bytes());
-        let _ = guard.write_all(b"\n");
-        let _ = guard.flush();
+        let mut line_bytes = Vec::with_capacity(line.len() + 1);
+        line_bytes.extend_from_slice(line.as_bytes());
+        line_bytes.push(b'\n');
+
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = guard.write_bounded(&line_bytes);
+        if let Some(file) = guard.file.as_mut() {
+            let _ = file.flush();
+        }
     }
 
     /// Returns the path to the active log file.
@@ -213,6 +221,8 @@ impl RotatingState {
             let first_backup = self.backup_path(1);
             fs::rename(&active, &first_backup)?;
         }
+        // Active log was moved away; reset size before reopening so an open error cannot cause repeated rotations.
+        self.current_size = 0;
 
         self.file = Some(
             OpenOptions::new()
@@ -221,7 +231,6 @@ impl RotatingState {
                 .truncate(true)
                 .open(active)?,
         );
-        self.current_size = 0;
         Ok(())
     }
 
@@ -497,15 +506,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("m41l-rot-safe-{}", uuid::Uuid::new_v4()));
         let writer = RotatingLogWriter::with_limits(&dir, 128, 3).expect("writer");
 
-        // Oversized multi-byte UTF-8 message must truncate on a valid char boundary.
-        let line = "é".repeat(80);
+        // Odd-aligned multi-byte payload forces cut offset 128 onto a UTF-8 continuation byte.
+        let line = format!("a{}", "é".repeat(80));
         writer.write_line(&line);
         let written = std::fs::read(dir.join("m41-mail.log")).expect("read utf8 log");
-        assert!(written.len() <= 128);
-        assert!(std::str::from_utf8(&written).is_ok());
+        assert_eq!(written.len(), 127);
+        let written_str = std::str::from_utf8(&written).expect("valid utf8 after boundary chop");
+        assert!(written_str.starts_with("aé"));
 
-        // Hold m41-mail.log.1 exclusively so rotation rename fails, then confirm active log isn't wiped.
-        let backup1 = dir.join("m41-mail.log.1");
+        // Verify raw MakeWriter::write_all also chops cleanly on continuation-byte boundary.
+        let dir_raw = std::env::temp_dir().join(format!("m41l-rot-raw-{}", uuid::Uuid::new_v4()));
+        let raw_writer = RotatingLogWriter::with_limits(&dir_raw, 128, 3).expect("raw writer");
+        let mut guard = raw_writer.make_writer();
+        guard.write_all(line.as_bytes()).expect("write raw utf8");
+        guard.flush().expect("flush");
+        let raw_written = std::fs::read(dir_raw.join("m41-mail.log")).expect("read raw utf8 log");
+        assert_eq!(raw_written.len(), 127);
+        assert!(std::str::from_utf8(&raw_written).is_ok());
+        let _ = std::fs::remove_dir_all(&dir_raw);
+
+        // Seed active log with 100 bytes and lock backup .1 so exceeding 128 forces rotate() to fail.
+        let dir_lock = std::env::temp_dir().join(format!("m41l-rot-lock-{}", uuid::Uuid::new_v4()));
+        let lock_writer = RotatingLogWriter::with_limits(&dir_lock, 128, 3).expect("lock writer");
+        let seeded = "s".repeat(99);
+        lock_writer.write_line(&seeded);
+        let before_bytes = std::fs::read(dir_lock.join("m41-mail.log")).expect("read seeded active");
+        assert_eq!(before_bytes.len(), 100);
+
+        let backup1 = dir_lock.join("m41-mail.log.1");
         let locked_backup = std::os::windows::fs::OpenOptionsExt::share_mode(
             std::fs::OpenOptions::new().create(true).write(true).read(true),
             0,
@@ -513,14 +541,35 @@ mod tests {
         .open(&backup1)
         .expect("lock backup");
 
-        writer.write_line(&"x".repeat(120));
-        let active_after = std::fs::read(dir.join("m41-mail.log")).expect("read active after failed rotate");
-        assert!(
-            !active_after.is_empty(),
-            "active log must not be truncated when backup rename fails"
+        lock_writer.write_line(&"x".repeat(40));
+        let active_after =
+            std::fs::read(dir_lock.join("m41-mail.log")).expect("read active after failed rotate");
+        assert_eq!(
+            active_after, before_bytes,
+            "active log must retain seeded contents when backup rename fails"
         );
 
         drop(locked_backup);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_lock);
+    }
+
+    #[test]
+    fn reopening_writer_preserves_existing_log_size_for_rotation() {
+        let dir = std::env::temp_dir().join(format!("m41l-reopen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create log dir");
+        std::fs::write(dir.join("m41-mail.log"), "a".repeat(100)).expect("seed existing log");
+
+        let reopened = RotatingLogWriter::with_limits(&dir, 128, 3).expect("reopen writer");
+        reopened.write_line(&"b".repeat(40));
+
+        assert!(
+            dir.join("m41-mail.log.1").exists(),
+            "reopened writer must account for existing m41-mail.log size before appending"
+        );
+        assert_eq!(std::fs::metadata(dir.join("m41-mail.log.1")).expect("b1").len(), 100);
+        assert_eq!(std::fs::metadata(dir.join("m41-mail.log")).expect("active").len(), 41);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

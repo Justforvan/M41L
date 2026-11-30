@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use iced::futures::{SinkExt, Stream};
 use iced::widget::{Svg, column, container, row, rule, space, svg, text};
-use iced::{Alignment, Background, Border, Element, Fill, Length, Padding, Size, Subscription, Task, Theme, stream, window};
+use iced::{Alignment, Background, Border, Element, Fill, Padding, Size, Subscription, Task, Theme, stream, window};
 
 use mail_core::domain::AppSnapshot;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -174,7 +174,8 @@ impl AppState {
             }),
         ]
         .spacing(tokens::SPACE_6)
-        .width(Length::Fixed(tokens::CANVAS_MAX_AUTH));
+        .width(Fill)
+        .max_width(tokens::CANVAS_MAX_AUTH);
 
         if let Some(banner) = self.view_error_banner() {
             stack = stack.push(banner);
@@ -310,7 +311,9 @@ fn core_event_stream(key: &CoreSubKey) -> impl Stream<Item = Message> + use<> {
                 } => {
                     match ctrl {
                         Some(ev) => {
-                            let _ = output.send(Message::CoreControl(ev)).await;
+                            if output.send(Message::CoreControl(ev)).await.is_err() {
+                                break;
+                            }
                         }
                         None => {
                             control_rx = None;
@@ -320,10 +323,18 @@ fn core_event_stream(key: &CoreSubKey) -> impl Stream<Item = Message> + use<> {
                 refresh = refresh_rx.recv() => {
                     match refresh {
                         Ok(sig) => {
-                            let _ = output.send(Message::CoreRefresh(sig)).await;
+                            if output.send(Message::CoreRefresh(sig)).await.is_err() {
+                                break;
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let _ = output.send(Message::CoreRefresh(RefreshSignal::SnapshotChanged)).await;
+                            if output
+                                .send(Message::CoreRefresh(RefreshSignal::SnapshotChanged))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -338,6 +349,7 @@ mod tests {
     use std::sync::Arc;
 
     use iced::futures::StreamExt;
+    use iced_runtime::{Action, task, window as runtime_window};
     use mail_core::domain::{
         AccountId, AccountSummary, AppSettings, AppSnapshot, EnvelopeFromMode, ProviderKind,
         SyncInterval, TlsMode,
@@ -345,7 +357,12 @@ mod tests {
     use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
     use mail_core::storage_paths::AppPaths;
 
-    use super::{ActiveSurface, AppState, CoreSubKey, Message, core_event_stream, shutdown_core};
+    use super::{ActiveSurface, AppState, CoreSubKey, Message, core_event_stream};
+
+    async fn drive_single_task(task_val: iced::Task<Message>) -> Action<Message> {
+        let mut stream = task::into_stream(task_val).expect("task must produce stream");
+        stream.next().await.expect("task stream must yield action")
+    }
 
     fn dummy_account() -> AccountSummary {
         AccountSummary {
@@ -413,13 +430,30 @@ mod tests {
                 .units(),
             0
         );
+        assert_eq!(state.update(Message::CloseRequested(win_id)).units(), 0);
+        assert_eq!(
+            state
+                .update(Message::SnapshotLoaded(Err(String::from("ignored"))))
+                .units(),
+            0
+        );
 
-        let shutdown_res = shutdown_core(Arc::clone(&core)).await;
-        assert!(shutdown_res.is_ok());
+        let shutdown_msg = match drive_single_task(close_req_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected ShutdownCompleted output, got {other:?}"),
+        };
+        assert!(matches!(
+            shutdown_msg,
+            Message::ShutdownCompleted(id, Ok(())) if id == win_id
+        ));
         assert!(!paths.tmp_dir().join("pending.tmp").exists());
 
-        let close_window_task = state.update(Message::ShutdownCompleted(win_id, shutdown_res));
+        let close_window_task = state.update(shutdown_msg);
         assert_eq!(close_window_task.units(), 1);
+        match drive_single_task(close_window_task).await {
+            Action::Window(runtime_window::Action::Close(id)) => assert_eq!(id, win_id),
+            other => panic!("expected window close action, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -436,12 +470,23 @@ mod tests {
 
         let first = event_stream.next().await.expect("initial control event");
         assert!(matches!(first, Message::CoreControl(CoreEvent::SnapshotReady)));
-        assert_eq!(state.update(first).units(), 1);
+        let reload_task = state.update(first);
+        let loaded_msg = match drive_single_task(reload_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded output, got {other:?}"),
+        };
+        assert!(matches!(loaded_msg, Message::SnapshotLoaded(Ok(_))));
+        let _ = state.update(loaded_msg);
 
         core.notify_refresh(RefreshSignal::SnapshotChanged);
         let second = event_stream.next().await.expect("refresh event");
         assert!(matches!(second, Message::CoreRefresh(RefreshSignal::SnapshotChanged)));
-        assert_eq!(state.update(second).units(), 1);
+        let refresh_task = state.update(second);
+        let refresh_loaded = match drive_single_task(refresh_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded output, got {other:?}"),
+        };
+        assert!(matches!(refresh_loaded, Message::SnapshotLoaded(Ok(_))));
 
         // Overflow the 64-slot broadcast channel to force RecvError::Lagged coalescing.
         for _ in 0..80 {
@@ -449,7 +494,12 @@ mod tests {
         }
         let lagged = event_stream.next().await.expect("coalesced lagged refresh");
         assert!(matches!(lagged, Message::CoreRefresh(RefreshSignal::SnapshotChanged)));
-        assert_eq!(state.update(lagged).units(), 1);
+        let lagged_task = state.update(lagged);
+        let lagged_loaded = match drive_single_task(lagged_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded output, got {other:?}"),
+        };
+        assert!(matches!(lagged_loaded, Message::SnapshotLoaded(Ok(_))));
 
         drop(event_stream);
         core.shutdown().await.expect("shutdown");

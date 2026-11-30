@@ -6,9 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
@@ -120,14 +118,25 @@ impl AppPaths {
     /// Purges non-locked entries inside `tmp/` without following junction reparse points.
     pub fn purge_tmp_dir(&self) -> Result<PurgeReport, CoreError> {
         let tmp = self.tmp_dir();
-        if !exists_no_follow(&tmp)? {
-            return Ok(PurgeReport::default());
-        }
-        if is_reparse_point(&tmp)? {
-            return Err(CoreError::PathRejected {
-                op: "purge_tmp_dir",
-                reason: "reparse_point",
-            });
+        match fs::symlink_metadata(&tmp) {
+            Ok(meta) => {
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                    return Err(CoreError::PathRejected {
+                        op: "purge_tmp_dir",
+                        reason: "reparse_point",
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(CoreError::PathRejected {
+                        op: "purge_tmp_dir",
+                        reason: "not_a_directory",
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PurgeReport::default());
+            }
+            Err(err) => return Err(CoreError::from_io("symlink_metadata", &err)),
         }
         let mut report = PurgeReport::default();
         purge_dir_contents(&tmp, &mut report)?;
@@ -211,12 +220,7 @@ fn purge_dir_contents(dir: &Path, report: &mut PurgeReport) -> Result<(), CoreEr
         } else {
             match fs::remove_file(&path) {
                 Ok(()) => report.removed_files += 1,
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(32 | 33 | 1224) // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_USER_MAPPED_FILE
-                    ) =>
-                {
+                Err(err) if is_locked_or_access_err(&err) => {
                     report.skipped_locked += 1;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -227,11 +231,16 @@ fn purge_dir_contents(dir: &Path, report: &mut PurgeReport) -> Result<(), CoreEr
     Ok(())
 }
 
+fn is_locked_or_access_err(err: &std::io::Error) -> bool {
+    // Win32 5=ACCESS_DENIED (delete-pending or read-only), 32=SHARING_VIOLATION, 33=LOCK_VIOLATION, 1224=USER_MAPPED_FILE.
+    matches!(err.raw_os_error(), Some(5 | 32 | 33 | 1224))
+}
+
 fn is_benign_tmp_cleanup_err(err: &std::io::Error) -> bool {
-    let code = err.raw_os_error();
     err.kind() == std::io::ErrorKind::DirectoryNotEmpty
         || err.kind() == std::io::ErrorKind::NotFound
-        || matches!(code, Some(32 | 33 | 145 | 1224))
+        || is_locked_or_access_err(err)
+        || err.raw_os_error() == Some(145)
 }
 
 /// Verifies that `path` has a protected NTFS DACL allowing only `TOKEN_USER`, `SYSTEM`, and `Administrators`.
@@ -444,7 +453,7 @@ pub fn current_user_sid_bytes() -> Result<Vec<u8>, CoreError> {
         return Err(CoreError::Io {
             op: "get_token_user_len",
             kind: std::io::ErrorKind::Other,
-            win32_code: Some(ERROR_INSUFFICIENT_BUFFER.0),
+            win32_code: first_err.err().map(|e| e.code().0 as u32),
         });
     }
 
@@ -701,6 +710,60 @@ mod tests {
 
         drop(locked_handle);
         let _ = File::open(&locked_nested);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_tmp_dir_rejects_regular_file_and_skips_access_denied_entries() {
+        let file_root = unique_temp_dir("tmp-file-err");
+        let file_paths = AppPaths::from_root(file_root.join("m41-mail"));
+        std::fs::create_dir_all(file_paths.root()).expect("create root");
+        std::fs::write(file_paths.tmp_dir(), b"not-a-dir").expect("write regular tmp file");
+        let err = file_paths
+            .purge_tmp_dir()
+            .expect_err("regular file at tmp/ must return PathRejected");
+        assert!(err.to_string().contains("not_a_directory"));
+        let _ = std::fs::remove_dir_all(&file_root);
+
+        let root = unique_temp_dir("tmp-access-denied");
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        paths.ensure_protected_dirs().expect("ensure dirs");
+
+        // Mark a FILE_SHARE_DELETE file delete-pending via SetFileInformationByHandle(FileDispositionInfo)
+        // so the directory entry remains until the handle closes and deletion returns ERROR_ACCESS_DENIED (5).
+        let delete_pending = paths.tmp_dir().join("delete-pending.html");
+        let held_delete_handle = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .access_mode(0xC001_0000) // GENERIC_READ | GENERIC_WRITE | DELETE
+            .share_mode(1 | 2 | 4)
+            .open(&delete_pending)
+            .expect("open FILE_SHARE_DELETE handle");
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            };
+            let info = FILE_DISPOSITION_INFO {
+                DeleteFile: true.into(),
+            };
+            // SAFETY: `held_delete_handle` is valid and `info` matches `FileDispositionInfo`.
+            unsafe {
+                SetFileInformationByHandle(
+                    windows::Win32::Foundation::HANDLE(held_delete_handle.as_raw_handle()),
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            }
+            .expect("mark delete-pending via FileDispositionInfo");
+        }
+
+        let report = paths.purge_tmp_dir().expect("purge skips access-denied entries");
+        assert_eq!(report.skipped_locked, 1);
+
+        drop(held_delete_handle);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

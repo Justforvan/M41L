@@ -48,6 +48,11 @@ fn main() -> iced::Result {
     // Install ring as the sole rustls crypto provider before any TLS or async work.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    // Redact any early boot panics before opening m41-mail.log (upgraded inside init_logging).
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("{}", logging::format_redacted_panic(info));
+    }));
+
     // Lock single instance per user SID before opening rotating logs or SQLite.
     let _instance_guard = match SingleInstanceGuard::acquire() {
         Ok(guard) => guard,
@@ -91,8 +96,13 @@ fn main() -> iced::Result {
 
     let (core, snapshot) = match runtime.block_on(async {
         let core = Arc::new(CoreHandle::boot(paths).await?);
-        let snapshot = core.snapshot().await?;
-        Ok::<_, mail_core::error::CoreError>((core, snapshot))
+        match core.snapshot().await {
+            Ok(snapshot) => Ok::<_, mail_core::error::CoreError>((core, snapshot)),
+            Err(err) => {
+                let _ = core.shutdown().await;
+                Err(err)
+            }
+        }
     }) {
         Ok(pair) => pair,
         Err(err) => {
@@ -111,7 +121,8 @@ fn main() -> iced::Result {
         ..window::Settings::default()
     };
 
-    iced::application(
+    let core_for_shutdown = Arc::clone(&core);
+    let app_res = iced::application(
         move || AppState::new(Arc::clone(&core), snapshot.clone()),
         AppState::update,
         AppState::view,
@@ -125,5 +136,11 @@ fn main() -> iced::Result {
     .font(tokens::FONT_PLUS_JAKARTA_MEDIUM)
     .font(tokens::FONT_PLUS_JAKARTA_SEMI_BOLD)
     .window(window_settings)
-    .run()
+    .run();
+
+    // Ensure WAL checkpoint and tmp cleanup run even if the UI loop exits without CloseRequested.
+    if let Err(err) = runtime.block_on(core_for_shutdown.shutdown()) {
+        tracing::error!(target: "mail_ui::shutdown", "exit_shutdown_failed={err}");
+    }
+    app_res
 }
