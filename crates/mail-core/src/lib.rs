@@ -1,0 +1,10 @@
+//! Local-first domain, storage, logging, and core service crate for M41L.
+//!
+//! Enforces zero GUI dependencies.
+
+pub mod domain;
+pub mod error;
+pub mod logging;
+pub mod service;
+pub mod storage_paths;
+pub mod store;

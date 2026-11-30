@@ -1,0 +1,1018 @@
+//! Local SQLite WAL writer, forward-only migrations, and bounded read-only pool.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use jiff::Timestamp;
+use rusqlite::{Connection as SyncConnection, OpenFlags};
+use tokio::sync::Semaphore;
+use tokio_rusqlite::Connection as AsyncConnection;
+
+use crate::domain::{
+    AccountId, AccountSummary, AppSettings, AppSnapshot, EnvelopeFromMode, ProviderKind,
+    SenderIdentity, SenderIdentityId, SyncInterval, TlsMode,
+};
+use crate::error::{CoreError, StorageErrorKind};
+use crate::storage_paths::AppPaths;
+
+/// Current local SQLite schema version.
+pub const LATEST_SCHEMA_VERSION: u32 = 1;
+
+const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
+const READ_POOL_MAX_CONNECTIONS: usize = 4;
+
+/// Bounded pool of read-only `rusqlite` connections (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
+#[derive(Clone)]
+pub struct ReadPool {
+    db_path: PathBuf,
+    max_connections: usize,
+    closed: Arc<AtomicBool>,
+    semaphore: Arc<Semaphore>,
+    conns: Arc<Mutex<Vec<SyncConnection>>>,
+}
+
+impl ReadPool {
+    /// Creates a bounded read-only pool and warms one connection to validate configuration.
+    pub fn new(db_path: PathBuf, max_connections: usize) -> Result<Self, CoreError> {
+        let cap = max_connections.max(1);
+        let first = Self::open_read_only_conn(&db_path)?;
+        Ok(Self {
+            db_path,
+            max_connections: cap,
+            closed: Arc::new(AtomicBool::new(false)),
+            semaphore: Arc::new(Semaphore::new(cap)),
+            conns: Arc::new(Mutex::new(vec![first])),
+        })
+    }
+
+    fn open_read_only_conn(db_path: &PathBuf) -> Result<SyncConnection, CoreError> {
+        let conn = SyncConnection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| CoreError::from_rusqlite("open_read_pool_conn", &err))?;
+
+        conn.execute_batch(
+            "PRAGMA query_only = ON;\nPRAGMA foreign_keys = ON;\nPRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|err| CoreError::from_rusqlite("configure_read_pool_conn", &err))?;
+        Ok(conn)
+    }
+
+    /// Runs a synchronous read closure on a pooled read-only connection via `spawn_blocking`.
+    pub async fn read<T, F>(&self, op: &'static str, f: F) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&SyncConnection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CoreError::Runtime {
+                op,
+                reason: "read_pool_closed",
+            });
+        }
+
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Runtime {
+                op,
+                reason: "read_pool_closed",
+            })?;
+
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CoreError::Runtime {
+                op,
+                reason: "read_pool_closed",
+            });
+        }
+
+        let existing = {
+            let mut guard = self.conns.lock().map_err(|_| CoreError::Runtime {
+                op,
+                reason: "read_pool_poisoned",
+            })?;
+            guard.pop()
+        };
+
+        let conn = match existing {
+            Some(c) => c,
+            None => Self::open_read_only_conn(&self.db_path)?,
+        };
+
+        let pool_conns = Arc::clone(&self.conns);
+        let pool_closed = Arc::clone(&self.closed);
+        let join_res = tokio::task::spawn_blocking(move || {
+            let result = f(&conn);
+            (conn, result)
+        })
+        .await
+        .map_err(|_| CoreError::Runtime {
+            op,
+            reason: "read_task_panicked",
+        })?;
+
+        let (conn, query_res) = join_res;
+        if !pool_closed.load(Ordering::Acquire)
+            && let Ok(mut guard) = pool_conns.lock()
+        {
+            guard.push(conn);
+        }
+
+        query_res.map_err(|err| CoreError::from_rusqlite(op, &err))
+    }
+
+    /// Closes all cached read-only connections (used before shutdown WAL truncation).
+    pub fn close_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.conns.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Drains any in-flight reads, closes all connections, and blocks future reads before WAL truncation.
+    pub(crate) async fn drain_and_close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _permits = self.semaphore.acquire_many(self.max_connections as u32).await;
+        if let Ok(mut guard) = self.conns.lock() {
+            guard.clear();
+        }
+        self.semaphore.close();
+    }
+}
+
+/// Durable SQLite WAL store pairing one dedicated writer thread with a bounded read pool.
+pub struct SqliteStore {
+    paths: AppPaths,
+    writer: AsyncConnection,
+    read_pool: ReadPool,
+}
+
+impl SqliteStore {
+    /// Opens or initializes `m41.db`, backing up pre-migration databases before migrating.
+    pub async fn open(paths: AppPaths) -> Result<Self, CoreError> {
+        paths.ensure_protected_dirs()?;
+        let db_path = paths.db_path();
+        let bak_path = paths.db_backup_path();
+
+        if db_path.exists() {
+            prepare_pre_migration_backup(&db_path, &bak_path)?;
+        }
+
+        let writer = AsyncConnection::open(&db_path)
+            .await
+            .map_err(|err| CoreError::from_rusqlite("open_writer", &err))?;
+
+        let now_ms = Timestamp::now().as_millisecond();
+        writer
+            .call(move |conn| -> rusqlite::Result<()> {
+                configure_writer_pragmas(conn)?;
+                apply_migrations(conn, now_ms, MIGRATION_0001_INIT)
+            })
+            .await
+            .map_err(map_tokio_rusqlite_err("migrate_v1"))?;
+
+        let read_pool = ReadPool::new(db_path, READ_POOL_MAX_CONNECTIONS)?;
+        Ok(Self {
+            paths,
+            writer,
+            read_pool,
+        })
+    }
+
+    /// Returns a clone of the bounded read-only pool.
+    pub fn read_pool(&self) -> &ReadPool {
+        &self.read_pool
+    }
+
+    /// Loads the current UI snapshot from the read-only pool.
+    pub async fn load_snapshot(&self) -> Result<AppSnapshot, CoreError> {
+        self.read_pool
+            .read("load_snapshot", load_snapshot_sync)
+            .await
+    }
+
+    /// Executes an exclusive write closure inside `BEGIN IMMEDIATE` on the single writer thread.
+    pub async fn write_immediate<T, F>(&self, op: &'static str, f: F) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut SyncConnection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.writer
+            .call(move |conn| {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                match f(conn) {
+                    Ok(value) => {
+                        if let Err(err) = conn.execute_batch("COMMIT;") {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                            return Err(err);
+                        }
+                        Ok(value)
+                    }
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                        Err(err)
+                    }
+                }
+            })
+            .await
+            .map_err(map_tokio_rusqlite_err(op))
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)`, closes SQLite handles, and cleans `tmp/`.
+    pub async fn shutdown(self) -> Result<(), CoreError> {
+        self.read_pool.drain_and_close().await;
+
+        let checkpoint_res = self
+            .writer
+            .call(|conn| -> rusqlite::Result<()> {
+                let busy: i64 =
+                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))?;
+                if busy != 0 {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(map_tokio_rusqlite_err("wal_checkpoint_truncate"));
+
+        let close_res = self
+            .writer
+            .close()
+            .await
+            .map_err(map_tokio_rusqlite_err("close_writer"));
+
+        let purge_res = self.paths.purge_tmp_dir();
+
+        checkpoint_res?;
+        close_res?;
+        purge_res?;
+        Ok(())
+    }
+}
+
+fn prepare_pre_migration_backup(db_path: &PathBuf, bak_path: &PathBuf) -> Result<(), CoreError> {
+    let conn = SyncConnection::open(db_path)
+        .map_err(|err| CoreError::from_rusqlite("open_existing_db", &err))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|err| CoreError::from_rusqlite("backup_busy_timeout", &err))?;
+    let version: u32 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(|err| CoreError::from_rusqlite("read_user_version", &err))?;
+
+    if version > LATEST_SCHEMA_VERSION {
+        return Err(CoreError::Storage {
+            op: "check_schema_version",
+            kind: StorageErrorKind::SchemaVersionMismatch,
+        });
+    }
+
+    if version < LATEST_SCHEMA_VERSION {
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+            .map_err(|err| CoreError::from_rusqlite("backup_wal_checkpoint", &err))?;
+        if busy != 0 {
+            return Err(CoreError::Storage {
+                op: "backup_pre_migration",
+                kind: StorageErrorKind::Busy,
+            });
+        }
+        drop(conn);
+        fs::copy(db_path, bak_path).map_err(|_| CoreError::Storage {
+            op: "backup_pre_migration",
+            kind: StorageErrorKind::BackupFailed,
+        })?;
+    }
+    Ok(())
+}
+
+fn configure_writer_pragmas(conn: &SyncConnection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;\n\
+         PRAGMA journal_mode = WAL;\n\
+         PRAGMA synchronous = FULL;\n\
+         PRAGMA foreign_keys = ON;\n\
+         PRAGMA journal_size_limit = 67108864;\n\
+         PRAGMA wal_autocheckpoint = 1000;",
+    )?;
+    Ok(())
+}
+
+fn apply_migrations(
+    conn: &mut SyncConnection,
+    now_ms: i64,
+    v1_sql: &str,
+) -> rusqlite::Result<()> {
+    let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if version >= LATEST_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let outcome = (|| -> rusqlite::Result<()> {
+        if version == 0 {
+            conn.execute_batch(v1_sql)?;
+            conn.execute(
+                "UPDATE app_settings SET updated_at_ms = ?1 WHERE id = 1 AND updated_at_ms = 0",
+                rusqlite::params![now_ms],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 1;")?;
+        }
+        Ok(())
+    })();
+
+    match outcome {
+        Ok(()) => conn.execute_batch("COMMIT;"),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn load_snapshot_sync(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
+    // Pin all three SELECTs to one consistent WAL read snapshot.
+    conn.execute_batch("BEGIN DEFERRED;")?;
+    let result = load_snapshot_inner(conn);
+    let _ = conn.execute_batch("COMMIT;");
+    result
+}
+
+fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
+    let settings = conn.query_row(
+        "SELECT global_notifications_enabled, default_account_id, updated_at_ms FROM app_settings WHERE id = 1",
+        [],
+        |row| {
+            let enabled: i64 = row.get(0)?;
+            let default_raw: Option<String> = row.get(1)?;
+            let updated_at_ms: i64 = row.get(2)?;
+            let default_account_id = match default_raw {
+                Some(raw) => Some(AccountId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?),
+                None => None,
+            };
+            Ok(AppSettings {
+                global_notifications_enabled: enabled != 0,
+                default_account_id,
+                updated_at_ms,
+            })
+        },
+    )?;
+
+    let mut ident_stmt = conn.prepare(
+        "SELECT identity_id, account_id, display_name, email_address, is_default \
+         FROM sender_identities ORDER BY account_id ASC, is_default DESC, created_at_ms ASC",
+    )?;
+    let identities = ident_stmt
+        .query_map([], |row| {
+            let id_raw: String = row.get(0)?;
+            let acct_raw: String = row.get(1)?;
+            let display_name: String = row.get(2)?;
+            let email_address: String = row.get(3)?;
+            let is_default: i64 = row.get(4)?;
+            Ok(SenderIdentity {
+                identity_id: SenderIdentityId::parse(&id_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                account_id: AccountId::parse(&acct_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                display_name,
+                email_address,
+                is_default: is_default != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut acct_stmt = conn.prepare(
+        "SELECT account_id, display_name, provider_kind, imap_host, imap_port, imap_tls_mode, \
+         imap_username, smtp_host, smtp_port, smtp_tls_mode, smtp_username, auto_saves_sent, \
+         envelope_from_mode, sync_interval, notifications_enabled \
+         FROM accounts ORDER BY created_at_ms ASC",
+    )?;
+
+    let accounts = acct_stmt
+        .query_map([], |row| {
+            let acct_raw: String = row.get(0)?;
+            let account_id =
+                AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let provider_raw: String = row.get(2)?;
+            let imap_tls_raw: String = row.get(5)?;
+            let smtp_tls_raw: String = row.get(9)?;
+            let env_from_raw: String = row.get(12)?;
+            let sync_raw: String = row.get(13)?;
+
+            let account_identities = identities
+                .iter()
+                .filter(|id| id.account_id == account_id)
+                .cloned()
+                .collect();
+
+            Ok(AccountSummary {
+                account_id,
+                display_name: row.get(1)?,
+                provider_kind: ProviderKind::from_db_str(&provider_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                imap_host: row.get(3)?,
+                imap_port: row.get::<_, u16>(4)?,
+                imap_tls_mode: TlsMode::from_db_str(&imap_tls_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                imap_username: row.get(6)?,
+                smtp_host: row.get(7)?,
+                smtp_port: row.get::<_, u16>(8)?,
+                smtp_tls_mode: TlsMode::from_db_str(&smtp_tls_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                smtp_username: row.get(10)?,
+                auto_saves_sent: row.get::<_, i64>(11)? != 0,
+                envelope_from_mode: EnvelopeFromMode::from_db_str(&env_from_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                sync_interval: SyncInterval::from_db_str(&sync_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                notifications_enabled: row.get::<_, i64>(14)? != 0,
+                sender_identities: account_identities,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(AppSnapshot { settings, accounts })
+}
+
+fn map_tokio_rusqlite_err(
+    op: &'static str,
+) -> impl FnOnce(tokio_rusqlite::Error<rusqlite::Error>) -> CoreError {
+    move |err| match err {
+        tokio_rusqlite::Error::ConnectionClosed => CoreError::Storage {
+            op,
+            kind: StorageErrorKind::Other(-2),
+        },
+        tokio_rusqlite::Error::Close((_, rusqlite_err))
+        | tokio_rusqlite::Error::Error(rusqlite_err) => CoreError::from_rusqlite(op, &rusqlite_err),
+        _ => CoreError::Storage {
+            op,
+            kind: StorageErrorKind::Other(-3),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use rusqlite::Connection as SyncConnection;
+
+    use super::{SqliteStore, apply_migrations};
+    use crate::domain::{AccountId, SenderIdentityId};
+    use crate::error::{CoreError, StorageErrorKind};
+    use crate::storage_paths::AppPaths;
+
+    fn temp_paths(label: &str) -> (std::path::PathBuf, AppPaths) {
+        let root = std::env::temp_dir().join(format!(
+            "m41l-store-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        (root, paths)
+    }
+
+    fn insert_test_account(conn: &SyncConnection, account_id: &str) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO accounts (
+                account_id, display_name, provider_kind,
+                imap_host, imap_port, imap_tls_mode, imap_username,
+                smtp_host, smtp_port, smtp_tls_mode, smtp_username,
+                auto_saves_sent, envelope_from_mode, sync_interval, notifications_enabled,
+                created_at, created_at_ms, updated_at, updated_at_ms
+            ) VALUES (?1, 'Work', 'custom', 'imap.example.test', 993, 'implicit_tls', 'u',
+                      'smtp.example.test', 587, 'required_starttls', 'u', 0, 'sender_identity',
+                      '5m', 1, '2026-11-30T00:00:00Z', 1000, '2026-11-30T00:00:00Z', 1000)",
+            rusqlite::params![account_id],
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
+        let (root, paths) = temp_paths("clean-v1");
+        let store = SqliteStore::open(paths.clone()).await.expect("open store");
+
+        let pragmas = store
+            .read_pool()
+            .read("verify_pragmas", |conn| {
+                let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+                let fk: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+                let user_version: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |r| r.get(0))?;
+                let mut tables_stmt = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )?;
+                let tables = tables_stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((journal_mode, fk, user_version, query_only, tables))
+            })
+            .await
+            .expect("query pragmas");
+
+        assert_eq!(pragmas.0.to_ascii_lowercase(), "wal");
+        assert_eq!(pragmas.1, 1);
+        assert_eq!(pragmas.2, 1);
+        assert_eq!(pragmas.3, 1);
+        assert_eq!(
+            pragmas.4,
+            vec!["accounts", "app_settings", "sender_identities"]
+        );
+
+        let writer_pragmas = store
+            .writer
+            .call(|conn| {
+                let sync_mode: i64 = conn.query_row("PRAGMA synchronous;", [], |r| r.get(0))?;
+                let limit: i64 = conn.query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))?;
+                let autockpt: i64 = conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))?;
+                Ok::<_, rusqlite::Error>((sync_mode, limit, autockpt))
+            })
+            .await
+            .expect("read writer pragmas");
+        assert_eq!(writer_pragmas.0, 2); // FULL
+        assert_eq!(writer_pragmas.1, 67_108_864);
+        assert_eq!(writer_pragmas.2, 1000);
+
+        let snapshot = store.load_snapshot().await.expect("load snapshot");
+        assert!(snapshot.settings.global_notifications_enabled);
+        assert!(snapshot.settings.default_account_id.is_none());
+        assert!(snapshot.accounts.is_empty());
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
+        let (root, paths) = temp_paths("pre-mig");
+        paths.ensure_protected_dirs().expect("dirs");
+
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("seed v0 db");
+            conn.execute_batch(
+                "CREATE TABLE legacy_note (id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO legacy_note (body) VALUES ('keep-me');
+                 PRAGMA user_version = 0;",
+            )
+            .expect("seed v0 schema");
+        }
+        let pre_bytes = std::fs::read(paths.db_path()).expect("read pre-migration bytes");
+
+        // Verify failure rolls back cleanly without corrupting m41.db.
+        {
+            let mut conn = SyncConnection::open(paths.db_path()).expect("open for failed mig");
+            let err = apply_migrations(
+                &mut conn,
+                42,
+                "CREATE TABLE invalid_ok (id INT); THIS IS INVALID SQL;",
+            )
+            .expect_err("broken SQL must fail");
+            let _ = err;
+            let version: u32 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .expect("user_version");
+            assert_eq!(version, 0);
+            let exists_invalid: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'invalid_ok'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check rollback");
+            assert_eq!(exists_invalid, 0);
+        }
+
+        // Now run normal v1 open and assert m41.db.bak matches pre-migration bytes.
+        let store = SqliteStore::open(paths.clone()).await.expect("migrate v1");
+        assert!(paths.db_backup_path().exists(), "m41.db.bak must exist");
+        assert_eq!(
+            std::fs::read(paths.db_backup_path()).expect("read backup"),
+            pre_bytes
+        );
+
+        let legacy_preserved: String = store
+            .read_pool()
+            .read("check_legacy", |conn| {
+                conn.query_row("SELECT body FROM legacy_note WHERE id = 1", [], |r| r.get(0))
+            })
+            .await
+            .expect("query legacy table");
+        assert_eq!(legacy_preserved, "keep-me");
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_pool_rejects_writes_with_read_only_error() {
+        let (root, paths) = temp_paths("read-only");
+        let store = SqliteStore::open(paths).await.expect("open store");
+
+        let err = store
+            .read_pool()
+            .read("illegal_insert", |conn| {
+                conn.execute(
+                    "INSERT INTO app_settings (id, global_notifications_enabled, default_account_id, updated_at_ms) VALUES (2, 0, NULL, 1)",
+                    [],
+                )
+            })
+            .await
+            .expect_err("read pool must reject writes");
+
+        assert_eq!(
+            err,
+            CoreError::Storage {
+                op: "illegal_insert",
+                kind: StorageErrorKind::ReadOnly
+            }
+        );
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sender_identities_enforce_single_default_per_account() {
+        let (root, paths) = temp_paths("ident-uniq");
+        let store = SqliteStore::open(paths).await.expect("open store");
+        let acct_id = AccountId::new_v7().to_string();
+        let id_1 = SenderIdentityId::new_v7().to_string();
+        let id_2 = SenderIdentityId::new_v7().to_string();
+        let id_3 = SenderIdentityId::new_v7().to_string();
+
+        let acct_clone = acct_id.clone();
+        store
+            .write_immediate("seed_account_and_default", move |conn| {
+                insert_test_account(conn, &acct_clone)?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'One', 'one@example.test', 1, '2026-11-30T00:00:00Z', 1000)",
+                    rusqlite::params![id_1, acct_clone],
+                )?;
+                // Non-default second identity is allowed.
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Two', 'two@example.test', 0, '2026-11-30T00:00:00Z', 1001)",
+                    rusqlite::params![id_2, acct_clone],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed account + one default");
+
+        let acct_clone2 = acct_id.clone();
+        let err = store
+            .write_immediate("duplicate_default_identity", move |conn| {
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Dup', 'dup@example.test', 1, '2026-11-30T00:00:00Z', 1002)",
+                    rusqlite::params![id_3, acct_clone2],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect_err("second is_default=1 must fail");
+
+        assert_eq!(
+            err,
+            CoreError::Storage {
+                op: "duplicate_default_identity",
+                kind: StorageErrorKind::ConstraintViolation
+            }
+        );
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn shutdown_checkpoints_wal_truncate_and_purges_tmp() {
+        let (root, paths) = temp_paths("shutdown-ckpt");
+        let store = SqliteStore::open(paths.clone()).await.expect("open store");
+        let acct_id = AccountId::new_v7().to_string();
+
+        store
+            .write_immediate("write_wal_frame", move |conn| insert_test_account(conn, &acct_id))
+            .await
+            .expect("insert account");
+
+        let stale = paths.tmp_dir().join("preview.html");
+        std::fs::write(&stale, b"<html></html>").expect("write tmp");
+
+        let locked = paths.tmp_dir().join("held.bin");
+        let locked_handle = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .expect("open locked file");
+
+        store.shutdown().await.expect("shutdown");
+
+        let wal_path = paths.root().join("m41.db-wal");
+        if wal_path.exists() {
+            assert_eq!(
+                std::fs::metadata(&wal_path).expect("wal meta").len(),
+                0,
+                "WAL must be truncated on shutdown"
+            );
+        }
+        assert!(!stale.exists(), "unlocked tmp file must be deleted");
+        assert!(locked.exists(), "exclusively locked file is skipped cleanly");
+
+        drop(locked_handle);
+        let _ = File::open(&locked);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn load_snapshot_decodes_populated_accounts_identities_and_defaults() {
+        let (root, paths) = temp_paths("snapshot-populated");
+        let store = SqliteStore::open(paths).await.expect("open store");
+
+        let acct_icloud = AccountId::new_v7();
+        let acct_fastmail = AccountId::new_v7();
+        let acct_gmail = AccountId::new_v7();
+        let acct_custom = AccountId::new_v7();
+        let id_icloud_custom = SenderIdentityId::new_v7();
+        let id_icloud_primary = SenderIdentityId::new_v7();
+        let id_fastmail = SenderIdentityId::new_v7();
+
+        let a1 = acct_icloud.to_string();
+        let a2 = acct_fastmail.to_string();
+        let a3 = acct_gmail.to_string();
+        let a4 = acct_custom.to_string();
+        let i1 = id_icloud_custom.to_string();
+        let i2 = id_icloud_primary.to_string();
+        let i3 = id_fastmail.to_string();
+
+        store
+            .write_immediate("seed_snapshot_rows", move |conn| {
+                let rows = [
+                    (
+                        a1.as_str(),
+                        "Personal",
+                        "icloud",
+                        "imap.mail.me.com",
+                        993u16,
+                        "implicit_tls",
+                        "user@icloud.com",
+                        "smtp.mail.me.com",
+                        587u16,
+                        "required_starttls",
+                        "user@icloud.com",
+                        1i64,
+                        "sender_identity",
+                        "1m",
+                        1i64,
+                        1000i64,
+                    ),
+                    (
+                        a2.as_str(),
+                        "Fast",
+                        "fastmail",
+                        "imap.fastmail.com",
+                        993,
+                        "implicit_tls",
+                        "fast@fastmail.fm",
+                        "smtp.fastmail.com",
+                        465,
+                        "implicit_tls",
+                        "fast@fastmail.fm",
+                        0,
+                        "smtp_auth_user",
+                        "15m",
+                        0,
+                        2000,
+                    ),
+                    (
+                        a3.as_str(),
+                        "Gmail",
+                        "gmail",
+                        "imap.gmail.com",
+                        993,
+                        "implicit_tls",
+                        "g@gmail.com",
+                        "smtp.gmail.com",
+                        587,
+                        "required_starttls",
+                        "g@gmail.com",
+                        1,
+                        "sender_identity",
+                        "30m",
+                        1,
+                        3000,
+                    ),
+                    (
+                        a4.as_str(),
+                        "SelfHost",
+                        "custom",
+                        "mail.custom.test",
+                        1993,
+                        "required_starttls",
+                        "imap_u",
+                        "smtp.custom.test",
+                        2587,
+                        "implicit_tls",
+                        "smtp_u",
+                        0,
+                        "smtp_auth_user",
+                        "manual",
+                        1,
+                        4000,
+                    ),
+                ];
+
+                for r in rows {
+                    conn.execute(
+                        "INSERT INTO accounts (
+                            account_id, display_name, provider_kind,
+                            imap_host, imap_port, imap_tls_mode, imap_username,
+                            smtp_host, smtp_port, smtp_tls_mode, smtp_username,
+                            auto_saves_sent, envelope_from_mode, sync_interval, notifications_enabled,
+                            created_at, created_at_ms, updated_at, updated_at_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                                  '2026-11-30T00:00:00Z', ?16, '2026-11-30T00:00:00Z', ?16)",
+                        rusqlite::params![
+                            r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12, r.13, r.14, r.15
+                        ],
+                    )?;
+                }
+
+                // Insert non-default before default to verify ORDER BY is_default DESC.
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Alias', 'user@icloud.com', 0, '2026-11-30T00:00:00Z', 1001)",
+                    rusqlite::params![i2, a1],
+                )?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'M41', 'hello@customdomain.test', 1, '2026-11-30T00:00:00Z', 1002)",
+                    rusqlite::params![i1, a1],
+                )?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Fast', 'fast@fastmail.fm', 1, '2026-11-30T00:00:00Z', 2001)",
+                    rusqlite::params![i3, a2],
+                )?;
+
+                conn.execute(
+                    "UPDATE app_settings SET global_notifications_enabled = 0, default_account_id = ?1, updated_at_ms = 5000 WHERE id = 1",
+                    rusqlite::params![a2],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed snapshot rows");
+
+        let snapshot = store.load_snapshot().await.expect("load populated snapshot");
+        assert!(!snapshot.settings.global_notifications_enabled);
+        assert_eq!(snapshot.settings.default_account_id, Some(acct_fastmail.clone()));
+        assert_eq!(snapshot.settings.updated_at_ms, 5000);
+        assert_eq!(snapshot.accounts.len(), 4);
+
+        let first = &snapshot.accounts[0];
+        assert_eq!(first.account_id, acct_icloud);
+        assert_eq!(first.provider_kind, crate::domain::ProviderKind::ICloud);
+        assert_eq!(first.imap_port, 993);
+        assert_eq!(first.imap_tls_mode, crate::domain::TlsMode::ImplicitTls);
+        assert_eq!(first.smtp_port, 587);
+        assert_eq!(first.smtp_tls_mode, crate::domain::TlsMode::RequiredStartTls);
+        assert!(first.auto_saves_sent);
+        assert_eq!(first.envelope_from_mode, crate::domain::EnvelopeFromMode::SenderIdentity);
+        assert_eq!(first.sync_interval, crate::domain::SyncInterval::Minutes1);
+        assert_eq!(first.sender_identities.len(), 2);
+        assert_eq!(first.sender_identities[0].identity_id, id_icloud_custom);
+        assert!(first.sender_identities[0].is_default);
+        assert_eq!(first.sender_identities[1].identity_id, id_icloud_primary);
+        assert!(!first.sender_identities[1].is_default);
+
+        let second = &snapshot.accounts[1];
+        assert_eq!(second.provider_kind, crate::domain::ProviderKind::Fastmail);
+        assert_eq!(second.smtp_port, 465);
+        assert_eq!(second.smtp_tls_mode, crate::domain::TlsMode::ImplicitTls);
+        assert!(!second.auto_saves_sent);
+        assert_eq!(second.envelope_from_mode, crate::domain::EnvelopeFromMode::SmtpAuthUser);
+        assert_eq!(second.sync_interval, crate::domain::SyncInterval::Minutes15);
+        assert!(!second.notifications_enabled);
+        assert_eq!(second.sender_identities.len(), 1);
+        assert_eq!(second.sender_identities[0].identity_id, id_fastmail);
+
+        assert_eq!(snapshot.accounts[2].provider_kind, crate::domain::ProviderKind::Gmail);
+        assert_eq!(snapshot.accounts[2].sync_interval, crate::domain::SyncInterval::Minutes30);
+        assert_eq!(snapshot.accounts[3].provider_kind, crate::domain::ProviderKind::Custom);
+        assert_eq!(snapshot.accounts[3].imap_port, 1993);
+        assert_eq!(snapshot.accounts[3].imap_tls_mode, crate::domain::TlsMode::RequiredStartTls);
+        assert_eq!(snapshot.accounts[3].smtp_port, 2587);
+        assert_eq!(snapshot.accounts[3].smtp_tls_mode, crate::domain::TlsMode::ImplicitTls);
+        assert_eq!(snapshot.accounts[3].sync_interval, crate::domain::SyncInterval::Manual);
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn open_rejects_future_schema_version_and_reopens_v1_without_overwriting_backup() {
+        let (root, paths) = temp_paths("schema-ver");
+        let store = SqliteStore::open(paths.clone()).await.expect("open clean v1");
+        let acct_id = AccountId::new_v7().to_string();
+        let acct_clone = acct_id.clone();
+        store
+            .write_immediate("seed_row", move |conn| insert_test_account(conn, &acct_clone))
+            .await
+            .expect("seed account");
+        store.shutdown().await.expect("shutdown v1");
+
+        std::fs::write(paths.db_backup_path(), b"sentinel-v0-backup").expect("write backup sentinel");
+
+        let reopened = SqliteStore::open(paths.clone()).await.expect("reopen v1");
+        assert_eq!(
+            std::fs::read(paths.db_backup_path()).expect("read sentinel backup"),
+            b"sentinel-v0-backup"
+        );
+        let snap = reopened.load_snapshot().await.expect("load reopened snapshot");
+        assert_eq!(snap.accounts.len(), 1);
+        assert_eq!(snap.accounts[0].account_id.as_str(), acct_id);
+        reopened.shutdown().await.expect("shutdown reopened");
+
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open raw db");
+            conn.execute_batch("PRAGMA user_version = 2;")
+                .expect("set future version");
+        }
+
+        let err = match SqliteStore::open(paths.clone()).await {
+            Ok(_) => panic!("future schema version 2 must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            CoreError::Storage {
+                op: "check_schema_version",
+                kind: StorageErrorKind::SchemaVersionMismatch
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn write_immediate_rolls_back_when_commit_fails_and_read_pool_drains_on_shutdown() {
+        let (root, paths) = temp_paths("commit-drain");
+        let store = SqliteStore::open(paths).await.expect("open store");
+        let pool = store.read_pool().clone();
+
+        // Force COMMIT failure using an invalid deferred FK constraint so subsequent writes still succeed.
+        let acct_id = AccountId::new_v7().to_string();
+        let bad_id = AccountId::new_v7().to_string();
+        let err = store
+            .write_immediate("force_commit_error", move |conn| {
+                conn.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Orphan', 'orphan@example.test', 1, '2026-11-30T00:00:00Z', 1000)",
+                    rusqlite::params![SenderIdentityId::new_v7().to_string(), bad_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect_err("deferred FK failure on COMMIT must fail");
+        assert_eq!(
+            err,
+            CoreError::Storage {
+                op: "force_commit_error",
+                kind: StorageErrorKind::ConstraintViolation
+            }
+        );
+
+        store
+            .write_immediate("post_commit_error_write", move |conn| {
+                insert_test_account(conn, &acct_id)
+            })
+            .await
+            .expect("writer remains usable after COMMIT failure");
+
+        store.shutdown().await.expect("shutdown drains read pool");
+        let post_shutdown = pool
+            .read("after_shutdown", |conn| conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)))
+            .await
+            .expect_err("closed read pool rejects new reads");
+        assert_eq!(
+            post_shutdown,
+            CoreError::Runtime {
+                op: "after_shutdown",
+                reason: "read_pool_closed"
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

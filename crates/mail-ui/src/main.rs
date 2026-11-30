@@ -1,0 +1,129 @@
+#![windows_subsystem = "windows"]
+
+//! Deterministic Windows entry point and single Tokio runtime bootstrap for `m41-mail.exe`.
+
+mod app;
+mod platform;
+mod theme;
+
+use std::sync::{Arc, OnceLock};
+
+use iced::{Size, window};
+use mail_core::logging;
+use mail_core::service::CoreHandle;
+use mail_core::storage_paths::AppPaths;
+
+use crate::app::AppState;
+use crate::platform::single_instance::{SingleInstanceError, SingleInstanceGuard};
+use crate::theme::tokens;
+
+static BOOT_RUNTIME: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
+
+struct SharedTokioExecutor(Arc<tokio::runtime::Runtime>);
+
+impl iced::Executor for SharedTokioExecutor {
+    fn new() -> Result<Self, iced::futures::io::Error> {
+        if let Some(rt) = BOOT_RUNTIME.get() {
+            Ok(Self(Arc::clone(rt)))
+        } else {
+            Ok(Self(Arc::new(tokio::runtime::Runtime::new()?)))
+        }
+    }
+
+    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        drop(self.0.spawn(future));
+    }
+
+    fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
+        self.0.block_on(future)
+    }
+
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.0.enter();
+        f()
+    }
+}
+
+fn main() -> iced::Result {
+    // Install ring as the sole rustls crypto provider before any TLS or async work.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // Lock single instance per user SID before opening rotating logs or SQLite.
+    let _instance_guard = match SingleInstanceGuard::acquire() {
+        Ok(guard) => guard,
+        Err(SingleInstanceError::AlreadyRunning) => {
+            return Ok(());
+        }
+        Err(err) => {
+            eprintln!("m41-mail fatal single-instance mutex error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let paths = match AppPaths::resolve_default() {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("m41-mail fatal path error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(err) = paths.ensure_log_dir() {
+        eprintln!("m41-mail fatal log dir protection error: {err}");
+        std::process::exit(1);
+    }
+
+    if let Err(err) = logging::init_logging(&paths.logs_dir()) {
+        eprintln!("m41-mail fatal logging error: {err}");
+        std::process::exit(1);
+    }
+
+    if let Err(err) = paths.ensure_protected_dirs() {
+        tracing::error!(target: "mail_ui::boot", "protected_dirs_failed={err}");
+        std::process::exit(1);
+    }
+
+    // Keep one shared Tokio runtime across core boot and the Iced event loop.
+    let runtime = Arc::new(
+        tokio::runtime::Runtime::new().expect("create single tokio runtime for m41-mail"),
+    );
+    let _ = BOOT_RUNTIME.set(Arc::clone(&runtime));
+
+    let (core, snapshot) = match runtime.block_on(async {
+        let core = Arc::new(CoreHandle::boot(paths).await?);
+        let snapshot = core.snapshot().await?;
+        Ok::<_, mail_core::error::CoreError>((core, snapshot))
+    }) {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!(target: "mail_ui::boot", "core_boot_failed={err}");
+            std::process::exit(1);
+        }
+    };
+
+    let window_settings = window::Settings {
+        size: Size::new(tokens::DEFAULT_WINDOW_WIDTH, tokens::DEFAULT_WINDOW_HEIGHT),
+        min_size: Some(Size::new(tokens::MIN_WINDOW_WIDTH, tokens::MIN_WINDOW_HEIGHT)),
+        position: window::Position::Centered,
+        decorations: true,
+        resizable: true,
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    };
+
+    iced::application(
+        move || AppState::new(Arc::clone(&core), snapshot.clone()),
+        AppState::update,
+        AppState::view,
+    )
+    .title(AppState::title)
+    .theme(AppState::theme)
+    .subscription(AppState::subscription)
+    .executor::<SharedTokioExecutor>()
+    .default_font(tokens::FONT_SANS_REGULAR)
+    .font(tokens::FONT_PLUS_JAKARTA_REGULAR)
+    .font(tokens::FONT_PLUS_JAKARTA_MEDIUM)
+    .font(tokens::FONT_PLUS_JAKARTA_SEMI_BOLD)
+    .window(window_settings)
+    .run()
+}

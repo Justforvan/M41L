@@ -1,0 +1,24 @@
+[package]
+name = "mail-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "m41-mail"
+path = "src/main.rs"
+
+[dependencies]
+iced = { workspace = true }
+mail-core = { path = "../mail-core" }
+ring = { workspace = true }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+windows = { workspace = true }
+
+[build-dependencies]
+winresource = { workspace = true }

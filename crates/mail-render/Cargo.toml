@@ -1,0 +1,15 @@
+[package]
+name = "mail-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Optional Tier 2 HTML rasterization seam (disabled in v1.0).
+blitz = []
+
+[dependencies]
+thiserror = { workspace = true }
