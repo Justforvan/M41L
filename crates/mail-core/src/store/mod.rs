@@ -6,15 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
-use rusqlite::{Connection as SyncConnection, OpenFlags};
+use rusqlite::{Connection as SyncConnection, OpenFlags, OptionalExtension};
 use tokio::sync::Semaphore;
 use tokio_rusqlite::Connection as AsyncConnection;
 
 use crate::domain::{
-    AccountId, AccountSummary, AppSettings, AppSnapshot, EnvelopeFromMode, ProviderKind,
-    SenderIdentity, SenderIdentityId, SyncInterval, TlsMode,
+    AccountId, AccountPreferenceUpdate, AccountSummary, AppSettings, AppSnapshot, EnvelopeFromMode,
+    ProviderKind, SenderIdentity, SenderIdentityId, SyncInterval, TlsMode,
+    validate_sender_identity_input,
 };
 use crate::error::{CoreError, StorageErrorKind};
+use crate::presets::preset_for;
 use crate::storage_paths::AppPaths;
 
 /// Current local SQLite schema version.
@@ -168,6 +170,22 @@ pub struct NewAccountRecord {
     pub notifications_enabled: bool,
 }
 
+/// Record updated atomically by `SqliteStore::update_account_connection`.
+#[derive(Debug, Clone)]
+pub struct UpdateAccountConnectionRecord {
+    pub account_id: AccountId,
+    pub display_name: String,
+    pub provider_kind: ProviderKind,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls_mode: TlsMode,
+    pub imap_username: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls_mode: TlsMode,
+    pub smtp_username: String,
+}
+
 /// Durable SQLite WAL store pairing one dedicated writer thread with a bounded read pool.
 pub struct SqliteStore {
     paths: AppPaths,
@@ -219,6 +237,19 @@ impl SqliteStore {
             .await
     }
 
+    /// Loads one account summary with its decoupled sender identities from the read-only pool.
+    pub async fn load_account_summary(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Option<AccountSummary>, CoreError> {
+        let acct_id = account_id.clone();
+        self.read_pool
+            .read("load_account_summary", move |conn| {
+                load_account_summary_sync(conn, &acct_id)
+            })
+            .await
+    }
+
     /// Executes an exclusive write closure inside `BEGIN IMMEDIATE` on the single writer thread.
     pub async fn write_immediate<T, F>(&self, op: &'static str, f: F) -> Result<T, CoreError>
     where
@@ -244,6 +275,32 @@ impl SqliteStore {
             })
             .await
             .map_err(map_tokio_rusqlite_err(op))
+    }
+
+    async fn write_immediate_core<T, F>(&self, op: &'static str, f: F) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut SyncConnection) -> Result<T, CoreError> + Send + 'static,
+    {
+        self.writer
+            .call(move |conn| -> Result<Result<T, CoreError>, rusqlite::Error> {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                match f(conn) {
+                    Ok(value) => {
+                        if let Err(err) = conn.execute_batch("COMMIT;") {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                            return Err(err);
+                        }
+                        Ok(Ok(value))
+                    }
+                    Err(core_err) => {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                        Ok(Err(core_err))
+                    }
+                }
+            })
+            .await
+            .map_err(map_tokio_rusqlite_err(op))?
     }
 
     /// Atomically inserts a verified account, its default sender identity (`is_default = 1`),
@@ -338,6 +395,284 @@ impl SqliteStore {
         .await?;
 
         Ok(summary)
+    }
+
+    /// Atomically updates an existing account's connection fields in `BEGIN IMMEDIATE` without
+    /// modifying `sender_identities`, preserving `auto_saves_sent`/`envelope_from_mode` unless
+    /// `provider_kind` changes.
+    pub async fn update_account_connection(
+        &self,
+        record: UpdateAccountConnectionRecord,
+    ) -> Result<AccountSummary, CoreError> {
+        let now = Timestamp::now();
+        let now_iso = now.to_string();
+        let now_ms = now.as_millisecond();
+
+        self.write_immediate_core("update_account_connection", move |conn| {
+            let existing: Option<(String, i64, String)> = conn
+                .query_row(
+                    "SELECT provider_kind, auto_saves_sent, envelope_from_mode \
+                     FROM accounts WHERE account_id = ?1",
+                    rusqlite::params![record.account_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|err| CoreError::from_rusqlite("update_account_connection", &err))?;
+
+            let Some((existing_provider_raw, existing_auto_saves, existing_env_from_raw)) =
+                existing
+            else {
+                return Err(CoreError::Validation("Account not found"));
+            };
+
+            let existing_provider = ProviderKind::from_db_str(&existing_provider_raw)
+                .map_err(|_| CoreError::from_rusqlite("update_account_connection", &rusqlite::Error::InvalidQuery))?;
+            let existing_env_from = EnvelopeFromMode::from_db_str(&existing_env_from_raw)
+                .map_err(|_| CoreError::from_rusqlite("update_account_connection", &rusqlite::Error::InvalidQuery))?;
+
+            let (auto_saves_sent, envelope_from_mode) = if existing_provider == record.provider_kind
+            {
+                (existing_auto_saves != 0, existing_env_from)
+            } else {
+                let preset = preset_for(record.provider_kind);
+                (preset.auto_saves_sent, preset.envelope_from_mode)
+            };
+
+            let affected = conn
+                .execute(
+                    "UPDATE accounts SET \
+                        display_name = ?1, \
+                        provider_kind = ?2, \
+                        imap_host = ?3, \
+                        imap_port = ?4, \
+                        imap_tls_mode = ?5, \
+                        imap_username = ?6, \
+                        smtp_host = ?7, \
+                        smtp_port = ?8, \
+                        smtp_tls_mode = ?9, \
+                        smtp_username = ?10, \
+                        auto_saves_sent = ?11, \
+                        envelope_from_mode = ?12, \
+                        updated_at = ?13, \
+                        updated_at_ms = ?14 \
+                     WHERE account_id = ?15",
+                    rusqlite::params![
+                        record.display_name,
+                        record.provider_kind.as_db_str(),
+                        record.imap_host,
+                        record.imap_port,
+                        record.imap_tls_mode.as_db_str(),
+                        record.imap_username,
+                        record.smtp_host,
+                        record.smtp_port,
+                        record.smtp_tls_mode.as_db_str(),
+                        record.smtp_username,
+                        i64::from(auto_saves_sent),
+                        envelope_from_mode.as_db_str(),
+                        now_iso,
+                        now_ms,
+                        record.account_id.as_str(),
+                    ],
+                )
+                .map_err(|err| CoreError::from_rusqlite("update_account_connection", &err))?;
+
+            if affected != 1 {
+                return Err(CoreError::Validation("Account not found"));
+            }
+
+            load_account_summary_inner(conn, &record.account_id)
+                .map_err(|err| CoreError::from_rusqlite("update_account_connection", &err))?
+                .ok_or(CoreError::Validation("Account not found"))
+        })
+        .await
+    }
+
+    /// Atomically applies an offline sender-identity preference mutation in one `BEGIN IMMEDIATE`
+    /// transaction while enforcing `UNIQUE(account_id) WHERE is_default = 1` and deletion guards.
+    pub async fn apply_account_preference_update(
+        &self,
+        account_id: &AccountId,
+        update: AccountPreferenceUpdate,
+    ) -> Result<AccountSummary, CoreError> {
+        let acct_id = account_id.clone();
+        let now = Timestamp::now();
+        let now_iso = now.to_string();
+        let now_ms = now.as_millisecond();
+
+        self.write_immediate_core("apply_account_preference_update", move |conn| {
+            let account_exists = conn
+                .query_row(
+                    "SELECT 1 FROM accounts WHERE account_id = ?1",
+                    rusqlite::params![acct_id.as_str()],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|err| CoreError::from_rusqlite("apply_account_preference_update", &err))?
+                .is_some();
+            if !account_exists {
+                return Err(CoreError::Validation("Account not found"));
+            }
+
+            match update {
+                AccountPreferenceUpdate::AddSenderIdentity {
+                    display_name,
+                    email_address,
+                } => {
+                    validate_sender_identity_input(&display_name, &email_address)?;
+                    let identity_id = SenderIdentityId::new_v7();
+                    conn.execute(
+                        "INSERT INTO sender_identities (
+                            identity_id, account_id, display_name, email_address, is_default,
+                            created_at, created_at_ms
+                        ) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                        rusqlite::params![
+                            identity_id.as_str(),
+                            acct_id.as_str(),
+                            display_name.trim(),
+                            email_address.trim(),
+                            now_iso,
+                            now_ms,
+                        ],
+                    )
+                    .map_err(|err| {
+                        CoreError::from_rusqlite("apply_account_preference_update", &err)
+                    })?;
+                }
+                AccountPreferenceUpdate::SetDefaultSenderIdentity { identity_id } => {
+                    if !sender_identity_exists(conn, &acct_id, &identity_id)? {
+                        return Err(CoreError::Validation("Sender identity not found"));
+                    }
+                    // Clear existing default first so UNIQUE(account_id) WHERE is_default = 1 never conflicts.
+                    conn.execute(
+                        "UPDATE sender_identities SET is_default = 0 WHERE account_id = ?1 AND is_default = 1",
+                        rusqlite::params![acct_id.as_str()],
+                    )
+                    .map_err(|err| {
+                        CoreError::from_rusqlite("apply_account_preference_update", &err)
+                    })?;
+                    let affected = conn
+                        .execute(
+                            "UPDATE sender_identities SET is_default = 1 WHERE identity_id = ?1 AND account_id = ?2",
+                            rusqlite::params![identity_id.as_str(), acct_id.as_str()],
+                        )
+                        .map_err(|err| {
+                            CoreError::from_rusqlite("apply_account_preference_update", &err)
+                        })?;
+                    if affected != 1 {
+                        return Err(CoreError::Validation("Sender identity not found"));
+                    }
+                }
+                AccountPreferenceUpdate::DeleteSenderIdentity {
+                    identity_id,
+                    promote_default_to,
+                } => {
+                    let target_default: Option<i64> = conn
+                        .query_row(
+                            "SELECT is_default FROM sender_identities WHERE identity_id = ?1 AND account_id = ?2",
+                            rusqlite::params![identity_id.as_str(), acct_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            CoreError::from_rusqlite("apply_account_preference_update", &err)
+                        })?;
+                    let Some(is_default_flag) = target_default else {
+                        return Err(CoreError::Validation("Sender identity not found"));
+                    };
+
+                    let total_count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sender_identities WHERE account_id = ?1",
+                            rusqlite::params![acct_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .map_err(|err| {
+                            CoreError::from_rusqlite("apply_account_preference_update", &err)
+                        })?;
+                    if total_count <= 1 {
+                        return Err(CoreError::Validation("Cannot delete sole sender identity"));
+                    }
+
+                    let target_is_default = is_default_flag != 0;
+                    if target_is_default {
+                        let Some(next_id) = promote_default_to else {
+                            return Err(CoreError::Validation(
+                                "Cannot delete default sender identity",
+                            ));
+                        };
+                        if next_id == identity_id {
+                            return Err(CoreError::Validation(
+                                "Cannot promote deleted sender identity",
+                            ));
+                        }
+                        if !sender_identity_exists(conn, &acct_id, &next_id)? {
+                            return Err(CoreError::Validation("Sender identity not found"));
+                        }
+
+                        // Delete old default before promoting next_id so the partial unique index stays valid.
+                        conn.execute(
+                            "DELETE FROM sender_identities WHERE identity_id = ?1 AND account_id = ?2",
+                            rusqlite::params![identity_id.as_str(), acct_id.as_str()],
+                        )
+                        .map_err(|err| {
+                            CoreError::from_rusqlite("apply_account_preference_update", &err)
+                        })?;
+                        conn.execute(
+                            "UPDATE sender_identities SET is_default = 1 WHERE identity_id = ?1 AND account_id = ?2",
+                            rusqlite::params![next_id.as_str(), acct_id.as_str()],
+                        )
+                        .map_err(|err| {
+                            CoreError::from_rusqlite("apply_account_preference_update", &err)
+                        })?;
+                    } else {
+                        if let Some(next_id) = promote_default_to {
+                            if next_id == identity_id {
+                                return Err(CoreError::Validation(
+                                    "Cannot promote deleted sender identity",
+                                ));
+                            }
+                            if !sender_identity_exists(conn, &acct_id, &next_id)? {
+                                return Err(CoreError::Validation("Sender identity not found"));
+                            }
+                            conn.execute(
+                                "DELETE FROM sender_identities WHERE identity_id = ?1 AND account_id = ?2",
+                                rusqlite::params![identity_id.as_str(), acct_id.as_str()],
+                            )
+                            .map_err(|err| {
+                                CoreError::from_rusqlite("apply_account_preference_update", &err)
+                            })?;
+                            conn.execute(
+                                "UPDATE sender_identities SET is_default = 0 WHERE account_id = ?1 AND is_default = 1",
+                                rusqlite::params![acct_id.as_str()],
+                            )
+                            .map_err(|err| {
+                                CoreError::from_rusqlite("apply_account_preference_update", &err)
+                            })?;
+                            conn.execute(
+                                "UPDATE sender_identities SET is_default = 1 WHERE identity_id = ?1 AND account_id = ?2",
+                                rusqlite::params![next_id.as_str(), acct_id.as_str()],
+                            )
+                            .map_err(|err| {
+                                CoreError::from_rusqlite("apply_account_preference_update", &err)
+                            })?;
+                        } else {
+                            conn.execute(
+                                "DELETE FROM sender_identities WHERE identity_id = ?1 AND account_id = ?2",
+                                rusqlite::params![identity_id.as_str(), acct_id.as_str()],
+                            )
+                            .map_err(|err| {
+                                CoreError::from_rusqlite("apply_account_preference_update", &err)
+                            })?;
+                        }
+                    }
+                }
+            }
+
+            load_account_summary_inner(conn, &acct_id)
+                .map_err(|err| CoreError::from_rusqlite("apply_account_preference_update", &err))?
+                .ok_or(CoreError::Validation("Account not found"))
+        })
+        .await
     }
 
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)`, closes SQLite handles, and cleans `tmp/`.
@@ -465,6 +800,107 @@ fn apply_migrations(
     }
 }
 
+fn sender_identity_exists(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    identity_id: &SenderIdentityId,
+) -> Result<bool, CoreError> {
+    conn.query_row(
+        "SELECT 1 FROM sender_identities WHERE identity_id = ?1 AND account_id = ?2",
+        rusqlite::params![identity_id.as_str(), account_id.as_str()],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|opt| opt.is_some())
+    .map_err(|err| CoreError::from_rusqlite("apply_account_preference_update", &err))
+}
+
+fn decode_sender_identity_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SenderIdentity> {
+    let id_raw: String = row.get(0)?;
+    let acct_raw: String = row.get(1)?;
+    let display_name: String = row.get(2)?;
+    let email_address: String = row.get(3)?;
+    let is_default: i64 = row.get(4)?;
+    Ok(SenderIdentity {
+        identity_id: SenderIdentityId::parse(&id_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        account_id: AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        display_name,
+        email_address,
+        is_default: is_default != 0,
+    })
+}
+
+fn decode_account_row(
+    row: &rusqlite::Row<'_>,
+    sender_identities: Vec<SenderIdentity>,
+) -> rusqlite::Result<AccountSummary> {
+    let acct_raw: String = row.get(0)?;
+    let account_id = AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let provider_raw: String = row.get(2)?;
+    let imap_tls_raw: String = row.get(5)?;
+    let smtp_tls_raw: String = row.get(9)?;
+    let env_from_raw: String = row.get(12)?;
+    let sync_raw: String = row.get(13)?;
+
+    Ok(AccountSummary {
+        account_id,
+        display_name: row.get(1)?,
+        provider_kind: ProviderKind::from_db_str(&provider_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        imap_host: row.get(3)?,
+        imap_port: row.get::<_, u16>(4)?,
+        imap_tls_mode: TlsMode::from_db_str(&imap_tls_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        imap_username: row.get(6)?,
+        smtp_host: row.get(7)?,
+        smtp_port: row.get::<_, u16>(8)?,
+        smtp_tls_mode: TlsMode::from_db_str(&smtp_tls_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        smtp_username: row.get(10)?,
+        auto_saves_sent: row.get::<_, i64>(11)? != 0,
+        envelope_from_mode: EnvelopeFromMode::from_db_str(&env_from_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        sync_interval: SyncInterval::from_db_str(&sync_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        notifications_enabled: row.get::<_, i64>(14)? != 0,
+        sender_identities,
+    })
+}
+
+pub(crate) fn load_account_summary_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+) -> rusqlite::Result<Option<AccountSummary>> {
+    conn.execute_batch("BEGIN DEFERRED;")?;
+    let result = load_account_summary_inner(conn, account_id);
+    let _ = conn.execute_batch("COMMIT;");
+    result
+}
+
+fn load_account_summary_inner(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+) -> rusqlite::Result<Option<AccountSummary>> {
+    let mut ident_stmt = conn.prepare(
+        "SELECT identity_id, account_id, display_name, email_address, is_default \
+         FROM sender_identities WHERE account_id = ?1 \
+         ORDER BY is_default DESC, created_at_ms ASC",
+    )?;
+    let identities = ident_stmt
+        .query_map(rusqlite::params![account_id.as_str()], decode_sender_identity_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    conn.query_row(
+        "SELECT account_id, display_name, provider_kind, imap_host, imap_port, imap_tls_mode, \
+         imap_username, smtp_host, smtp_port, smtp_tls_mode, smtp_username, auto_saves_sent, \
+         envelope_from_mode, sync_interval, notifications_enabled \
+         FROM accounts WHERE account_id = ?1",
+        rusqlite::params![account_id.as_str()],
+        |row| decode_account_row(row, identities.clone()),
+    )
+    .optional()
+}
+
 pub(crate) fn load_snapshot_sync(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
     // Pin all three SELECTs to one consistent WAL read snapshot.
     conn.execute_batch("BEGIN DEFERRED;")?;
@@ -498,22 +934,7 @@ fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
          FROM sender_identities ORDER BY account_id ASC, is_default DESC, created_at_ms ASC",
     )?;
     let identities = ident_stmt
-        .query_map([], |row| {
-            let id_raw: String = row.get(0)?;
-            let acct_raw: String = row.get(1)?;
-            let display_name: String = row.get(2)?;
-            let email_address: String = row.get(3)?;
-            let is_default: i64 = row.get(4)?;
-            Ok(SenderIdentity {
-                identity_id: SenderIdentityId::parse(&id_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                account_id: AccountId::parse(&acct_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                display_name,
-                email_address,
-                is_default: is_default != 0,
-            })
-        })?
+        .query_map([], decode_sender_identity_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut acct_stmt = conn.prepare(
@@ -528,41 +949,12 @@ fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
             let acct_raw: String = row.get(0)?;
             let account_id =
                 AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
-            let provider_raw: String = row.get(2)?;
-            let imap_tls_raw: String = row.get(5)?;
-            let smtp_tls_raw: String = row.get(9)?;
-            let env_from_raw: String = row.get(12)?;
-            let sync_raw: String = row.get(13)?;
-
             let account_identities = identities
                 .iter()
                 .filter(|id| id.account_id == account_id)
                 .cloned()
                 .collect();
-
-            Ok(AccountSummary {
-                account_id,
-                display_name: row.get(1)?,
-                provider_kind: ProviderKind::from_db_str(&provider_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                imap_host: row.get(3)?,
-                imap_port: row.get::<_, u16>(4)?,
-                imap_tls_mode: TlsMode::from_db_str(&imap_tls_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                imap_username: row.get(6)?,
-                smtp_host: row.get(7)?,
-                smtp_port: row.get::<_, u16>(8)?,
-                smtp_tls_mode: TlsMode::from_db_str(&smtp_tls_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                smtp_username: row.get(10)?,
-                auto_saves_sent: row.get::<_, i64>(11)? != 0,
-                envelope_from_mode: EnvelopeFromMode::from_db_str(&env_from_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                sync_interval: SyncInterval::from_db_str(&sync_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                notifications_enabled: row.get::<_, i64>(14)? != 0,
-                sender_identities: account_identities,
-            })
+            decode_account_row(row, account_identities)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
@@ -1264,6 +1656,531 @@ mod tests {
             .expect("wal frame must have been checkpointed into m41.db.bak");
         assert_eq!(backed_up, "wal-frame-row");
         drop(bak_conn);
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_preserves_identities_and_quirks_or_applies_new_provider_defaults()
+    {
+        use super::{NewAccountRecord, UpdateAccountConnectionRecord};
+        use crate::domain::{EnvelopeFromMode, ProviderKind, SyncInterval, TlsMode};
+
+        let (root, paths) = temp_paths("update-conn");
+        let store = SqliteStore::open(paths).await.expect("open store");
+
+        let acct_id = AccountId::new_v7();
+        let ident_id = SenderIdentityId::new_v7();
+        let inserted = store
+            .insert_account_with_default_identity(NewAccountRecord {
+                account_id: acct_id.clone(),
+                default_identity_id: ident_id.clone(),
+                display_name: String::from("Personal"),
+                identity_display_name: String::from("Personal"),
+                from_email: String::from("hello@m41domain.example"),
+                provider_kind: ProviderKind::ICloud,
+                imap_host: String::from("imap.mail.me.com"),
+                imap_port: 993,
+                imap_tls_mode: TlsMode::ImplicitTls,
+                imap_username: String::from("alice"),
+                smtp_host: String::from("smtp.mail.me.com"),
+                smtp_port: 587,
+                smtp_tls_mode: TlsMode::RequiredStartTls,
+                smtp_username: String::from("alice@icloud.com"),
+                auto_saves_sent: true,
+                envelope_from_mode: EnvelopeFromMode::SmtpAuthUser,
+                sync_interval: SyncInterval::Minutes15,
+                notifications_enabled: false,
+            })
+            .await
+            .expect("insert account");
+        assert_eq!(inserted.envelope_from_mode, EnvelopeFromMode::SmtpAuthUser);
+
+        assert!(
+            store
+                .load_account_summary(&AccountId::new_v7())
+                .await
+                .expect("missing lookup")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .load_account_summary(&acct_id)
+                .await
+                .expect("existing lookup")
+                .expect("some summary"),
+            inserted
+        );
+
+        // Same provider_kind preserves existing envelope_from_mode/auto_saves_sent and sender_identities.
+        let same_provider = store
+            .update_account_connection(UpdateAccountConnectionRecord {
+                account_id: acct_id.clone(),
+                display_name: String::from("Personal Updated"),
+                provider_kind: ProviderKind::ICloud,
+                imap_host: String::from("imap2.mail.me.com"),
+                imap_port: 1993,
+                imap_tls_mode: TlsMode::RequiredStartTls,
+                imap_username: String::from("alice-new"),
+                smtp_host: String::from("smtp2.mail.me.com"),
+                smtp_port: 2587,
+                smtp_tls_mode: TlsMode::ImplicitTls,
+                smtp_username: String::from("alice2@icloud.com"),
+            })
+            .await
+            .expect("update same provider");
+        assert_eq!(same_provider.display_name, "Personal Updated");
+        assert_eq!(same_provider.imap_host, "imap2.mail.me.com");
+        assert_eq!(same_provider.imap_port, 1993);
+        assert_eq!(same_provider.imap_tls_mode, TlsMode::RequiredStartTls);
+        assert_eq!(same_provider.imap_username, "alice-new");
+        assert_eq!(same_provider.smtp_host, "smtp2.mail.me.com");
+        assert_eq!(same_provider.smtp_port, 2587);
+        assert_eq!(same_provider.smtp_tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(same_provider.smtp_username, "alice2@icloud.com");
+        assert!(same_provider.auto_saves_sent);
+        assert_eq!(same_provider.envelope_from_mode, EnvelopeFromMode::SmtpAuthUser);
+        assert_eq!(same_provider.sync_interval, SyncInterval::Minutes15);
+        assert!(!same_provider.notifications_enabled);
+        assert_eq!(same_provider.sender_identities.len(), 1);
+        assert_eq!(same_provider.sender_identities[0].identity_id, ident_id);
+        assert_eq!(
+            same_provider.sender_identities[0].email_address,
+            "hello@m41domain.example"
+        );
+        assert_eq!(
+            store
+                .load_account_summary(&acct_id)
+                .await
+                .expect("round-trip same provider")
+                .expect("some summary"),
+            same_provider
+        );
+
+        // Switching provider_kind applies preset_for(Fastmail) defaults while still preserving sender_identities.
+        let switched = store
+            .update_account_connection(UpdateAccountConnectionRecord {
+                account_id: acct_id.clone(),
+                display_name: String::from("Fastmail"),
+                provider_kind: ProviderKind::Fastmail,
+                imap_host: String::from("imap.fastmail.com"),
+                imap_port: 993,
+                imap_tls_mode: TlsMode::ImplicitTls,
+                imap_username: String::from("alice@fastmail.fm"),
+                smtp_host: String::from("smtp.fastmail.com"),
+                smtp_port: 465,
+                smtp_tls_mode: TlsMode::ImplicitTls,
+                smtp_username: String::from("alice@fastmail.fm"),
+            })
+            .await
+            .expect("switch provider");
+        assert_eq!(switched.provider_kind, ProviderKind::Fastmail);
+        assert_eq!(switched.smtp_host, "smtp.fastmail.com");
+        assert_eq!(switched.smtp_port, 465);
+        assert_eq!(switched.smtp_tls_mode, TlsMode::ImplicitTls);
+        assert!(!switched.auto_saves_sent);
+        assert_eq!(switched.envelope_from_mode, EnvelopeFromMode::SenderIdentity);
+        assert_eq!(switched.sender_identities.len(), 1);
+        assert_eq!(switched.sender_identities[0].identity_id, ident_id);
+        assert_eq!(
+            store
+                .load_account_summary(&acct_id)
+                .await
+                .expect("round-trip switched provider")
+                .expect("some summary"),
+            switched
+        );
+
+        // Unknown account_id returns Validation("Account not found").
+        let missing = store
+            .update_account_connection(UpdateAccountConnectionRecord {
+                account_id: AccountId::new_v7(),
+                display_name: String::from("Ghost"),
+                provider_kind: ProviderKind::Custom,
+                imap_host: String::from("imap.example.test"),
+                imap_port: 993,
+                imap_tls_mode: TlsMode::ImplicitTls,
+                imap_username: String::from("u"),
+                smtp_host: String::from("smtp.example.test"),
+                smtp_port: 587,
+                smtp_tls_mode: TlsMode::RequiredStartTls,
+                smtp_username: String::from("u"),
+            })
+            .await
+            .expect_err("unknown account must fail");
+        assert_eq!(missing, CoreError::Validation("Account not found"));
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn apply_account_preference_update_enforces_identity_invariants_atomically() {
+        use super::NewAccountRecord;
+        use crate::domain::{
+            AccountPreferenceUpdate, EnvelopeFromMode, ProviderKind, SyncInterval, TlsMode,
+        };
+
+        let (root, paths) = temp_paths("ident-prefs");
+        let store = SqliteStore::open(paths.clone()).await.expect("open store");
+
+        let acct_a = AccountId::new_v7();
+        let ident_a1 = SenderIdentityId::new_v7();
+        let acct_b = AccountId::new_v7();
+        let ident_b1 = SenderIdentityId::new_v7();
+
+        for (acct_id, ident_id, email) in [
+            (&acct_a, &ident_a1, "primary@domain-a.example"),
+            (&acct_b, &ident_b1, "primary@domain-b.example"),
+        ] {
+            store
+                .insert_account_with_default_identity(NewAccountRecord {
+                    account_id: acct_id.clone(),
+                    default_identity_id: ident_id.clone(),
+                    display_name: String::from("User"),
+                    identity_display_name: String::from("User"),
+                    from_email: email.to_owned(),
+                    provider_kind: ProviderKind::ICloud,
+                    imap_host: String::from("imap.mail.me.com"),
+                    imap_port: 993,
+                    imap_tls_mode: TlsMode::ImplicitTls,
+                    imap_username: String::from("login-user"),
+                    smtp_host: String::from("smtp.mail.me.com"),
+                    smtp_port: 587,
+                    smtp_tls_mode: TlsMode::RequiredStartTls,
+                    smtp_username: String::from("login-user@icloud.com"),
+                    auto_saves_sent: true,
+                    envelope_from_mode: EnvelopeFromMode::SenderIdentity,
+                    sync_interval: SyncInterval::Minutes5,
+                    notifications_enabled: true,
+                })
+                .await
+                .expect("seed account");
+        }
+
+        // Cannot delete sole sender identity.
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a1.clone(),
+                        promote_default_to: None,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Cannot delete sole sender identity")
+        );
+
+        // Add non-default custom-domain identity without mutating auth usernames.
+        let added = store
+            .apply_account_preference_update(
+                &acct_a,
+                AccountPreferenceUpdate::AddSenderIdentity {
+                    display_name: String::from("  Support  "),
+                    email_address: String::from(" support@custom.example "),
+                },
+            )
+            .await
+            .expect("add identity");
+        assert_eq!(added.imap_username, "login-user");
+        assert_eq!(added.smtp_username, "login-user@icloud.com");
+        assert_eq!(added.sender_identities.len(), 2);
+        assert!(added.sender_identities[0].is_default);
+        assert_eq!(added.sender_identities[0].identity_id, ident_a1);
+        let ident_a2 = added.sender_identities[1].identity_id.clone();
+        assert!(!added.sender_identities[1].is_default);
+        assert_eq!(added.sender_identities[1].display_name, "Support");
+        assert_eq!(added.sender_identities[1].email_address, "support@custom.example");
+
+        // Cross-account or unknown identity_id rejected on SetDefaultSenderIdentity.
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::SetDefaultSenderIdentity {
+                        identity_id: ident_b1.clone(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Sender identity not found")
+        );
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::SetDefaultSenderIdentity {
+                        identity_id: SenderIdentityId::new_v7(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Sender identity not found")
+        );
+
+        // Cross-account and unknown DeleteSenderIdentity rejected leaving acct_b untouched.
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_b1.clone(),
+                        promote_default_to: None,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Sender identity not found")
+        );
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: SenderIdentityId::new_v7(),
+                        promote_default_to: None,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Sender identity not found")
+        );
+        let acct_b_summary = store
+            .load_account_summary(&acct_b)
+            .await
+            .expect("load acct_b")
+            .expect("acct_b exists");
+        assert_eq!(acct_b_summary.sender_identities.len(), 1);
+        assert_eq!(acct_b_summary.sender_identities[0].identity_id, ident_b1);
+        assert!(acct_b_summary.sender_identities[0].is_default);
+
+        // Mid-transaction trigger failure on promoting default proves write_immediate_core rolls back
+        // cleanly on BOTH SetDefaultSenderIdentity and default DeleteSenderIdentity + promote.
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db for trigger");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_promote_default BEFORE UPDATE ON sender_identities
+                 WHEN NEW.is_default = 1
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated promote failure');
+                 END;",
+            )
+            .expect("install promote trigger");
+        }
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::SetDefaultSenderIdentity {
+                        identity_id: ident_a2.clone(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Storage {
+                op: "apply_account_preference_update",
+                kind: StorageErrorKind::ConstraintViolation,
+            }
+        );
+        let after_failed_switch = store
+            .load_account_summary(&acct_a)
+            .await
+            .expect("load after failed switch")
+            .expect("acct_a");
+        assert_eq!(after_failed_switch.sender_identities.len(), 2);
+        assert_eq!(after_failed_switch.sender_identities[0].identity_id, ident_a1);
+        assert!(after_failed_switch.sender_identities[0].is_default);
+
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a1.clone(),
+                        promote_default_to: Some(ident_a2.clone()),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Storage {
+                op: "apply_account_preference_update",
+                kind: StorageErrorKind::ConstraintViolation,
+            }
+        );
+        let after_failed_del = store
+            .load_account_summary(&acct_a)
+            .await
+            .expect("load after failed promote delete")
+            .expect("acct_a");
+        assert_eq!(after_failed_del.sender_identities.len(), 2);
+        assert_eq!(after_failed_del.sender_identities[0].identity_id, ident_a1);
+        assert!(after_failed_del.sender_identities[0].is_default);
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db to drop trigger");
+            conn.execute_batch("DROP TRIGGER fail_promote_default;")
+                .expect("drop promote trigger");
+        }
+
+        // Switch default atomically to ident_a2.
+        let switched = store
+            .apply_account_preference_update(
+                &acct_a,
+                AccountPreferenceUpdate::SetDefaultSenderIdentity {
+                    identity_id: ident_a2.clone(),
+                },
+            )
+            .await
+            .expect("switch default");
+        assert_eq!(switched.sender_identities[0].identity_id, ident_a2);
+        assert!(switched.sender_identities[0].is_default);
+        assert_eq!(switched.sender_identities[1].identity_id, ident_a1);
+        assert!(!switched.sender_identities[1].is_default);
+
+        // Deleting default identity without promotion is rejected.
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a2.clone(),
+                        promote_default_to: None,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Cannot delete default sender identity")
+        );
+
+        // Self-promotion and cross-account promotion are rejected without mutating DB.
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a2.clone(),
+                        promote_default_to: Some(ident_a2.clone()),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Cannot promote deleted sender identity")
+        );
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a2.clone(),
+                        promote_default_to: Some(ident_b1.clone()),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Sender identity not found")
+        );
+
+        // Atomic delete-default + promote ident_a1 succeeds in one transaction.
+        let promoted = store
+            .apply_account_preference_update(
+                &acct_a,
+                AccountPreferenceUpdate::DeleteSenderIdentity {
+                    identity_id: ident_a2,
+                    promote_default_to: Some(ident_a1.clone()),
+                },
+            )
+            .await
+            .expect("atomic promote and delete");
+        assert_eq!(promoted.sender_identities.len(), 1);
+        assert_eq!(promoted.sender_identities[0].identity_id, ident_a1);
+        assert!(promoted.sender_identities[0].is_default);
+
+        // Add third & fourth identities to test non-default DeleteSenderIdentity with promote_default_to.
+        let with_third = store
+            .apply_account_preference_update(
+                &acct_a,
+                AccountPreferenceUpdate::AddSenderIdentity {
+                    display_name: String::from("Billing"),
+                    email_address: String::from("billing@custom.example"),
+                },
+            )
+            .await
+            .expect("add third");
+        let ident_a3 = with_third.sender_identities[1].identity_id.clone();
+
+        let with_fourth = store
+            .apply_account_preference_update(
+                &acct_a,
+                AccountPreferenceUpdate::AddSenderIdentity {
+                    display_name: String::from("Sales"),
+                    email_address: String::from("sales@custom.example"),
+                },
+            )
+            .await
+            .expect("add fourth");
+        let ident_a4 = with_fourth.sender_identities[2].identity_id.clone();
+
+        // Non-default delete rejects self-promotion and cross-account promotion.
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a3.clone(),
+                        promote_default_to: Some(ident_a3.clone()),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Cannot promote deleted sender identity")
+        );
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &acct_a,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a3.clone(),
+                        promote_default_to: Some(ident_b1),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Sender identity not found")
+        );
+
+        // Non-default delete with valid promote_default_to deletes target and promotes sibling atomically.
+        let after_non_default_promote = store
+            .apply_account_preference_update(
+                &acct_a,
+                AccountPreferenceUpdate::DeleteSenderIdentity {
+                    identity_id: ident_a3,
+                    promote_default_to: Some(ident_a4.clone()),
+                },
+            )
+            .await
+            .expect("delete non-default with valid promotion");
+        assert_eq!(after_non_default_promote.sender_identities.len(), 2);
+        assert_eq!(after_non_default_promote.sender_identities[0].identity_id, ident_a4);
+        assert!(after_non_default_promote.sender_identities[0].is_default);
+        assert_eq!(after_non_default_promote.sender_identities[1].identity_id, ident_a1);
+        assert!(!after_non_default_promote.sender_identities[1].is_default);
+
+        // Direct non-default delete (promote_default_to: None) leaves current default intact.
+        let after_del = store
+            .apply_account_preference_update(
+                &acct_a,
+                AccountPreferenceUpdate::DeleteSenderIdentity {
+                    identity_id: ident_a1,
+                    promote_default_to: None,
+                },
+            )
+            .await
+            .expect("delete non-default");
+        assert_eq!(after_del.sender_identities.len(), 1);
+        assert_eq!(after_del.sender_identities[0].identity_id, ident_a4);
+        assert!(after_del.sender_identities[0].is_default);
 
         store.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);

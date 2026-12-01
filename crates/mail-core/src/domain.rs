@@ -265,6 +265,40 @@ pub struct AddAccountRequest {
     pub smtp_password: SecretString,
 }
 
+/// Request payload for verifying and updating an existing account's connection settings.
+#[derive(Debug, Clone)]
+pub struct UpdateAccountConnectionRequest {
+    pub account_id: AccountId,
+    pub provider_kind: ProviderKind,
+    pub display_name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls_mode: TlsMode,
+    pub imap_username: String,
+    pub imap_password: Option<SecretString>,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls_mode: TlsMode,
+    pub smtp_username: String,
+    pub smtp_password: Option<SecretString>,
+}
+
+/// Offline preference mutations applied atomically to an account's decoupled sender identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountPreferenceUpdate {
+    AddSenderIdentity {
+        display_name: String,
+        email_address: String,
+    },
+    SetDefaultSenderIdentity {
+        identity_id: SenderIdentityId,
+    },
+    DeleteSenderIdentity {
+        identity_id: SenderIdentityId,
+        promote_default_to: Option<SenderIdentityId>,
+    },
+}
+
 /// Validates a bare ASCII RFC 5322 `local@domain` email address (no specials, whitespace, or CRLF).
 pub fn validate_email_address(email: &str) -> Result<(), CoreError> {
     if email.is_empty()
@@ -329,37 +363,64 @@ pub fn validate_host(host: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Validates all fields of an `AddAccountRequest` before any network, keyring, or DB work.
-pub fn validate_account_request(req: &AddAccountRequest) -> Result<(), CoreError> {
-    let display_name = req.display_name.trim();
+/// Validates display name and From email address for a decoupled sender identity.
+pub fn validate_sender_identity_input(
+    display_name: &str,
+    email_address: &str,
+) -> Result<(), CoreError> {
+    let display_name = display_name.trim();
     if display_name.is_empty() || display_name.chars().any(char::is_control) {
         return Err(CoreError::Validation("Name is required"));
     }
 
-    validate_email_address(req.from_email.trim())?;
-    validate_host(req.imap_host.trim())?;
-    if req.imap_port == 0 {
+    validate_email_address(email_address.trim())?;
+    Ok(())
+}
+
+fn validate_connection_endpoints(
+    provider_kind: ProviderKind,
+    display_name: &str,
+    imap_host: &str,
+    imap_port: u16,
+    imap_username: &str,
+    imap_password: Option<&SecretString>,
+    smtp_host: &str,
+    smtp_port: u16,
+    smtp_username: &str,
+    smtp_password: Option<&SecretString>,
+) -> Result<(), CoreError> {
+    let display_name = display_name.trim();
+    if display_name.is_empty() || display_name.chars().any(char::is_control) {
+        return Err(CoreError::Validation("Name is required"));
+    }
+
+    validate_host(imap_host.trim())?;
+    if imap_port == 0 {
         return Err(CoreError::Validation("Invalid IMAP port"));
     }
 
-    let imap_user = req.imap_username.trim();
+    let imap_user = imap_username.trim();
     if imap_user.is_empty() || imap_user.chars().any(char::is_control) {
         return Err(CoreError::Validation("IMAP username is required"));
     }
-    req.imap_password.validate()?;
+    if let Some(pw) = imap_password {
+        pw.validate()?;
+    }
 
-    validate_host(req.smtp_host.trim())?;
-    if req.smtp_port == 0 {
+    validate_host(smtp_host.trim())?;
+    if smtp_port == 0 {
         return Err(CoreError::Validation("Invalid SMTP port"));
     }
 
-    let smtp_user = req.smtp_username.trim();
+    let smtp_user = smtp_username.trim();
     if smtp_user.is_empty() || smtp_user.chars().any(char::is_control) {
         return Err(CoreError::Validation("SMTP username is required"));
     }
-    req.smtp_password.validate()?;
+    if let Some(pw) = smtp_password {
+        pw.validate()?;
+    }
 
-    if req.provider_kind == ProviderKind::ICloud {
+    if provider_kind == ProviderKind::ICloud {
         let valid_icloud_smtp = validate_email_address(smtp_user).is_ok()
             && smtp_user.to_ascii_lowercase().ends_with("@icloud.com");
         if !valid_icloud_smtp {
@@ -372,6 +433,41 @@ pub fn validate_account_request(req: &AddAccountRequest) -> Result<(), CoreError
     Ok(())
 }
 
+/// Validates all fields of an `AddAccountRequest` before any network, keyring, or DB work.
+pub fn validate_account_request(req: &AddAccountRequest) -> Result<(), CoreError> {
+    validate_sender_identity_input(&req.display_name, &req.from_email)?;
+    validate_connection_endpoints(
+        req.provider_kind,
+        &req.display_name,
+        &req.imap_host,
+        req.imap_port,
+        &req.imap_username,
+        Some(&req.imap_password),
+        &req.smtp_host,
+        req.smtp_port,
+        &req.smtp_username,
+        Some(&req.smtp_password),
+    )
+}
+
+/// Validates all fields of an `UpdateAccountConnectionRequest` before any network, keyring, or DB work.
+pub fn validate_update_account_connection_request(
+    req: &UpdateAccountConnectionRequest,
+) -> Result<(), CoreError> {
+    validate_connection_endpoints(
+        req.provider_kind,
+        &req.display_name,
+        &req.imap_host,
+        req.imap_port,
+        &req.imap_username,
+        req.imap_password.as_ref(),
+        &req.smtp_host,
+        req.smtp_port,
+        &req.smtp_username,
+        req.smtp_password.as_ref(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
@@ -380,7 +476,8 @@ mod tests {
 
     use super::{
         AccountId, AddAccountRequest, ProviderKind, SenderIdentityId, TlsMode,
-        validate_account_request, validate_email_address, validate_host,
+        UpdateAccountConnectionRequest, validate_account_request, validate_email_address,
+        validate_host, validate_sender_identity_input, validate_update_account_connection_request,
     };
     use crate::credentials::SecretString;
     use crate::error::CoreError;
@@ -583,6 +680,109 @@ mod tests {
             Err(CoreError::Validation(
                 "Password contains invalid control characters"
             ))
+        );
+    }
+
+    #[test]
+    fn validates_update_account_connection_and_sender_identity_inputs() {
+        let base = UpdateAccountConnectionRequest {
+            account_id: AccountId::new_v7(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("M41"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: None,
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: None,
+        };
+        assert!(validate_update_account_connection_request(&base).is_ok());
+
+        // Replacement password debug output must redact raw secret and validate rules.
+        let mut with_pw = base.clone();
+        with_pw.imap_password = Some(SecretString::new("new-secret-pw"));
+        with_pw.smtp_password = Some(SecretString::new("new-secret-pw"));
+        assert!(validate_update_account_connection_request(&with_pw).is_ok());
+        assert!(!format!("{with_pw:?}").contains("new-secret-pw"));
+
+        let mut bad_pw = base.clone();
+        bad_pw.imap_password = Some(SecretString::new(""));
+        assert_eq!(
+            validate_update_account_connection_request(&bad_pw),
+            Err(CoreError::Validation("Password is required"))
+        );
+
+        let mut bad_pw_ctrl = base.clone();
+        bad_pw_ctrl.smtp_password = Some(SecretString::new("bad\npass"));
+        assert_eq!(
+            validate_update_account_connection_request(&bad_pw_ctrl),
+            Err(CoreError::Validation(
+                "Password contains invalid control characters"
+            ))
+        );
+
+        let mut bad_pw_len = base.clone();
+        bad_pw_len.imap_password = Some(SecretString::new("🔐".repeat(501)));
+        assert_eq!(
+            validate_update_account_connection_request(&bad_pw_len),
+            Err(CoreError::Validation(
+                "Password exceeds 1000 UTF-16 code units"
+            ))
+        );
+
+        let mut bad_icloud = base.clone();
+        bad_icloud.smtp_username = String::from("alice@custom.example");
+        assert_eq!(
+            validate_update_account_connection_request(&bad_icloud),
+            Err(CoreError::Validation(
+                "iCloud SMTP username must end with @icloud.com"
+            ))
+        );
+
+        let mut bad_host = base.clone();
+        bad_host.imap_host = String::from("bad host");
+        assert_eq!(
+            validate_update_account_connection_request(&bad_host),
+            Err(CoreError::Validation("Invalid server host"))
+        );
+
+        let mut bad_port = base.clone();
+        bad_port.smtp_port = 0;
+        assert_eq!(
+            validate_update_account_connection_request(&bad_port),
+            Err(CoreError::Validation("Invalid SMTP port"))
+        );
+
+        let mut empty_name = base.clone();
+        empty_name.display_name = String::from("  ");
+        assert_eq!(
+            validate_update_account_connection_request(&empty_name),
+            Err(CoreError::Validation("Name is required"))
+        );
+
+        let mut empty_user = base;
+        empty_user.imap_username = String::from("");
+        assert_eq!(
+            validate_update_account_connection_request(&empty_user),
+            Err(CoreError::Validation("IMAP username is required"))
+        );
+
+        assert!(validate_sender_identity_input("Support", "support@m41domain.example").is_ok());
+        assert_eq!(
+            validate_sender_identity_input("  ", "support@m41domain.example"),
+            Err(CoreError::Validation("Name is required"))
+        );
+        assert_eq!(
+            validate_sender_identity_input("Bad\nName", "support@m41domain.example"),
+            Err(CoreError::Validation("Name is required"))
+        );
+        assert_eq!(
+            validate_sender_identity_input("Support", "not-an-email"),
+            Err(CoreError::Validation("Invalid From email address"))
         );
     }
 }

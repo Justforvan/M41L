@@ -3,23 +3,25 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
 
-use crate::credentials::{CredentialSlot, CredentialStore, WindowsCredentialStore};
+use crate::credentials::{CredentialSlot, CredentialStore, SecretString, WindowsCredentialStore};
 use crate::domain::{
-    AccountId, AccountSummary, AddAccountRequest, AppSnapshot, SenderIdentityId, SyncInterval,
-    validate_account_request,
+    AccountId, AccountPreferenceUpdate, AccountSummary, AddAccountRequest, AppSnapshot,
+    SenderIdentityId, SyncInterval, UpdateAccountConnectionRequest, validate_account_request,
+    validate_sender_identity_input, validate_update_account_connection_request,
 };
 use crate::error::CoreError;
 use crate::net::{ConnectionParams, ImapBackend, LettreSmtpBackend, RustlsImapBackend, SmtpBackend};
 use crate::presets::preset_for;
 use crate::storage_paths::AppPaths;
-use crate::store::{NewAccountRecord, ReadPool, SqliteStore};
+use crate::store::{NewAccountRecord, ReadPool, SqliteStore, UpdateAccountConnectionRecord};
 
 /// Lossless control events delivered from `mail-core` to `mail-ui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     SnapshotReady,
+    AccountUpdated(AccountId),
 }
 
 /// Coalesced refresh signals delivered from `mail-core` to `mail-ui`.
@@ -28,7 +30,58 @@ pub enum RefreshSignal {
     SnapshotChanged,
 }
 
-/// Serializes keyring writes against drop-triggered rollback deletes on cancellation.
+/// Per-slot keyring restoration plan (`None` = untouched, `Some(None)` = delete, `Some(Some(s))` = restore).
+#[derive(Clone)]
+struct SlotRestore {
+    imap: Option<Option<SecretString>>,
+    smtp: Option<Option<SecretString>>,
+}
+
+impl SlotRestore {
+    fn delete_both() -> Self {
+        Self {
+            imap: Some(None),
+            smtp: Some(None),
+        }
+    }
+
+    fn restore_slot(
+        creds: &dyn CredentialStore,
+        account_id: &AccountId,
+        slot: CredentialSlot,
+        target: &Option<Option<SecretString>>,
+    ) {
+        if let Some(prev) = target {
+            match prev {
+                Some(secret) => {
+                    let _ = creds.set(account_id, slot, secret);
+                }
+                None => {
+                    let _ = creds.delete(account_id, slot);
+                }
+            }
+        }
+    }
+
+    fn apply(&self, creds: &dyn CredentialStore, account_id: &AccountId) {
+        Self::restore_slot(creds, account_id, CredentialSlot::ImapPass, &self.imap);
+        Self::restore_slot(creds, account_id, CredentialSlot::SmtpPass, &self.smtp);
+    }
+}
+
+fn snapshot_slot(
+    creds: &dyn CredentialStore,
+    account_id: &AccountId,
+    slot: CredentialSlot,
+) -> Result<Option<SecretString>, CoreError> {
+    match creds.get(account_id, slot) {
+        Ok(secret) => Ok(Some(secret)),
+        Err(CoreError::MissingCredentials { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Serializes keyring writes against drop-triggered rollback restores on cancellation.
 struct KeyringWriteSync {
     cancelled: AtomicBool,
     op_lock: StdMutex<()>,
@@ -43,11 +96,13 @@ impl KeyringWriteSync {
     }
 }
 
-/// Best-effort rollback guard deleting keyring slots if `add_account` is cancelled before commit dispatch.
+/// Best-effort rollback guard restoring prior keyring slots if an async write is cancelled before commit dispatch.
 struct KeyringRollbackGuard {
     credentials: Arc<dyn CredentialStore>,
     account_id: AccountId,
     write_sync: Arc<KeyringWriteSync>,
+    restore: SlotRestore,
+    edit_guard: Option<OwnedMutexGuard<()>>,
     armed: bool,
 }
 
@@ -56,17 +111,22 @@ impl KeyringRollbackGuard {
         credentials: Arc<dyn CredentialStore>,
         account_id: AccountId,
         write_sync: Arc<KeyringWriteSync>,
+        restore: SlotRestore,
+        edit_guard: Option<OwnedMutexGuard<()>>,
     ) -> Self {
         Self {
             credentials,
             account_id,
             write_sync,
+            restore,
+            edit_guard,
             armed: true,
         }
     }
 
-    fn disarm(&mut self) {
+    fn disarm(&mut self) -> Option<OwnedMutexGuard<()>> {
         self.armed = false;
+        self.edit_guard.take()
     }
 }
 
@@ -79,10 +139,12 @@ impl Drop for KeyringRollbackGuard {
         let creds = Arc::clone(&self.credentials);
         let account_id = self.account_id.clone();
         let write_sync = Arc::clone(&self.write_sync);
+        let restore = self.restore.clone();
+        let edit_guard = self.edit_guard.take();
         let cleanup = move || {
             let _op = write_sync.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = creds.delete(&account_id, CredentialSlot::ImapPass);
-            let _ = creds.delete(&account_id, CredentialSlot::SmtpPass);
+            restore.apply(&*creds, &account_id);
+            drop(edit_guard);
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(cleanup);
@@ -97,6 +159,7 @@ pub struct CoreHandle {
     paths: AppPaths,
     read_pool: ReadPool,
     store: Arc<Mutex<Option<SqliteStore>>>,
+    keyring_edit_lock: Arc<Mutex<()>>,
     credentials: Arc<dyn CredentialStore>,
     imap: Arc<dyn ImapBackend>,
     smtp: Arc<dyn SmtpBackend>,
@@ -132,6 +195,7 @@ impl CoreHandle {
             paths,
             read_pool,
             store: Arc::new(Mutex::new(Some(store))),
+            keyring_edit_lock: Arc::new(Mutex::new(())),
             credentials,
             imap,
             smtp,
@@ -194,6 +258,8 @@ impl CoreHandle {
             Arc::clone(&self.credentials),
             account_id.clone(),
             Arc::clone(&write_sync),
+            SlotRestore::delete_both(),
+            None,
         );
 
         let creds_for_write = Arc::clone(&self.credentials);
@@ -321,6 +387,393 @@ impl CoreHandle {
         })?
     }
 
+    /// Loads persisted connection parameters and stored credentials for `account_id`, then runs
+    /// live IMAP and SMTP TLS verification without mutating SQLite or the OS keyring.
+    pub async fn test_account_connection(&self, account_id: &AccountId) -> Result<(), CoreError> {
+        let acct_id = account_id.clone();
+        let summary = self
+            .read_pool
+            .read("test_account_connection", move |conn| {
+                crate::store::load_account_summary_sync(conn, &acct_id)
+            })
+            .await?
+            .ok_or(CoreError::Validation("Account not found"))?;
+
+        // Load both stored slots upfront so missing credentials abort before any network probes.
+        let creds = Arc::clone(&self.credentials);
+        let acct_for_read = summary.account_id.clone();
+        let (imap_password, smtp_password) = tokio::task::spawn_blocking(move || {
+            let imap_pass = creds.get(&acct_for_read, CredentialSlot::ImapPass)?;
+            let smtp_pass = creds.get(&acct_for_read, CredentialSlot::SmtpPass)?;
+            Ok::<_, CoreError>((imap_pass, smtp_pass))
+        })
+        .await
+        .map_err(|_| CoreError::Runtime {
+            op: "test_account_connection_keyring",
+            reason: "keyring_task_panicked",
+        })??;
+
+        let imap_params = ConnectionParams {
+            host: summary.imap_host,
+            port: summary.imap_port,
+            tls_mode: summary.imap_tls_mode,
+            username: summary.imap_username,
+            password: imap_password,
+        };
+        self.imap.verify_connection(&imap_params).await?;
+
+        let smtp_params = ConnectionParams {
+            host: summary.smtp_host,
+            port: summary.smtp_port,
+            tls_mode: summary.smtp_tls_mode,
+            username: summary.smtp_username,
+            password: smtp_password,
+        };
+        self.smtp.verify_connection(&smtp_params).await?;
+
+        tracing::info!(
+            target: "mail_core::accounts",
+            account_id = %account_id,
+            "account_connection_verified"
+        );
+        Ok(())
+    }
+
+    /// Validates connection edits, reuses stored keyring passwords when omitted, verifies live
+    /// IMAP + SMTP TLS connections, updates keyring with previous-secret rollback on write/DB
+    /// failure or cancellation, commits SQLite atomically without touching `sender_identities`,
+    /// and emits lossless `CoreEvent::AccountUpdated` + `RefreshSignal::SnapshotChanged`.
+    pub async fn update_account_connection(
+        &self,
+        req: UpdateAccountConnectionRequest,
+    ) -> Result<AccountSummary, CoreError> {
+        validate_update_account_connection_request(&req)?;
+
+        let account_id = req.account_id.clone();
+        let acct_lookup = account_id.clone();
+        let _existing = self
+            .read_pool
+            .read("update_account_connection_lookup", move |conn| {
+                crate::store::load_account_summary_sync(conn, &acct_lookup)
+            })
+            .await?
+            .ok_or(CoreError::Validation("Account not found"))?;
+
+        let display_name = req.display_name.trim().to_owned();
+        let imap_host = req.imap_host.trim().to_owned();
+        let imap_username = req.imap_username.trim().to_owned();
+        let smtp_host = req.smtp_host.trim().to_owned();
+        let smtp_username = req.smtp_username.trim().to_owned();
+
+        let new_imap_pass = req.imap_password.clone();
+        let new_smtp_pass = req.smtp_password.clone();
+        let needs_keyring_write = new_imap_pass.is_some() || new_smtp_pass.is_some();
+
+        // Resolve verification passwords before network probes (blank slots reuse stored keyring secrets).
+        let (verify_imap_pass, verify_smtp_pass) = match (new_imap_pass.clone(), new_smtp_pass.clone()) {
+            (Some(imap_pw), Some(smtp_pw)) => (imap_pw, smtp_pw),
+            (opt_imap, opt_smtp) => {
+                let creds = Arc::clone(&self.credentials);
+                let acct_for_read = account_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let imap_pw = match opt_imap {
+                        Some(pw) => pw,
+                        None => creds.get(&acct_for_read, CredentialSlot::ImapPass)?,
+                    };
+                    let smtp_pw = match opt_smtp {
+                        Some(pw) => pw,
+                        None => creds.get(&acct_for_read, CredentialSlot::SmtpPass)?,
+                    };
+                    Ok::<_, CoreError>((imap_pw, smtp_pw))
+                })
+                .await
+                .map_err(|_| CoreError::Runtime {
+                    op: "update_account_keyring",
+                    reason: "keyring_task_panicked",
+                })??
+            }
+        };
+
+        let imap_params = ConnectionParams {
+            host: imap_host.clone(),
+            port: req.imap_port,
+            tls_mode: req.imap_tls_mode,
+            username: imap_username.clone(),
+            password: verify_imap_pass,
+        };
+        self.imap.verify_connection(&imap_params).await?;
+
+        let smtp_params = ConnectionParams {
+            host: smtp_host.clone(),
+            port: req.smtp_port,
+            tls_mode: req.smtp_tls_mode,
+            username: smtp_username.clone(),
+            password: verify_smtp_pass,
+        };
+        self.smtp.verify_connection(&smtp_params).await?;
+
+        // Serialize keyring snapshot/write/commit/rollback across concurrent connection edits.
+        let mut edit_guard = Some(Arc::clone(&self.keyring_edit_lock).lock_owned().await);
+        let mut keyring_guard: Option<KeyringRollbackGuard> = None;
+        let mut restore_plan: Option<SlotRestore> = None;
+
+        if needs_keyring_write {
+            let creds_for_snap = Arc::clone(&self.credentials);
+            let acct_for_snap = account_id.clone();
+            let snap_imap = new_imap_pass.is_some();
+            let snap_smtp = new_smtp_pass.is_some();
+            let restore = tokio::task::spawn_blocking(move || -> Result<SlotRestore, CoreError> {
+                let imap = if snap_imap {
+                    Some(snapshot_slot(
+                        &*creds_for_snap,
+                        &acct_for_snap,
+                        CredentialSlot::ImapPass,
+                    )?)
+                } else {
+                    None
+                };
+                let smtp = if snap_smtp {
+                    Some(snapshot_slot(
+                        &*creds_for_snap,
+                        &acct_for_snap,
+                        CredentialSlot::SmtpPass,
+                    )?)
+                } else {
+                    None
+                };
+                Ok(SlotRestore { imap, smtp })
+            })
+            .await
+            .map_err(|_| CoreError::Runtime {
+                op: "update_account_keyring",
+                reason: "keyring_task_panicked",
+            })??;
+
+            let write_sync = Arc::new(KeyringWriteSync::new());
+            keyring_guard = Some(KeyringRollbackGuard::new(
+                Arc::clone(&self.credentials),
+                account_id.clone(),
+                Arc::clone(&write_sync),
+                restore.clone(),
+                edit_guard.take(),
+            ));
+
+            let creds_for_write = Arc::clone(&self.credentials);
+            let acct_for_write = account_id.clone();
+            let write_sync_for_write = Arc::clone(&write_sync);
+            let restore_for_write = restore.clone();
+            let keyring_res = tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+                let _op = write_sync_for_write
+                    .op_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if write_sync_for_write.cancelled.load(Ordering::SeqCst) {
+                    return Err(CoreError::Runtime {
+                        op: "update_account_keyring",
+                        reason: "cancelled",
+                    });
+                }
+
+                let mut wrote_imap = false;
+                if let Some(imap_pw) = new_imap_pass {
+                    creds_for_write.set(&acct_for_write, CredentialSlot::ImapPass, &imap_pw)?;
+                    wrote_imap = true;
+                    if write_sync_for_write.cancelled.load(Ordering::SeqCst) {
+                        SlotRestore::restore_slot(
+                            &*creds_for_write,
+                            &acct_for_write,
+                            CredentialSlot::ImapPass,
+                            &restore_for_write.imap,
+                        );
+                        return Err(CoreError::Runtime {
+                            op: "update_account_keyring",
+                            reason: "cancelled",
+                        });
+                    }
+                }
+
+                if let Some(smtp_pw) = new_smtp_pass {
+                    if let Err(err) =
+                        creds_for_write.set(&acct_for_write, CredentialSlot::SmtpPass, &smtp_pw)
+                    {
+                        if wrote_imap {
+                            SlotRestore::restore_slot(
+                                &*creds_for_write,
+                                &acct_for_write,
+                                CredentialSlot::ImapPass,
+                                &restore_for_write.imap,
+                            );
+                        }
+                        return Err(err);
+                    }
+                    if write_sync_for_write.cancelled.load(Ordering::SeqCst) {
+                        restore_for_write.apply(&*creds_for_write, &acct_for_write);
+                        return Err(CoreError::Runtime {
+                            op: "update_account_keyring",
+                            reason: "cancelled",
+                        });
+                    }
+                }
+
+                Ok(())
+            })
+            .await
+            .map_err(|_| CoreError::Runtime {
+                op: "update_account_keyring",
+                reason: "keyring_task_panicked",
+            })?;
+
+            if let Err(err) = keyring_res {
+                let _edit = keyring_guard.take().and_then(|mut guard| guard.disarm());
+                return Err(err);
+            }
+            restore_plan = Some(restore);
+        }
+
+        let record = UpdateAccountConnectionRecord {
+            account_id: account_id.clone(),
+            display_name,
+            provider_kind: req.provider_kind,
+            imap_host,
+            imap_port: req.imap_port,
+            imap_tls_mode: req.imap_tls_mode,
+            imap_username,
+            smtp_host,
+            smtp_port: req.smtp_port,
+            smtp_tls_mode: req.smtp_tls_mode,
+            smtp_username,
+        };
+
+        let store_guard = Arc::clone(&self.store).lock_owned().await;
+        if store_guard.as_ref().is_none() {
+            drop(store_guard);
+            let edit_guard = keyring_guard
+                .take()
+                .and_then(|mut guard| guard.disarm())
+                .or_else(|| edit_guard.take());
+            if let Some(restore) = restore_plan {
+                let creds_for_rollback = Arc::clone(&self.credentials);
+                let acct_for_rollback = account_id;
+                let _ = tokio::task::spawn_blocking(move || {
+                    restore.apply(&*creds_for_rollback, &acct_for_rollback);
+                })
+                .await;
+            }
+            drop(edit_guard);
+            return Err(CoreError::Runtime {
+                op: "update_account_connection",
+                reason: "core_shut_down",
+            });
+        }
+
+        // Run SQLite commit and previous-secret reconciliation in an uncancelled task so dropping
+        // update_account_connection mid-commit cannot desync keyring and SQLite.
+        let edit_guard = keyring_guard
+            .take()
+            .and_then(|mut guard| guard.disarm())
+            .or_else(|| edit_guard.take());
+        let creds_for_commit = Arc::clone(&self.credentials);
+        let control_tx = self.control_tx.clone();
+        let refresh_tx = self.refresh_tx.clone();
+        let provider_kind = req.provider_kind;
+        let commit_task = tokio::spawn(async move {
+            let db_result = match store_guard.as_ref() {
+                Some(store) => store.update_account_connection(record).await,
+                None => Err(CoreError::Runtime {
+                    op: "update_account_connection",
+                    reason: "core_shut_down",
+                }),
+            };
+
+            match db_result {
+                Ok(summary) => {
+                    drop(store_guard);
+                    drop(edit_guard);
+                    tracing::info!(
+                        target: "mail_core::accounts",
+                        account_id = %account_id,
+                        provider = provider_kind.as_db_str(),
+                        "account_updated"
+                    );
+                    let _ = control_tx.send(CoreEvent::AccountUpdated(account_id));
+                    let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
+                    Ok(summary)
+                }
+                Err(db_err) => {
+                    if let Some(restore) = restore_plan {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            restore.apply(&*creds_for_commit, &account_id);
+                        })
+                        .await;
+                    }
+                    drop(store_guard);
+                    drop(edit_guard);
+                    Err(db_err)
+                }
+            }
+        });
+
+        commit_task.await.map_err(|_| CoreError::Runtime {
+            op: "update_account_connection",
+            reason: "commit_task_panicked",
+        })?
+    }
+
+    /// Applies an offline sender-identity preference mutation atomically in SQLite with zero
+    /// network or keyring calls, then emits `CoreEvent::AccountUpdated` + `RefreshSignal::SnapshotChanged`.
+    pub async fn update_account_preferences(
+        &self,
+        account_id: &AccountId,
+        update: AccountPreferenceUpdate,
+    ) -> Result<AccountSummary, CoreError> {
+        if let AccountPreferenceUpdate::AddSenderIdentity {
+            display_name,
+            email_address,
+        } = &update
+        {
+            validate_sender_identity_input(display_name, email_address)?;
+        }
+
+        let store_guard = Arc::clone(&self.store).lock_owned().await;
+        if store_guard.as_ref().is_none() {
+            return Err(CoreError::Runtime {
+                op: "update_account_preferences",
+                reason: "core_shut_down",
+            });
+        }
+
+        // Run SQLite commit and event delivery in an uncancelled task so dropping the future
+        // mid-commit still delivers AccountUpdated and SnapshotChanged.
+        let acct_id = account_id.clone();
+        let control_tx = self.control_tx.clone();
+        let refresh_tx = self.refresh_tx.clone();
+        let commit_task = tokio::spawn(async move {
+            let db_result = match store_guard.as_ref() {
+                Some(store) => store.apply_account_preference_update(&acct_id, update).await,
+                None => Err(CoreError::Runtime {
+                    op: "update_account_preferences",
+                    reason: "core_shut_down",
+                }),
+            };
+            drop(store_guard);
+
+            let summary = db_result?;
+            tracing::info!(
+                target: "mail_core::accounts",
+                account_id = %acct_id,
+                "account_preferences_updated"
+            );
+            let _ = control_tx.send(CoreEvent::AccountUpdated(acct_id));
+            let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
+            Ok(summary)
+        });
+
+        commit_task.await.map_err(|_| CoreError::Runtime {
+            op: "update_account_preferences",
+            reason: "commit_task_panicked",
+        })?
+    }
+
     /// Claims the lossless control-event receiver for the UI subscription.
     pub async fn take_control_receiver(&self) -> Option<mpsc::UnboundedReceiver<CoreEvent>> {
         self.control_rx.lock().await.take()
@@ -355,33 +808,44 @@ mod tests {
 
     use rusqlite::Connection as SyncConnection;
 
-    use super::{CoreHandle, RefreshSignal};
+    use super::{CoreEvent, CoreHandle, RefreshSignal};
     use crate::credentials::{
         CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
     };
-    use crate::domain::{AccountId, AddAccountRequest, EnvelopeFromMode, ProviderKind, TlsMode};
+    use crate::domain::{
+        AccountId, AccountPreferenceUpdate, AddAccountRequest, EnvelopeFromMode, ProviderKind,
+        SenderIdentityId, TlsMode, UpdateAccountConnectionRequest,
+    };
     use crate::error::{CoreError, StorageErrorKind};
     use crate::net::{BoxFuture, ConnectionParams, ImapBackend, SmtpBackend};
     use crate::storage_paths::AppPaths;
 
     struct StubImap {
         recorded: StdMutex<Vec<ConnectionParams>>,
-        result: Result<(), CoreError>,
+        result: StdMutex<Result<(), CoreError>>,
     }
 
     impl StubImap {
         fn ok() -> Self {
             Self {
                 recorded: StdMutex::new(Vec::new()),
-                result: Ok(()),
+                result: StdMutex::new(Ok(())),
             }
         }
 
         fn err(err: CoreError) -> Self {
             Self {
                 recorded: StdMutex::new(Vec::new()),
-                result: Err(err),
+                result: StdMutex::new(Err(err)),
             }
+        }
+
+        fn set_result(&self, res: Result<(), CoreError>) {
+            *self.result.lock().expect("lock") = res;
+        }
+
+        fn clear_calls(&self) {
+            self.recorded.lock().expect("lock").clear();
         }
 
         fn calls(&self) -> Vec<ConnectionParams> {
@@ -395,29 +859,37 @@ mod tests {
             params: &'a ConnectionParams,
         ) -> BoxFuture<'a, Result<(), CoreError>> {
             self.recorded.lock().expect("lock").push(params.clone());
-            let res = self.result.clone();
+            let res = self.result.lock().expect("lock").clone();
             Box::pin(async move { res })
         }
     }
 
     struct StubSmtp {
         recorded: StdMutex<Vec<ConnectionParams>>,
-        result: Result<(), CoreError>,
+        result: StdMutex<Result<(), CoreError>>,
     }
 
     impl StubSmtp {
         fn ok() -> Self {
             Self {
                 recorded: StdMutex::new(Vec::new()),
-                result: Ok(()),
+                result: StdMutex::new(Ok(())),
             }
         }
 
         fn err(err: CoreError) -> Self {
             Self {
                 recorded: StdMutex::new(Vec::new()),
-                result: Err(err),
+                result: StdMutex::new(Err(err)),
             }
+        }
+
+        fn set_result(&self, res: Result<(), CoreError>) {
+            *self.result.lock().expect("lock") = res;
+        }
+
+        fn clear_calls(&self) {
+            self.recorded.lock().expect("lock").clear();
         }
 
         fn calls(&self) -> Vec<ConnectionParams> {
@@ -431,7 +903,7 @@ mod tests {
             params: &'a ConnectionParams,
         ) -> BoxFuture<'a, Result<(), CoreError>> {
             self.recorded.lock().expect("lock").push(params.clone());
-            let res = self.result.clone();
+            let res = self.result.lock().expect("lock").clone();
             Box::pin(async move { res })
         }
     }
@@ -993,6 +1465,1323 @@ mod tests {
             snap2.settings.default_account_id,
             Some(summary.account_id),
             "existing default_account_id must not be overwritten"
+        );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_account_connection_happy_path_missing_credentials_and_auth_or_tls_failure() {
+        let root = std::env::temp_dir().join(format!("m41l-test-conn-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let imap = Arc::new(StubImap::ok());
+        let smtp = Arc::new(StubSmtp::ok());
+
+        let core = CoreHandle::boot_with_ports(
+            paths,
+            creds.clone(),
+            imap.clone(),
+            smtp.clone(),
+        )
+        .await
+        .expect("boot");
+
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let before_snap = core.snapshot().await.expect("before snap");
+        imap.clear_calls();
+        smtp.clear_calls();
+
+        // Happy path passes exact persisted ConnectionParams without mutating DB or keyring.
+        core.test_account_connection(&added.account_id)
+            .await
+            .expect("test connection ok");
+        let imap_calls = imap.calls();
+        let smtp_calls = smtp.calls();
+        assert_eq!(imap_calls.len(), 1);
+        assert_eq!(imap_calls[0].host, "imap.mail.me.com");
+        assert_eq!(imap_calls[0].port, 993);
+        assert_eq!(imap_calls[0].tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(imap_calls[0].username, "alice");
+        assert_eq!(imap_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+        assert_eq!(smtp_calls.len(), 1);
+        assert_eq!(smtp_calls[0].host, "smtp.mail.me.com");
+        assert_eq!(smtp_calls[0].port, 587);
+        assert_eq!(smtp_calls[0].tls_mode, TlsMode::RequiredStartTls);
+        assert_eq!(smtp_calls[0].username, "alice@icloud.com");
+        assert_eq!(smtp_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+        assert_eq!(core.snapshot().await.expect("after ok snap"), before_snap);
+        assert_eq!(creds.len(), 2);
+
+        // AuthRejected and TlsError propagate cleanly without mutating DB or keyring.
+        let auth_err = CoreError::AuthRejected {
+            host: String::from("imap.mail.me.com"),
+            port: 993,
+        };
+        imap.set_result(Err(auth_err.clone()));
+        assert_eq!(
+            core.test_account_connection(&added.account_id)
+                .await
+                .unwrap_err(),
+            auth_err
+        );
+
+        let tls_err = CoreError::TlsError {
+            host: String::from("smtp.mail.me.com"),
+            port: 587,
+            reason: "tls_handshake_failed",
+        };
+        imap.set_result(Ok(()));
+        smtp.set_result(Err(tls_err.clone()));
+        assert_eq!(
+            core.test_account_connection(&added.account_id)
+                .await
+                .unwrap_err(),
+            tls_err
+        );
+        assert_eq!(core.snapshot().await.expect("after err snap"), before_snap);
+        assert_eq!(creds.len(), 2);
+
+        // Missing smtp_pass or imap_pass aborts BEFORE any network probes.
+        smtp.set_result(Ok(()));
+        imap.clear_calls();
+        smtp.clear_calls();
+        creds
+            .delete(&added.account_id, CredentialSlot::SmtpPass)
+            .expect("delete smtp_pass");
+        assert_eq!(
+            core.test_account_connection(&added.account_id)
+                .await
+                .unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: added.account_id.clone()
+            }
+        );
+        assert!(imap.calls().is_empty(), "missing smtp_pass must abort before IMAP probe");
+        assert!(smtp.calls().is_empty(), "missing smtp_pass must abort before SMTP probe");
+
+        creds
+            .delete(&added.account_id, CredentialSlot::ImapPass)
+            .expect("delete imap_pass");
+        assert_eq!(
+            core.test_account_connection(&added.account_id)
+                .await
+                .unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: added.account_id.clone()
+            }
+        );
+        assert!(imap.calls().is_empty());
+        assert!(smtp.calls().is_empty());
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_blank_and_new_password_verification_validation_and_events() {
+        let root = std::env::temp_dir().join(format!("m41l-upd-conn-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let imap = Arc::new(StubImap::ok());
+        let smtp = Arc::new(StubSmtp::ok());
+
+        let core = CoreHandle::boot_with_ports(
+            paths,
+            creds.clone(),
+            imap.clone(),
+            smtp.clone(),
+        )
+        .await
+        .expect("boot");
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+        let mut refresh_rx = core.subscribe_refresh();
+
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let _ = refresh_rx.recv().await.expect("add refresh");
+        imap.clear_calls();
+        smtp.clear_calls();
+
+        // Validation failure (iCloud non-@icloud.com smtp_username) blocks network/keyring/DB.
+        let invalid_req = UpdateAccountConnectionRequest {
+            account_id: added.account_id.clone(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("M41"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: None,
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@custom.example"),
+            smtp_password: None,
+        };
+        assert_eq!(
+            core.update_account_connection(invalid_req).await.unwrap_err(),
+            CoreError::Validation("iCloud SMTP username must end with @icloud.com")
+        );
+        assert!(imap.calls().is_empty());
+        assert!(smtp.calls().is_empty());
+
+        // Blank password reuses stored keyring secrets, preserves sender_identities, emits AccountUpdated + SnapshotChanged.
+        let blank_pw_req = UpdateAccountConnectionRequest {
+            account_id: added.account_id.clone(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("  M41 Personal  "),
+            imap_host: String::from(" imap.mail.me.com "),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from(" alice-imap "),
+            imap_password: None,
+            smtp_host: String::from(" smtp.mail.me.com "),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from(" alice2@icloud.com "),
+            smtp_password: None,
+        };
+        let updated = core
+            .update_account_connection(blank_pw_req)
+            .await
+            .expect("blank password edit");
+        assert_eq!(updated.display_name, "M41 Personal");
+        assert_eq!(updated.imap_username, "alice-imap");
+        assert_eq!(updated.smtp_username, "alice2@icloud.com");
+        assert_eq!(updated.sender_identities, added.sender_identities);
+        let blank_imap_calls = imap.calls();
+        let blank_smtp_calls = smtp.calls();
+        assert_eq!(blank_imap_calls.len(), 1);
+        assert_eq!(blank_imap_calls[0].host, "imap.mail.me.com");
+        assert_eq!(blank_imap_calls[0].port, 993);
+        assert_eq!(blank_imap_calls[0].tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(blank_imap_calls[0].username, "alice-imap");
+        assert_eq!(blank_imap_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+        assert_eq!(blank_smtp_calls.len(), 1);
+        assert_eq!(blank_smtp_calls[0].host, "smtp.mail.me.com");
+        assert_eq!(blank_smtp_calls[0].port, 587);
+        assert_eq!(blank_smtp_calls[0].tls_mode, TlsMode::RequiredStartTls);
+        assert_eq!(blank_smtp_calls[0].username, "alice2@icloud.com");
+        assert_eq!(blank_smtp_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountUpdated(added.account_id.clone()))
+        );
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
+        );
+
+        // Verification failure on replacement password leaves keyring and SQLite untouched.
+        imap.clear_calls();
+        smtp.clear_calls();
+        let smtp_fail = CoreError::AuthRejected {
+            host: String::from("smtp.fastmail.com"),
+            port: 465,
+        };
+        smtp.set_result(Err(smtp_fail.clone()));
+        let fail_req = UpdateAccountConnectionRequest {
+            account_id: added.account_id.clone(),
+            provider_kind: ProviderKind::Fastmail,
+            display_name: String::from("Fastmail"),
+            imap_host: String::from("imap.fastmail.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice@fastmail.fm"),
+            imap_password: Some(SecretString::new("wrong-new-pass")),
+            smtp_host: String::from("smtp.fastmail.com"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("alice@fastmail.fm"),
+            smtp_password: Some(SecretString::new("wrong-new-pass")),
+        };
+        assert_eq!(
+            core.update_account_connection(fail_req).await.unwrap_err(),
+            smtp_fail
+        );
+        assert_eq!(
+            creds
+                .get(&added.account_id, CredentialSlot::ImapPass)
+                .expect("old imap")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            creds
+                .get(&added.account_id, CredentialSlot::SmtpPass)
+                .expect("old smtp")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            core.snapshot().await.expect("snap").accounts[0].display_name,
+            "M41 Personal"
+        );
+
+        // Passing replacement password verifies trimmed endpoints + new password, updates keyring, and emits events.
+        imap.clear_calls();
+        smtp.clear_calls();
+        smtp.set_result(Ok(()));
+        let new_pw_req = UpdateAccountConnectionRequest {
+            account_id: added.account_id.clone(),
+            provider_kind: ProviderKind::Fastmail,
+            display_name: String::from("  Fastmail  "),
+            imap_host: String::from(" imap.fastmail.com "),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from(" alice@fastmail.fm "),
+            imap_password: Some(SecretString::new("fresh-app-pass")),
+            smtp_host: String::from(" smtp.fastmail.com "),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from(" alice@fastmail.fm "),
+            smtp_password: Some(SecretString::new("fresh-app-pass")),
+        };
+        let replaced = core
+            .update_account_connection(new_pw_req)
+            .await
+            .expect("new password edit");
+        let new_imap_calls = imap.calls();
+        let new_smtp_calls = smtp.calls();
+        assert_eq!(new_imap_calls.len(), 1);
+        assert_eq!(new_imap_calls[0].host, "imap.fastmail.com");
+        assert_eq!(new_imap_calls[0].port, 993);
+        assert_eq!(new_imap_calls[0].tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(new_imap_calls[0].username, "alice@fastmail.fm");
+        assert_eq!(new_imap_calls[0].password.expose_secret(), "fresh-app-pass");
+        assert_eq!(new_smtp_calls.len(), 1);
+        assert_eq!(new_smtp_calls[0].host, "smtp.fastmail.com");
+        assert_eq!(new_smtp_calls[0].port, 465);
+        assert_eq!(new_smtp_calls[0].tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(new_smtp_calls[0].username, "alice@fastmail.fm");
+        assert_eq!(new_smtp_calls[0].password.expose_secret(), "fresh-app-pass");
+        assert_eq!(replaced.display_name, "Fastmail");
+        assert_eq!(replaced.provider_kind, ProviderKind::Fastmail);
+        assert!(!replaced.auto_saves_sent);
+        assert_eq!(replaced.sender_identities, added.sender_identities);
+        assert_eq!(
+            creds
+                .get(&added.account_id, CredentialSlot::ImapPass)
+                .expect("new imap")
+                .expose_secret(),
+            "fresh-app-pass"
+        );
+        assert_eq!(
+            creds
+                .get(&added.account_id, CredentialSlot::SmtpPass)
+                .expect("new smtp")
+                .expose_secret(),
+            "fresh-app-pass"
+        );
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountUpdated(added.account_id.clone()))
+        );
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
+        );
+
+        // Blank-password edit with missing stored credential aborts pre-network.
+        imap.clear_calls();
+        smtp.clear_calls();
+        creds
+            .delete(&added.account_id, CredentialSlot::ImapPass)
+            .expect("drop imap_pass");
+        let missing_slot_req = UpdateAccountConnectionRequest {
+            account_id: added.account_id.clone(),
+            provider_kind: ProviderKind::Fastmail,
+            display_name: String::from("Fastmail"),
+            imap_host: String::from("imap.fastmail.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice@fastmail.fm"),
+            imap_password: None,
+            smtp_host: String::from("smtp.fastmail.com"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("alice@fastmail.fm"),
+            smtp_password: None,
+        };
+        assert_eq!(
+            core.update_account_connection(missing_slot_req)
+                .await
+                .unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: added.account_id.clone()
+            }
+        );
+        assert!(imap.calls().is_empty());
+        assert!(smtp.calls().is_empty());
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_restores_previous_secrets_on_partial_keyring_sqlite_or_cancel_failure()
+    {
+        let root = std::env::temp_dir().join(format!("m41l-upd-rb-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let acct_id = added.account_id.clone();
+
+        let make_edit_req = |display_name: &str, pw: &str| UpdateAccountConnectionRequest {
+            account_id: acct_id.clone(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: display_name.to_owned(),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: Some(SecretString::new(pw)),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: Some(SecretString::new(pw)),
+        };
+
+        // 1) Partial keyring write failure (SmtpPass fails) restores previous ImapPass and skips SQLite.
+        creds.fail_writes_for(Some(CredentialSlot::SmtpPass));
+        assert_eq!(
+            core.update_account_connection(make_edit_req("ShouldNotSave", "temp-new-pass"))
+                .await
+                .unwrap_err(),
+            CoreError::Credentials {
+                op: "cred_set",
+                reason: "injected_write_failure",
+            }
+        );
+        creds.fail_writes_for(None);
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .expect("restored imap")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("intact smtp")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+
+        // 2) SQLite UPDATE failure restores BOTH previous secrets (never deleting them).
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_account_update BEFORE UPDATE ON accounts
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated update failure');
+                 END;",
+            )
+            .expect("install trigger");
+        }
+        assert_eq!(
+            core.update_account_connection(make_edit_req("TriggerFail", "pw-before-db-fail"))
+                .await
+                .unwrap_err(),
+            CoreError::Storage {
+                op: "update_account_connection",
+                kind: StorageErrorKind::ConstraintViolation,
+            }
+        );
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .expect("restored imap after db fail")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("restored smtp after db fail")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db");
+            conn.execute_batch("DROP TRIGGER fail_account_update;")
+                .expect("drop trigger");
+        }
+
+        // 3) Pre-commit cancellation after keyring writes restores BOTH previous secrets.
+        let store_lock = core.store.lock().await;
+        let core_bg = Arc::clone(&core);
+        let cancel_req = make_edit_req("CancelledEdit", "cancelled-new-pass");
+        let handle = tokio::spawn(async move {
+            core_bg.update_account_connection(cancel_req).await
+        });
+
+        for _ in 0..100 {
+            if creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .is_ok_and(|s| s.expose_secret() == "cancelled-new-pass")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("written before cancel")
+                .expose_secret(),
+            "cancelled-new-pass"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+        drop(store_lock);
+
+        for _ in 0..100 {
+            if creds
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .is_ok_and(|s| s.expose_secret() == "abcd-efgh-ijkl-mnop")
+                && creds
+                    .get(&acct_id, CredentialSlot::SmtpPass)
+                    .is_ok_and(|s| s.expose_secret() == "abcd-efgh-ijkl-mnop")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .expect("restored imap after cancel")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("restored smtp after cancel")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_mid_write_cancellation_restores_previous_secrets() {
+        let root =
+            std::env::temp_dir().join(format!("m41l-upd-midwrite-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+
+        struct BlockingUpdateStore {
+            inner: InMemoryCredentialStore,
+            block_next_imap: Arc<AtomicBool>,
+            started: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            set_returned: Arc<AtomicBool>,
+        }
+
+        impl CredentialStore for BlockingUpdateStore {
+            fn set(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+                secret: &SecretString,
+            ) -> Result<(), CoreError> {
+                let blocking = slot == CredentialSlot::ImapPass
+                    && self.block_next_imap.swap(false, Ordering::SeqCst);
+                if blocking {
+                    self.started.store(true, Ordering::SeqCst);
+                    while !self.release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                let res = self.inner.set(account_id, slot, secret);
+                if blocking {
+                    self.set_returned.store(true, Ordering::SeqCst);
+                }
+                res
+            }
+
+            fn get(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<SecretString, CoreError> {
+                self.inner.get(account_id, slot)
+            }
+
+            fn delete(&self, account_id: &AccountId, slot: CredentialSlot) -> Result<(), CoreError> {
+                self.inner.delete(account_id, slot)
+            }
+        }
+
+        let block_next_imap = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let set_returned = Arc::new(AtomicBool::new(false));
+        let creds = Arc::new(BlockingUpdateStore {
+            inner: InMemoryCredentialStore::new(),
+            block_next_imap: Arc::clone(&block_next_imap),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            set_returned: Arc::clone(&set_returned),
+        });
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths,
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let acct_id = added.account_id.clone();
+
+        block_next_imap.store(true, Ordering::SeqCst);
+        let core_bg = Arc::clone(&core);
+        let acct_for_req = acct_id.clone();
+        let handle = tokio::spawn(async move {
+            core_bg
+                .update_account_connection(UpdateAccountConnectionRequest {
+                    account_id: acct_for_req,
+                    provider_kind: ProviderKind::ICloud,
+                    display_name: String::from("MidWriteCancel"),
+                    imap_host: String::from("imap.mail.me.com"),
+                    imap_port: 993,
+                    imap_tls_mode: TlsMode::ImplicitTls,
+                    imap_username: String::from("alice"),
+                    imap_password: Some(SecretString::new("midwrite-new-pass")),
+                    smtp_host: String::from("smtp.mail.me.com"),
+                    smtp_port: 587,
+                    smtp_tls_mode: TlsMode::RequiredStartTls,
+                    smtp_username: String::from("alice@icloud.com"),
+                    smtp_password: Some(SecretString::new("midwrite-new-pass")),
+                })
+                .await
+        });
+
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started.load(Ordering::SeqCst));
+
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.store(true, Ordering::SeqCst);
+
+        for _ in 0..100 {
+            if set_returned.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(set_returned.load(Ordering::SeqCst));
+
+        for _ in 0..100 {
+            if creds
+                .inner
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .is_ok_and(|s| s.expose_secret() == "abcd-efgh-ijkl-mnop")
+                && creds
+                    .inner
+                    .get(&acct_id, CredentialSlot::SmtpPass)
+                    .is_ok_and(|s| s.expose_secret() == "abcd-efgh-ijkl-mnop")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            creds
+                .inner
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .expect("restored imap")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            creds
+                .inner
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("restored smtp")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_preferences_runs_offline_with_zero_network_or_keyring_calls() {
+        let root = std::env::temp_dir().join(format!("m41l-prefs-off-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+
+        // Seed account first, then reboot CoreHandle with failing network stubs and forbidden keyring store.
+        {
+            let creds = Arc::new(InMemoryCredentialStore::new());
+            let core_seed = CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds,
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot seed");
+            core_seed
+                .add_account(valid_icloud_request())
+                .await
+                .expect("seed account");
+            core_seed.shutdown().await.expect("shutdown seed");
+        }
+
+        struct ForbiddenCredentialStore;
+        impl CredentialStore for ForbiddenCredentialStore {
+            fn set(&self, _: &AccountId, _: CredentialSlot, _: &SecretString) -> Result<(), CoreError> {
+                panic!("update_account_preferences must never call CredentialStore::set");
+            }
+            fn get(&self, _: &AccountId, _: CredentialSlot) -> Result<SecretString, CoreError> {
+                panic!("update_account_preferences must never call CredentialStore::get");
+            }
+            fn delete(&self, _: &AccountId, _: CredentialSlot) -> Result<(), CoreError> {
+                panic!("update_account_preferences must never call CredentialStore::delete");
+            }
+        }
+
+        let imap = Arc::new(StubImap::err(CoreError::ConnectionFailed {
+            host: String::from("offline"),
+            port: 993,
+            reason: "offline",
+        }));
+        let smtp = Arc::new(StubSmtp::err(CoreError::ConnectionFailed {
+            host: String::from("offline"),
+            port: 587,
+            reason: "offline",
+        }));
+        let core = CoreHandle::boot_with_ports(
+            paths,
+            Arc::new(ForbiddenCredentialStore),
+            imap.clone(),
+            smtp.clone(),
+        )
+        .await
+        .expect("boot offline");
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+        let mut refresh_rx = core.subscribe_refresh();
+
+        let snap = core.snapshot().await.expect("snap");
+        let acct_id = snap.accounts[0].account_id.clone();
+        let orig_ident = snap.accounts[0].sender_identities[0].identity_id.clone();
+
+        // Invalid input rejected without mutating DB.
+        assert_eq!(
+            core.update_account_preferences(
+                &acct_id,
+                AccountPreferenceUpdate::AddSenderIdentity {
+                    display_name: String::from("Support"),
+                    email_address: String::from("not-an-email"),
+                },
+            )
+            .await
+            .unwrap_err(),
+            CoreError::Validation("Invalid From email address")
+        );
+
+        // Add non-default identity offline -> emits AccountUpdated + SnapshotChanged.
+        let after_add = core
+            .update_account_preferences(
+                &acct_id,
+                AccountPreferenceUpdate::AddSenderIdentity {
+                    display_name: String::from("Support"),
+                    email_address: String::from("support@m41domain.example"),
+                },
+            )
+            .await
+            .expect("add identity offline");
+        assert_eq!(after_add.imap_username, "alice");
+        assert_eq!(after_add.smtp_username, "alice@icloud.com");
+        assert_eq!(after_add.sender_identities.len(), 2);
+        let second_id = after_add.sender_identities[1].identity_id.clone();
+        assert!(!after_add.sender_identities[1].is_default);
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountUpdated(acct_id.clone()))
+        );
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
+        );
+
+        // Switch default offline.
+        let after_default = core
+            .update_account_preferences(
+                &acct_id,
+                AccountPreferenceUpdate::SetDefaultSenderIdentity {
+                    identity_id: second_id.clone(),
+                },
+            )
+            .await
+            .expect("set default offline");
+        assert_eq!(after_default.sender_identities[0].identity_id, second_id);
+        assert!(after_default.sender_identities[0].is_default);
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountUpdated(acct_id.clone()))
+        );
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
+        );
+
+        // Delete default with atomic promotion back to orig_ident offline.
+        let after_promote_del = core
+            .update_account_preferences(
+                &acct_id,
+                AccountPreferenceUpdate::DeleteSenderIdentity {
+                    identity_id: second_id,
+                    promote_default_to: Some(orig_ident.clone()),
+                },
+            )
+            .await
+            .expect("promote and delete offline");
+        assert_eq!(after_promote_del.sender_identities.len(), 1);
+        assert_eq!(after_promote_del.sender_identities[0].identity_id, orig_ident);
+        assert!(after_promote_del.sender_identities[0].is_default);
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountUpdated(acct_id.clone()))
+        );
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
+        );
+
+        // Sole remaining identity cannot be deleted.
+        assert_eq!(
+            core.update_account_preferences(
+                &acct_id,
+                AccountPreferenceUpdate::DeleteSenderIdentity {
+                    identity_id: orig_ident,
+                    promote_default_to: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            CoreError::Validation("Cannot delete sole sender identity")
+        );
+
+        // Unknown identity rejected cleanly.
+        assert_eq!(
+            core.update_account_preferences(
+                &acct_id,
+                AccountPreferenceUpdate::SetDefaultSenderIdentity {
+                    identity_id: SenderIdentityId::new_v7(),
+                },
+            )
+            .await
+            .unwrap_err(),
+            CoreError::Validation("Sender identity not found")
+        );
+
+        assert!(imap.calls().is_empty(), "zero IMAP calls allowed offline");
+        assert!(smtp.calls().is_empty(), "zero SMTP calls allowed offline");
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_recovers_missing_credentials_and_deletes_previously_missing_slot_on_db_rollback()
+    {
+        let root = std::env::temp_dir().join(format!("m41l-upd-missing-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = CoreHandle::boot_with_ports(
+            paths.clone(),
+            creds.clone(),
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("boot");
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let acct_id = added.account_id.clone();
+
+        let make_req = |display_name: &str, pw: &str| UpdateAccountConnectionRequest {
+            account_id: acct_id.clone(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: display_name.to_owned(),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: Some(SecretString::new(pw)),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: Some(SecretString::new(pw)),
+        };
+
+        // (a) When one slot is missing and SQLite UPDATE fails, rollback deletes the previously-missing slot
+        //     and restores the previously-present slot.
+        creds
+            .delete(&acct_id, CredentialSlot::ImapPass)
+            .expect("drop imap_pass");
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_missing_slot_update BEFORE UPDATE ON accounts
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated failure');
+                 END;",
+            )
+            .expect("install trigger");
+        }
+        assert_eq!(
+            core.update_account_connection(make_req("RollbackMissing", "temp-recovery-pass"))
+                .await
+                .unwrap_err(),
+            CoreError::Storage {
+                op: "update_account_connection",
+                kind: StorageErrorKind::ConstraintViolation,
+            }
+        );
+        assert_eq!(
+            creds.get(&acct_id, CredentialSlot::ImapPass).unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: acct_id.clone()
+            }
+        );
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("restored smtp_pass")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db");
+            conn.execute_batch("DROP TRIGGER fail_missing_slot_update;")
+                .expect("drop trigger");
+        }
+
+        // (b) When both slots are missing, replacement password succeeds and restores both slots.
+        creds
+            .delete(&acct_id, CredentialSlot::SmtpPass)
+            .expect("drop smtp_pass");
+        assert!(creds.is_empty());
+        let recovered = core
+            .update_account_connection(make_req("Recovered", "recovered-pass"))
+            .await
+            .expect("recover missing creds");
+        assert_eq!(recovered.display_name, "Recovered");
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .expect("imap recovered")
+                .expose_secret(),
+            "recovered-pass"
+        );
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("smtp recovered")
+                .expose_secret(),
+            "recovered-pass"
+        );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_mid_commit_cancellation_preserves_new_credentials_for_committed_edit()
+    {
+        let root = std::env::temp_dir().join(format!("m41l-upd-commit-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+        let mut refresh_rx = core.subscribe_refresh();
+
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let _ = refresh_rx.recv().await.expect("add refresh");
+        let acct_id = added.account_id.clone();
+
+        // Hold an external SQLite write lock so update_account_connection blocks in BEGIN IMMEDIATE.
+        let lock_conn = SyncConnection::open(paths.db_path()).expect("open lock conn");
+        lock_conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold external write lock");
+
+        let core_bg = Arc::clone(&core);
+        let req = UpdateAccountConnectionRequest {
+            account_id: acct_id.clone(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("MidCommitUpdated"),
+            imap_host: String::from("imap2.mail.me.com"),
+            imap_port: 1993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice-updated"),
+            imap_password: Some(SecretString::new("midcommit-new-pass")),
+            smtp_host: String::from("smtp2.mail.me.com"),
+            smtp_port: 2587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice2@icloud.com"),
+            smtp_password: Some(SecretString::new("midcommit-new-pass")),
+        };
+        let handle = tokio::spawn(async move { core_bg.update_account_connection(req).await });
+
+        for _ in 0..100 {
+            if creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .is_ok_and(|s| s.expose_secret() == "midcommit-new-pass")
+                && core.store.try_lock().is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(core.store.try_lock().is_err(), "commit task should hold store lock");
+
+        // Abort caller future while SQLite commit is in flight, then release the external SQLite lock.
+        handle.abort();
+        let _ = handle.await;
+        lock_conn.execute_batch("ROLLBACK;").expect("release lock");
+        drop(lock_conn);
+
+        // Wait for the uncancelled commit task to finish and release core.store.
+        let _guard = core.store.lock().await;
+        drop(_guard);
+
+        let snap = core.snapshot().await.expect("snap");
+        assert_eq!(snap.accounts[0].display_name, "MidCommitUpdated");
+        assert_eq!(snap.accounts[0].imap_host, "imap2.mail.me.com");
+        assert_eq!(snap.accounts[0].smtp_host, "smtp2.mail.me.com");
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .expect("new imap preserved")
+                .expose_secret(),
+            "midcommit-new-pass"
+        );
+        assert_eq!(
+            creds
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("new smtp preserved")
+                .expose_secret(),
+            "midcommit-new-pass"
+        );
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::AccountUpdated(acct_id)));
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
+        );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_update_account_connection_serializes_keyring_snapshot_write_and_rollback() {
+        let root = std::env::temp_dir().join(format!("m41l-upd-conc-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+
+        // Block the first replacement password's ImapPass write so a second concurrent edit arrives
+        // while the first edit is mid-write, proving keyring_edit_lock serializes snapshot + rollback.
+        struct BlockingFirstEditStore {
+            inner: InMemoryCredentialStore,
+            block_secret: &'static str,
+            started: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+
+        impl CredentialStore for BlockingFirstEditStore {
+            fn set(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+                secret: &SecretString,
+            ) -> Result<(), CoreError> {
+                if slot == CredentialSlot::ImapPass && secret.expose_secret() == self.block_secret {
+                    self.started.store(true, Ordering::SeqCst);
+                    while !self.release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                self.inner.set(account_id, slot, secret)
+            }
+
+            fn get(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<SecretString, CoreError> {
+                self.inner.get(account_id, slot)
+            }
+
+            fn delete(&self, account_id: &AccountId, slot: CredentialSlot) -> Result<(), CoreError> {
+                self.inner.delete(account_id, slot)
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let creds = Arc::new(BlockingFirstEditStore {
+            inner: InMemoryCredentialStore::new(),
+            block_secret: "first-cancelled-pw",
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let acct_id = added.account_id.clone();
+
+        // Install a trigger that fails ONLY for "SecondShouldRollback" so if second edit snapshots
+        // first's cancelled secret instead of the restored original secret, rollback would leave stale data.
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_second_edit BEFORE UPDATE ON accounts
+                 WHEN NEW.display_name = 'SecondShouldRollback'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'second edit fails');
+                 END;",
+            )
+            .expect("install trigger");
+        }
+
+        let core_1 = Arc::clone(&core);
+        let req_1 = UpdateAccountConnectionRequest {
+            account_id: acct_id.clone(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("FirstCancelled"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: Some(SecretString::new("first-cancelled-pw")),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: Some(SecretString::new("first-cancelled-pw")),
+        };
+        let handle_1 = tokio::spawn(async move { core_1.update_account_connection(req_1).await });
+
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started.load(Ordering::SeqCst), "first edit must hold keyring_edit_lock");
+
+        // Launch second concurrent edit while first is blocked mid-write; it must wait until first restores.
+        let core_2 = Arc::clone(&core);
+        let req_2 = UpdateAccountConnectionRequest {
+            account_id: acct_id.clone(),
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("SecondShouldRollback"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: Some(SecretString::new("second-temp-pw")),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: Some(SecretString::new("second-temp-pw")),
+        };
+        let handle_2 = tokio::spawn(async move { core_2.update_account_connection(req_2).await });
+
+        // Cancel first edit while blocked, then release its blocking thread so rollback completes under lock.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle_1.abort();
+        let _ = handle_1.await;
+        release.store(true, Ordering::SeqCst);
+
+        // Second edit must acquire lock only after first's rollback finished, snapshot original secret,
+        // hit the SQLite trigger, and restore the original secret (not "first-cancelled-pw").
+        let err_2 = handle_2.await.expect("join second").expect_err("second fails db");
+        assert_eq!(
+            err_2,
+            CoreError::Storage {
+                op: "update_account_connection",
+                kind: StorageErrorKind::ConstraintViolation,
+            }
+        );
+        assert_eq!(
+            creds
+                .inner
+                .get(&acct_id, CredentialSlot::ImapPass)
+                .expect("original imap restored")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            creds
+                .inner
+                .get(&acct_id, CredentialSlot::SmtpPass)
+                .expect("original smtp restored")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_preferences_mid_commit_cancellation_commits_and_delivers_events() {
+        let root = std::env::temp_dir().join(format!("m41l-prefs-cancel-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds,
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+        let mut refresh_rx = core.subscribe_refresh();
+
+        let added = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed account");
+        let _ = refresh_rx.recv().await.expect("add refresh");
+        let acct_id = added.account_id.clone();
+
+        // Hold an external SQLite write lock so apply_account_preference_update blocks in BEGIN IMMEDIATE.
+        let lock_conn = SyncConnection::open(paths.db_path()).expect("open lock conn");
+        lock_conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold external write lock");
+
+        let core_bg = Arc::clone(&core);
+        let acct_for_bg = acct_id.clone();
+        let handle = tokio::spawn(async move {
+            core_bg
+                .update_account_preferences(
+                    &acct_for_bg,
+                    AccountPreferenceUpdate::AddSenderIdentity {
+                        display_name: String::from("Support"),
+                        email_address: String::from("support@m41domain.example"),
+                    },
+                )
+                .await
+        });
+
+        for _ in 0..100 {
+            if core.store.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(core.store.try_lock().is_err(), "commit task should hold store lock");
+
+        // Abort caller future mid-commit, then release the external SQLite lock.
+        handle.abort();
+        let _ = handle.await;
+        lock_conn.execute_batch("ROLLBACK;").expect("release lock");
+        drop(lock_conn);
+
+        // Wait for the uncancelled commit task to complete and release core.store.
+        let _guard = core.store.lock().await;
+        drop(_guard);
+
+        let snap = core.snapshot().await.expect("snap");
+        assert_eq!(snap.accounts[0].sender_identities.len(), 2);
+        assert_eq!(
+            snap.accounts[0].sender_identities[1].email_address,
+            "support@m41domain.example"
+        );
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::AccountUpdated(acct_id)));
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
         );
 
         core.shutdown().await.expect("shutdown");
