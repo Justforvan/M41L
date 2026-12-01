@@ -4,9 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use iced::event::{self, Event};
 use iced::futures::{SinkExt, Stream};
+use iced::keyboard;
+use iced::mouse;
 use iced::widget::{
-    Svg, button, column, container, row, rule, scrollable, space, svg, text, text_input, tooltip,
+    Svg, button, center, column, container, mouse_area, opaque, row, rule, scrollable, space,
+    stack, svg, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Fill, Padding, Shadow, Size, Subscription, Task,
@@ -15,9 +19,9 @@ use iced::{
 
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
-    AccountId, AccountPreferenceUpdate, AccountSummary, AddAccountRequest, AppSnapshot,
-    ProviderKind, SenderIdentityId, TlsMode, UpdateAccountConnectionRequest,
-    validate_sender_identity_input,
+    AccountId, AccountPreferenceUpdate, AccountRemovalInspection, AccountSummary,
+    AddAccountRequest, AppSnapshot, ProviderKind, SenderIdentityId, TlsMode,
+    UpdateAccountConnectionRequest, validate_sender_identity_input,
 };
 use mail_core::error::CoreError;
 use mail_core::presets::{ALL_PROVIDERS, preset_for};
@@ -54,6 +58,157 @@ pub struct IdentityDraft {
     pub email_address: String,
     pub error: Option<String>,
     pub busy: bool,
+}
+
+/// Focused action inside an active `ConfirmationModal` (`Cancel` is always the safe default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModalFocus {
+    #[default]
+    Cancel,
+    Confirm,
+}
+
+impl ModalFocus {
+    /// Cycles keyboard focus strictly between `Cancel` and the confirmation button.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Cancel => Self::Confirm,
+            Self::Confirm => Self::Cancel,
+        }
+    }
+}
+
+/// Visual tone for a confirmation modal's primary action button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmationTone {
+    Danger,
+}
+
+/// Underlying trigger that receives a restored `2px` focus ring when a modal dismisses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusTarget {
+    RemoveAccountButton(AccountId),
+}
+
+/// Typed action guarded by the single-level `ConfirmationModal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmationAction {
+    RemoveAccount {
+        account_id: AccountId,
+        display_name: String,
+        unsent_drafts_count: u64,
+        pending_outbox_count: u64,
+    },
+}
+
+/// Reusable single-level confirmation dialog state (`UX-DR18`, max stack depth `1` via `Option`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationModal {
+    pub action: ConfirmationAction,
+    pub return_focus: FocusTarget,
+    pub focused: ModalFocus,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl ConfirmationModal {
+    /// Creates a guarded account-removal modal focused safely on `Cancel`.
+    pub fn for_remove_account(inspection: AccountRemovalInspection) -> Self {
+        let return_focus = FocusTarget::RemoveAccountButton(inspection.account_id.clone());
+        Self {
+            action: ConfirmationAction::RemoveAccount {
+                account_id: inspection.account_id,
+                display_name: inspection.display_name,
+                unsent_drafts_count: inspection.unsent_drafts_count,
+                pending_outbox_count: inspection.pending_outbox_count,
+            },
+            return_focus,
+            focused: ModalFocus::Cancel,
+            busy: false,
+            error: None,
+        }
+    }
+
+    /// Terse modal heading for the guarded action.
+    pub fn title(&self) -> String {
+        match &self.action {
+            ConfirmationAction::RemoveAccount { display_name, .. } => {
+                let name = display_name.trim();
+                if name.is_empty() {
+                    String::from("Remove account?")
+                } else {
+                    format!("Remove {name}?")
+                }
+            }
+        }
+    }
+
+    /// Single terse Rule 4 safety sentence stating exact unsent draft/outbox counts when `> 0`.
+    pub fn body(&self) -> String {
+        match &self.action {
+            ConfirmationAction::RemoveAccount {
+                unsent_drafts_count,
+                pending_outbox_count,
+                ..
+            } => format_remove_account_body(*unsent_drafts_count, *pending_outbox_count),
+        }
+    }
+
+    /// Single-word safe dismissal button label.
+    pub fn cancel_label(&self) -> &'static str {
+        "Cancel"
+    }
+
+    /// Single-word confirmation button label.
+    pub fn confirm_label(&self) -> &'static str {
+        match &self.action {
+            ConfirmationAction::RemoveAccount { .. } => "Remove",
+        }
+    }
+
+    /// Visual tone for the confirmation button.
+    pub fn tone(&self) -> ConfirmationTone {
+        match &self.action {
+            ConfirmationAction::RemoveAccount { .. } => ConfirmationTone::Danger,
+        }
+    }
+
+    /// Returns `true` when this modal guards an action for `account_id`.
+    pub fn targets_account(&self, account_id: &AccountId) -> bool {
+        match &self.action {
+            ConfirmationAction::RemoveAccount { account_id: id, .. } => id == account_id,
+        }
+    }
+}
+
+/// Formats one terse Rule 4 safety sentence with exact singular/plural unsent counts and zero em dashes.
+pub(crate) fn format_remove_account_body(
+    unsent_drafts_count: u64,
+    pending_outbox_count: u64,
+) -> String {
+    let draft_word = if unsent_drafts_count == 1 {
+        "unsent draft"
+    } else {
+        "unsent drafts"
+    };
+    let outbox_word = if pending_outbox_count == 1 {
+        "pending outbox message"
+    } else {
+        "pending outbox messages"
+    };
+
+    match (unsent_drafts_count, pending_outbox_count) {
+        (0, 0) => String::from("Removes local cache and saved credentials from this device."),
+        (d, 0) => format!(
+            "Removes local cache, saved credentials, and {d} {draft_word} from this device."
+        ),
+        (0, o) => format!(
+            "Removes local cache, saved credentials, and {o} {outbox_word} from this device."
+        ),
+        (d, o) => format!(
+            "Removes local cache, saved credentials, {d} {draft_word}, and {o} {outbox_word} from this device."
+        ),
+    }
 }
 
 /// Formats `CoreError` into terse Rule 4 user-facing copy without leaking internal IDs.
@@ -302,6 +457,10 @@ pub struct AppState {
     account_statuses: HashMap<AccountId, AccountRowStatus>,
     expanded_identities: HashSet<AccountId>,
     identity_drafts: HashMap<AccountId, IdentityDraft>,
+    modal: Option<ConfirmationModal>,
+    inspecting_removal: Option<(AccountId, u64)>,
+    removal_inspect_seq: u64,
+    restored_focus: Option<FocusTarget>,
 }
 
 /// Messages driving `AppState` transitions.
@@ -344,6 +503,15 @@ pub enum Message {
     SetDefaultIdentity(AccountId, SenderIdentityId),
     DeleteIdentity(AccountId, SenderIdentityId),
     AccountPreferenceUpdated(AccountId, bool, Result<AccountSummary, String>),
+    RequestRemoveAccount(AccountId),
+    AccountRemovalInspected(AccountId, u64, Result<AccountRemovalInspection, String>),
+    ModalDismissed,
+    ModalFocusToggled,
+    ModalActivateFocused,
+    ModalConfirmed,
+    RemoveAccountCompleted(AccountId, Result<(), String>),
+    ActivateRestoredFocus,
+    ClearRestoredFocus,
 }
 
 impl AppState {
@@ -370,9 +538,80 @@ impl AppState {
                 account_statuses: HashMap::new(),
                 expanded_identities: HashSet::new(),
                 identity_drafts: HashMap::new(),
+                modal: None,
+                inspecting_removal: None,
+                removal_inspect_seq: 0,
+                restored_focus: None,
             },
             Task::none(),
         )
+    }
+
+    fn apply_account_removed(&mut self, account_id: &AccountId) {
+        self.snapshot
+            .accounts
+            .retain(|acct| &acct.account_id != account_id);
+        if self.snapshot.settings.default_account_id.as_ref() == Some(account_id) {
+            self.snapshot.settings.default_account_id = self
+                .snapshot
+                .accounts
+                .first()
+                .map(|acct| acct.account_id.clone());
+        }
+
+        self.test_seq.remove(account_id);
+        self.testing_accounts.remove(account_id);
+        self.account_statuses.remove(account_id);
+        self.expanded_identities.remove(account_id);
+        self.identity_drafts.remove(account_id);
+
+        if self
+            .inspecting_removal
+            .as_ref()
+            .is_some_and(|(id, _)| id == account_id)
+        {
+            self.inspecting_removal = None;
+        }
+        if matches!(
+            &self.restored_focus,
+            Some(FocusTarget::RemoveAccountButton(id)) if id == account_id
+        ) {
+            self.restored_focus = None;
+        }
+        if self
+            .modal
+            .as_ref()
+            .is_some_and(|modal| modal.targets_account(account_id))
+        {
+            self.modal = None;
+        }
+
+        if self.snapshot.accounts.is_empty() {
+            self.modal = None;
+            self.inspecting_removal = None;
+            self.restored_focus = None;
+            if !(self.surface == ActiveSurface::SignIn
+                && matches!(
+                    self.sign_in.mode,
+                    SignInMode::Add {
+                        return_to_preferences: false
+                    }
+                ))
+            {
+                self.reset_sign_in(SignInForm::new());
+                self.error_banner = None;
+            }
+            self.surface = ActiveSurface::SignIn;
+        } else if self.surface == ActiveSurface::SignIn
+            && matches!(
+                &self.sign_in.mode,
+                SignInMode::Edit { account_id: edit_id } if edit_id == account_id
+            )
+        {
+            self.reset_sign_in(SignInForm::new());
+            self.error_banner = None;
+            self.surface = ActiveSurface::Preferences;
+        }
     }
 
     fn reset_sign_in(&mut self, form: SignInForm) {
@@ -433,6 +672,13 @@ impl AppState {
             Message::CoreControl(CoreEvent::AccountUpdated(_)) => {
                 // RefreshSignal::SnapshotChanged handles UI reloads; AccountUpdated targets sync workers.
                 Task::none()
+            }
+            Message::CoreControl(CoreEvent::AccountRemoved(account_id)) => {
+                if self.shutting_down {
+                    return Task::none();
+                }
+                self.apply_account_removed(&account_id);
+                self.reload_snapshot_task()
             }
             Message::CoreControl(CoreEvent::SnapshotReady)
             | Message::CoreRefresh(RefreshSignal::SnapshotChanged) => {
@@ -499,6 +745,33 @@ impl AppState {
                 self.account_statuses.retain(|id, _| live_ids.contains(id));
                 self.expanded_identities.retain(|id| live_ids.contains(id));
                 self.identity_drafts.retain(|id, _| live_ids.contains(id));
+                if self
+                    .inspecting_removal
+                    .as_ref()
+                    .is_some_and(|(id, _)| !live_ids.contains(id))
+                {
+                    self.inspecting_removal = None;
+                }
+                if matches!(
+                    &self.restored_focus,
+                    Some(FocusTarget::RemoveAccountButton(id)) if !live_ids.contains(id)
+                ) {
+                    self.restored_focus = None;
+                }
+                if let Some(modal) = &self.modal
+                    && match &modal.action {
+                        ConfirmationAction::RemoveAccount { account_id, .. } => {
+                            !live_ids.contains(account_id)
+                        }
+                    }
+                {
+                    self.modal = None;
+                }
+                if snapshot.accounts.is_empty() {
+                    self.modal = None;
+                    self.inspecting_removal = None;
+                    self.restored_focus = None;
+                }
 
                 self.snapshot = snapshot;
                 if should_clear_banner {
@@ -740,32 +1013,51 @@ impl AppState {
                 Task::none()
             }
             Message::OpenPreferences => {
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                self.restored_focus = None;
                 if !self.snapshot.accounts.is_empty() {
                     self.surface = ActiveSurface::Preferences;
                 }
                 Task::none()
             }
             Message::BackToInbox => {
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                self.restored_focus = None;
+                self.inspecting_removal = None;
                 if !self.snapshot.accounts.is_empty() {
                     self.surface = ActiveSurface::MailboxList;
                 }
                 Task::none()
             }
             Message::OpenAddAccount => {
-                if self.shutting_down || self.sign_in.connecting || self.snapshot.accounts.is_empty()
+                if self.shutting_down
+                    || self.modal.is_some()
+                    || self.sign_in.connecting
+                    || self.snapshot.accounts.is_empty()
                 {
                     return Task::none();
                 }
+                self.restored_focus = None;
+                self.inspecting_removal = None;
                 self.reset_sign_in(SignInForm::for_add_from_preferences());
                 self.error_banner = None;
                 self.surface = ActiveSurface::SignIn;
                 Task::none()
             }
             Message::OpenEditAccount(account_id) => {
-                if self.shutting_down || self.sign_in.connecting || self.snapshot.accounts.is_empty()
+                if self.shutting_down
+                    || self.modal.is_some()
+                    || self.sign_in.connecting
+                    || self.snapshot.accounts.is_empty()
                 {
                     return Task::none();
                 }
+                self.restored_focus = None;
+                self.inspecting_removal = None;
                 if let Some(form) = self
                     .snapshot
                     .accounts
@@ -780,9 +1072,13 @@ impl AppState {
                 Task::none()
             }
             Message::TestAccountConnection(account_id) => {
-                if self.shutting_down || self.testing_accounts.contains_key(&account_id) {
+                if self.shutting_down
+                    || self.modal.is_some()
+                    || self.testing_accounts.contains_key(&account_id)
+                {
                     return Task::none();
                 }
+                self.restored_focus = None;
                 let seq = self.next_test_seq(&account_id);
                 self.testing_accounts.insert(account_id.clone(), seq);
                 self.account_statuses.remove(&account_id);
@@ -822,12 +1118,20 @@ impl AppState {
                 Task::none()
             }
             Message::ToggleIdentities(account_id) => {
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                self.restored_focus = None;
                 if !self.expanded_identities.remove(&account_id) {
                     self.expanded_identities.insert(account_id);
                 }
                 Task::none()
             }
             Message::IdentityDraftNameChanged(account_id, val) => {
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                self.restored_focus = None;
                 let draft = self.identity_drafts.entry(account_id).or_default();
                 if !draft.busy {
                     draft.display_name = val;
@@ -835,6 +1139,10 @@ impl AppState {
                 Task::none()
             }
             Message::IdentityDraftEmailChanged(account_id, val) => {
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                self.restored_focus = None;
                 let draft = self.identity_drafts.entry(account_id).or_default();
                 if !draft.busy {
                     draft.email_address = val;
@@ -842,9 +1150,10 @@ impl AppState {
                 Task::none()
             }
             Message::AddIdentitySubmitted(account_id) => {
-                if self.shutting_down {
+                if self.shutting_down || self.modal.is_some() {
                     return Task::none();
                 }
+                self.restored_focus = None;
                 let draft = self.identity_drafts.entry(account_id.clone()).or_default();
                 if draft.busy {
                     return Task::none();
@@ -873,9 +1182,10 @@ impl AppState {
                 )
             }
             Message::SetDefaultIdentity(account_id, identity_id) => {
-                if self.shutting_down {
+                if self.shutting_down || self.modal.is_some() {
                     return Task::none();
                 }
+                self.restored_focus = None;
                 let draft = self.identity_drafts.entry(account_id.clone()).or_default();
                 if draft.busy {
                     return Task::none();
@@ -895,9 +1205,10 @@ impl AppState {
                 )
             }
             Message::DeleteIdentity(account_id, identity_id) => {
-                if self.shutting_down {
+                if self.shutting_down || self.modal.is_some() {
                     return Task::none();
                 }
+                self.restored_focus = None;
                 let draft = self.identity_drafts.entry(account_id.clone()).or_default();
                 if draft.busy {
                     return Task::none();
@@ -959,6 +1270,161 @@ impl AppState {
                     }
                 }
             }
+            Message::RequestRemoveAccount(account_id) => {
+                if self.shutting_down
+                    || self.modal.is_some()
+                    || self.inspecting_removal.is_some()
+                    || !self
+                        .snapshot
+                        .accounts
+                        .iter()
+                        .any(|acct| acct.account_id == account_id)
+                {
+                    return Task::none();
+                }
+                self.restored_focus = None;
+                self.removal_inspect_seq = self.removal_inspect_seq.wrapping_add(1);
+                let seq = self.removal_inspect_seq;
+                self.inspecting_removal = Some((account_id.clone(), seq));
+                let core = Arc::clone(&self.core);
+                let acct_for_task = account_id.clone();
+                Task::perform(
+                    async move {
+                        core.inspect_account_removal(&acct_for_task)
+                            .await
+                            .map_err(|err| format_user_error(&err))
+                    },
+                    move |res| Message::AccountRemovalInspected(account_id, seq, res),
+                )
+            }
+            Message::AccountRemovalInspected(account_id, seq, result) => {
+                if self.inspecting_removal.as_ref() != Some(&(account_id.clone(), seq)) {
+                    return Task::none();
+                }
+                self.inspecting_removal = None;
+                if self.shutting_down
+                    || self.modal.is_some()
+                    || self.surface != ActiveSurface::Preferences
+                    || !self
+                        .snapshot
+                        .accounts
+                        .iter()
+                        .any(|acct| acct.account_id == account_id)
+                {
+                    return Task::none();
+                }
+                match result {
+                    Ok(inspection) => {
+                        self.modal = Some(ConfirmationModal::for_remove_account(inspection));
+                    }
+                    Err(err_msg) => {
+                        self.account_statuses
+                            .insert(account_id, AccountRowStatus::Error(err_msg));
+                    }
+                }
+                Task::none()
+            }
+            Message::ModalDismissed => {
+                let Some(modal) = &self.modal else {
+                    return Task::none();
+                };
+                if modal.busy {
+                    return Task::none();
+                }
+                let return_focus = modal.return_focus.clone();
+                self.modal = None;
+                self.restored_focus = Some(return_focus);
+                Task::none()
+            }
+            Message::ModalFocusToggled => {
+                if let Some(modal) = self.modal.as_mut()
+                    && !modal.busy
+                {
+                    modal.focused = modal.focused.toggle();
+                }
+                Task::none()
+            }
+            Message::ModalActivateFocused => {
+                let Some(modal) = &self.modal else {
+                    return Task::none();
+                };
+                if modal.busy {
+                    return Task::none();
+                }
+                match modal.focused {
+                    ModalFocus::Cancel => self.update(Message::ModalDismissed),
+                    ModalFocus::Confirm => self.update(Message::ModalConfirmed),
+                }
+            }
+            Message::ModalConfirmed => {
+                if self.shutting_down {
+                    return Task::none();
+                }
+                let Some(modal) = self.modal.as_mut() else {
+                    return Task::none();
+                };
+                if modal.busy {
+                    return Task::none();
+                }
+                modal.busy = true;
+                modal.error = None;
+                match &modal.action {
+                    ConfirmationAction::RemoveAccount { account_id, .. } => {
+                        let acct_id = account_id.clone();
+                        let acct_for_task = acct_id.clone();
+                        let core = Arc::clone(&self.core);
+                        Task::perform(
+                            async move {
+                                core.confirm_remove_account(&acct_for_task)
+                                    .await
+                                    .map_err(|err| format_user_error(&err))
+                            },
+                            move |res| Message::RemoveAccountCompleted(acct_id, res),
+                        )
+                    }
+                }
+            }
+            Message::RemoveAccountCompleted(account_id, Ok(())) => {
+                if self.shutting_down {
+                    if let Some(modal) = self.modal.as_mut()
+                        && modal.targets_account(&account_id)
+                    {
+                        modal.busy = false;
+                    }
+                    return Task::none();
+                }
+                self.apply_account_removed(&account_id);
+                self.reload_snapshot_task()
+            }
+            Message::RemoveAccountCompleted(account_id, Err(err_msg)) => {
+                if let Some(modal) = self.modal.as_mut()
+                    && modal.targets_account(&account_id)
+                {
+                    modal.busy = false;
+                    if !self.shutting_down {
+                        modal.error = Some(err_msg);
+                    }
+                }
+                Task::none()
+            }
+            Message::ActivateRestoredFocus => {
+                if self.shutting_down
+                    || self.modal.is_some()
+                    || self.surface != ActiveSurface::Preferences
+                {
+                    return Task::none();
+                }
+                match self.restored_focus.clone() {
+                    Some(FocusTarget::RemoveAccountButton(account_id)) => {
+                        self.update(Message::RequestRemoveAccount(account_id))
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::ClearRestoredFocus => {
+                self.restored_focus = None;
+                Task::none()
+            }
         }
     }
 
@@ -973,11 +1439,19 @@ impl AppState {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subs = vec![
             window::close_requests().map(Message::CloseRequested),
             window::resize_events().map(|(_id, size)| Message::WindowResized(size)),
             Subscription::run_with(CoreSubKey(Arc::clone(&self.core)), core_event_stream),
-        ])
+        ];
+
+        if self.modal.is_some() {
+            subs.push(event::listen_with(map_modal_event));
+        } else if self.restored_focus.is_some() {
+            subs.push(event::listen_with(map_restored_focus_event));
+        }
+
+        Subscription::batch(subs)
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -987,13 +1461,130 @@ impl AppState {
             ActiveSurface::Preferences => self.view_preferences(),
         };
 
-        container(content)
+        let base = container(content)
             .width(Fill)
             .height(Fill)
             .style(|_theme| container::Style {
                 background: Some(Background::Color(tokens::CANVAS)),
                 text_color: Some(tokens::INK_PRIMARY),
                 ..container::Style::default()
+            });
+
+        if let Some(modal) = &self.modal {
+            let scrim = container(
+                center(opaque(self.view_confirmation_modal(modal))).padding(tokens::SPACE_4),
+            )
+            .width(Fill)
+            .height(Fill)
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(tokens::SCRIM)),
+                ..container::Style::default()
+            });
+
+            let backdrop: Element<'_, Message> = if modal.busy {
+                opaque(scrim)
+            } else {
+                opaque(mouse_area(scrim).on_press(Message::ModalDismissed))
+            };
+
+            stack![base, backdrop].width(Fill).height(Fill).into()
+        } else {
+            base.into()
+        }
+    }
+
+    fn view_confirmation_modal<'a>(&'a self, modal: &'a ConfirmationModal) -> Element<'a, Message> {
+        let cancel_focused = !modal.busy && modal.focused == ModalFocus::Cancel;
+        let confirm_focused = !modal.busy && modal.focused == ModalFocus::Confirm;
+        let tone = modal.tone();
+
+        let cancel_btn = button(
+            container(
+                text(modal.cancel_label())
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(tokens::LABEL_LG.font),
+            )
+            .center_x(Fill)
+            .center_y(Fill),
+        )
+        .height(tokens::MIN_TAP_TARGET)
+        .padding(Padding {
+            top: tokens::SPACE_3,
+            bottom: tokens::SPACE_3,
+            left: tokens::SPACE_6,
+            right: tokens::SPACE_6,
+        })
+        .style(move |_theme, status| modal_cancel_button_style(cancel_focused, status))
+        .on_press_maybe((!modal.busy).then_some(Message::ModalDismissed));
+
+        let confirm_btn = button(
+            container(
+                text(modal.confirm_label())
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(tokens::LABEL_LG.font),
+            )
+            .center_x(Fill)
+            .center_y(Fill),
+        )
+        .height(tokens::MIN_TAP_TARGET)
+        .padding(Padding {
+            top: tokens::SPACE_3,
+            bottom: tokens::SPACE_3,
+            left: tokens::SPACE_6,
+            right: tokens::SPACE_6,
+        })
+        .style(move |_theme, status| match tone {
+            ConfirmationTone::Danger => danger_pill_style(confirm_focused, status),
+        })
+        .on_press_maybe((!modal.busy).then_some(Message::ModalConfirmed));
+
+        let mut body_col = column![
+            text(modal.title())
+                .size(tokens::HEADLINE_SM.size)
+                .line_height(tokens::HEADLINE_SM.line_height)
+                .font(tokens::HEADLINE_SM.font)
+                .color(tokens::INK_PRIMARY),
+            text(modal.body())
+                .size(tokens::BODY_MD.size)
+                .line_height(tokens::BODY_MD.line_height)
+                .font(tokens::BODY_MD.font)
+                .color(tokens::INK_SECONDARY),
+        ]
+        .spacing(tokens::SPACE_3)
+        .width(Fill);
+
+        if let Some(err_msg) = modal.error.as_deref() {
+            body_col = body_col.push(inline_status_strip(
+                icons::IconKind::Alert,
+                err_msg,
+                tokens::DANGER,
+                tokens::DANGER_SOFT,
+            ));
+        }
+
+        let actions = row![space().width(Fill), cancel_btn, confirm_btn]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill);
+
+        body_col = body_col.push(actions);
+
+        container(body_col)
+            .width(Fill)
+            .max_width(tokens::MODAL_MAX_WIDTH)
+            .padding(tokens::SPACE_6)
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(tokens::SURFACE_PURE)),
+                text_color: Some(tokens::INK_PRIMARY),
+                border: Border {
+                    color: tokens::BORDER_CONTROL,
+                    width: tokens::HAIRLINE_WIDTH,
+                    radius: tokens::RADIUS_MD.into(),
+                },
+                shadow: tokens::LAYER_3_SHADOW,
+                snap: true,
             })
             .into()
     }
@@ -1485,12 +2076,19 @@ impl AppState {
 
     fn view_preferences(&self) -> Element<'_, Message> {
         let icon_btn_size = tokens::icon_button_size(self.window_width);
+        let modal_open = self.modal.is_some();
+        let inspecting = self.inspecting_removal.is_some();
+
         let back_btn = tooltip(
             button(
                 container(icons::icon(
                     icons::IconKind::Back,
                     icons::ICON_SIZE,
-                    tokens::INK_PRIMARY,
+                    if modal_open {
+                        tokens::INK_MUTED
+                    } else {
+                        tokens::INK_PRIMARY
+                    },
                 ))
                 .width(Fill)
                 .height(Fill)
@@ -1500,7 +2098,7 @@ impl AppState {
             .width(icon_btn_size)
             .height(icon_btn_size)
             .style(|_theme, status| icon_button_style(false, status))
-            .on_press(Message::BackToInbox),
+            .on_press_maybe((!modal_open).then_some(Message::BackToInbox)),
             tooltip_label("Back"),
             tooltip::Position::Bottom,
         )
@@ -1523,7 +2121,11 @@ impl AppState {
                 container(icons::icon(
                     icons::IconKind::Add,
                     icons::ICON_SIZE,
-                    tokens::INK_PRIMARY,
+                    if modal_open {
+                        tokens::INK_MUTED
+                    } else {
+                        tokens::INK_PRIMARY
+                    },
                 ))
                 .width(Fill)
                 .height(Fill)
@@ -1533,7 +2135,7 @@ impl AppState {
             .width(icon_btn_size)
             .height(icon_btn_size)
             .style(|_theme, status| icon_button_style(false, status))
-            .on_press(Message::OpenAddAccount),
+            .on_press_maybe((!modal_open).then_some(Message::OpenAddAccount)),
             tooltip_label("Add account"),
             tooltip::Position::Bottom,
         )
@@ -1566,13 +2168,17 @@ impl AppState {
             let provider_label = preset_for(acct.provider_kind).label;
             let is_testing = self.testing_accounts.contains_key(&acct.account_id);
             let is_expanded = self.expanded_identities.contains(&acct.account_id);
+            let remove_disabled = self.shutting_down || modal_open || inspecting;
+            let remove_focused = !modal_open
+                && self.restored_focus.as_ref()
+                    == Some(&FocusTarget::RemoveAccountButton(acct.account_id.clone()));
 
             let test_btn = tooltip(
                 button(
                     container(icons::icon(
                         icons::IconKind::Test,
                         icons::ICON_SIZE,
-                        if is_testing {
+                        if is_testing || modal_open {
                             tokens::INK_MUTED
                         } else {
                             tokens::INK_PRIMARY
@@ -1587,7 +2193,7 @@ impl AppState {
                 .height(icon_btn_size)
                 .style(|_theme, status| icon_button_style(false, status))
                 .on_press_maybe(
-                    (!is_testing)
+                    (!is_testing && !modal_open)
                         .then(|| Message::TestAccountConnection(acct.account_id.clone())),
                 ),
                 tooltip_label("Test"),
@@ -1608,14 +2214,18 @@ impl AppState {
                 right: tokens::SPACE_3,
             })
             .style(|_theme, status| secondary_button_style(status))
-            .on_press(Message::OpenEditAccount(acct.account_id.clone()));
+            .on_press_maybe(
+                (!modal_open).then(|| Message::OpenEditAccount(acct.account_id.clone())),
+            );
 
             let identities_btn = tooltip(
                 button(
                     container(icons::icon(
                         icons::IconKind::Identities,
                         icons::ICON_SIZE,
-                        if is_expanded {
+                        if modal_open {
+                            tokens::INK_MUTED
+                        } else if is_expanded {
                             tokens::PRIMARY_STRONG
                         } else {
                             tokens::INK_PRIMARY
@@ -1629,8 +2239,38 @@ impl AppState {
                 .width(icon_btn_size)
                 .height(icon_btn_size)
                 .style(move |_theme, status| icon_button_style(is_expanded, status))
-                .on_press(Message::ToggleIdentities(acct.account_id.clone())),
+                .on_press_maybe(
+                    (!modal_open).then(|| Message::ToggleIdentities(acct.account_id.clone())),
+                ),
                 tooltip_label("Identities"),
+                tooltip::Position::Bottom,
+            )
+            .style(|_theme| tooltip_container_style());
+
+            let remove_btn = tooltip(
+                button(
+                    container(icons::icon(
+                        icons::IconKind::Delete,
+                        icons::ICON_SIZE,
+                        if remove_disabled {
+                            tokens::INK_MUTED
+                        } else {
+                            tokens::DANGER
+                        },
+                    ))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
+                )
+                .width(icon_btn_size)
+                .height(icon_btn_size)
+                .style(move |_theme, status| danger_icon_button_style(remove_focused, status))
+                .on_press_maybe(
+                    (!remove_disabled)
+                        .then(|| Message::RequestRemoveAccount(acct.account_id.clone())),
+                ),
+                tooltip_label("Remove"),
                 tooltip::Position::Bottom,
             )
             .style(|_theme| tooltip_container_style());
@@ -1659,7 +2299,7 @@ impl AppState {
                 ]
                 .spacing(tokens::SPACE_1)
                 .width(Fill),
-                row![test_btn, edit_btn, identities_btn]
+                row![test_btn, edit_btn, identities_btn, remove_btn]
                     .spacing(tokens::SPACE_2)
                     .align_y(Alignment::Center),
             ]
@@ -1731,7 +2371,7 @@ impl AppState {
         let draft_name = draft.map(|d| d.display_name.as_str()).unwrap_or("");
         let draft_email = draft.map(|d| d.email_address.as_str()).unwrap_or("");
         let draft_error = draft.and_then(|d| d.error.as_deref());
-        let draft_busy = draft.is_some_and(|d| d.busy);
+        let draft_busy = draft.is_some_and(|d| d.busy) || self.modal.is_some();
 
         let mut disclosure = column![
             hairline_rule(),
@@ -2267,6 +2907,140 @@ fn icon_button_style(active: bool, status: button::Status) -> button::Style {
         },
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+fn danger_icon_button_style(focused: bool, status: button::Status) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => (
+            Some(Background::Color(tokens::DANGER_SOFT)),
+            tokens::DANGER,
+        ),
+        button::Status::Active => (None, tokens::DANGER),
+        button::Status::Disabled => (None, tokens::INK_MUTED),
+    };
+    let (border_color, border_width) = if focused && status != button::Status::Disabled {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+    } else {
+        (Color::TRANSPARENT, 0.0)
+    };
+
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+fn modal_cancel_button_style(focused: bool, status: button::Status) -> button::Style {
+    let mut style = secondary_button_style(status);
+    if focused && status != button::Status::Disabled {
+        style.border.color = tokens::PRIMARY;
+        style.border.width = tokens::FOCUS_RING_WIDTH;
+    }
+    style
+}
+
+fn danger_pill_style(focused: bool, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed | button::Status::Disabled => {
+            tokens::DANGER_STRONG
+        }
+        button::Status::Active => tokens::DANGER,
+    };
+    let (border_color, border_width) = if focused && status != button::Status::Disabled {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+    } else {
+        (Color::TRANSPARENT, 0.0)
+    };
+
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: tokens::ON_PRIMARY,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+fn is_activate_key(key: &keyboard::Key) -> bool {
+    match key.as_ref() {
+        keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space) => true,
+        keyboard::Key::Character(" ") => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn map_modal_event(
+    event: Event,
+    _status: event::Status,
+    _window_id: window::Id,
+) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        repeat,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    let no_cmd_mods = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
+    match key.as_ref() {
+        keyboard::Key::Named(keyboard::key::Named::Escape) if !repeat && no_cmd_mods => {
+            Some(Message::ModalDismissed)
+        }
+        keyboard::Key::Named(keyboard::key::Named::Tab) if no_cmd_mods => {
+            Some(Message::ModalFocusToggled)
+        }
+        _ if !repeat && no_cmd_mods && is_activate_key(&key) => Some(Message::ModalActivateFocused),
+        _ => None,
+    }
+}
+
+pub(crate) fn map_restored_focus_event(
+    event: Event,
+    status: event::Status,
+    _window_id: window::Id,
+) -> Option<Message> {
+    if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
+        return Some(Message::ClearRestoredFocus);
+    }
+    if status != event::Status::Ignored {
+        return None;
+    }
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) => {
+            let no_cmd_mods = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
+            if !repeat && no_cmd_mods && is_activate_key(&key) {
+                Some(Message::ActivateRestoredFocus)
+            } else if no_cmd_mods
+                && matches!(
+                    key.as_ref(),
+                    keyboard::Key::Named(keyboard::key::Named::Tab | keyboard::key::Named::Escape)
+                )
+            {
+                Some(Message::ClearRestoredFocus)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -3980,6 +4754,736 @@ mod tests {
         assert!(state.account_statuses.is_empty());
         assert!(state.expanded_identities.is_empty());
         assert!(state.identity_drafts.is_empty());
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirmation_modal_copy_formatting_handles_zero_singular_and_plural_without_em_dash() {
+        use mail_core::domain::AccountRemovalInspection;
+
+        use super::{
+            ConfirmationModal, ConfirmationTone, ModalFocus, format_remove_account_body,
+        };
+
+        let cases = [
+            (0, 0, None, None),
+            (1, 0, Some("1 unsent draft"), None),
+            (0, 1, None, Some("1 pending outbox message")),
+            (0, 2, None, Some("2 pending outbox messages")),
+            (1, 1, Some("1 unsent draft"), Some("1 pending outbox message")),
+            (2, 3, Some("2 unsent drafts"), Some("3 pending outbox messages")),
+        ];
+
+        for (drafts, outbox, expected_draft_phrase, expected_outbox_phrase) in cases {
+            let body = format_remove_account_body(drafts, outbox);
+            assert!(!body.contains('—'), "Rule 4 forbids em dash: {body}");
+            assert_eq!(body.matches('.').count(), 1, "must be 1 terse sentence: {body}");
+            assert!(body.ends_with('.'));
+            if let Some(phrase) = expected_draft_phrase {
+                assert!(body.contains(phrase), "expected '{phrase}' in '{body}'");
+            } else {
+                assert!(!body.contains("unsent draft"), "unexpected draft mention in '{body}'");
+            }
+            if let Some(phrase) = expected_outbox_phrase {
+                assert!(body.contains(phrase), "expected '{phrase}' in '{body}'");
+            } else {
+                assert!(
+                    !body.contains("pending outbox"),
+                    "unexpected outbox mention in '{body}'"
+                );
+            }
+        }
+
+        let modal = ConfirmationModal::for_remove_account(AccountRemovalInspection {
+            account_id: AccountId::new_v7(),
+            display_name: String::from("Work"),
+            unsent_drafts_count: 2,
+            pending_outbox_count: 3,
+        });
+        assert_eq!(modal.title(), "Remove Work?");
+        assert_eq!(
+            modal.body(),
+            "Removes local cache, saved credentials, 2 unsent drafts, and 3 pending outbox messages from this device."
+        );
+        assert_eq!(modal.cancel_label(), "Cancel");
+        assert_eq!(modal.confirm_label(), "Remove");
+        assert_eq!(modal.tone(), ConfirmationTone::Danger);
+        assert_eq!(modal.focused, ModalFocus::Cancel);
+        assert!(!modal.busy);
+        assert!(modal.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_restoration() {
+        use iced::event::{self, Event};
+        use iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+        use iced::mouse;
+        use iced::widget::button;
+        use mail_core::domain::AddAccountRequest;
+
+        use super::{
+            FocusTarget, ModalFocus, danger_icon_button_style, danger_pill_style, map_modal_event,
+            map_restored_focus_event, modal_cancel_button_style,
+        };
+        use crate::theme::tokens;
+
+        let key_press = |key: Key, modifiers: Modifiers, repeat: bool| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+
+        let (root, _paths, creds, core) = boot_test_core("modal-trap", Ok(()), Ok(())).await;
+        let acct = core
+            .add_account(AddAccountRequest {
+                provider_kind: ProviderKind::ICloud,
+                display_name: String::from("Personal"),
+                from_email: String::from("hello@m41domain.example"),
+                imap_host: String::from("imap.mail.me.com"),
+                imap_port: 993,
+                imap_tls_mode: TlsMode::ImplicitTls,
+                imap_username: String::from("alice"),
+                imap_password: SecretString::new("app-pass"),
+                smtp_host: String::from("smtp.mail.me.com"),
+                smtp_port: 587,
+                smtp_tls_mode: TlsMode::RequiredStartTls,
+                smtp_username: String::from("alice@icloud.com"),
+                smtp_password: SecretString::new("app-pass"),
+            })
+            .await
+            .expect("seed account");
+        let acct_id = acct.account_id.clone();
+
+        let snapshot = core.snapshot().await.expect("snap");
+        let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+        let _ = state.update(Message::OpenPreferences);
+        assert_eq!(state.surface, ActiveSurface::Preferences);
+
+        // Click Remove -> starts inspection; duplicate request while inspecting is ignored (depth 1).
+        let inspect_task = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+        assert!(state.inspecting_removal.is_some());
+        assert_eq!(
+            state
+                .update(Message::RequestRemoveAccount(acct_id.clone()))
+                .units(),
+            0
+        );
+
+        let inspected_msg = match drive_single_task(inspect_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected AccountRemovalInspected, got {other:?}"),
+        };
+        let _ = state.update(inspected_msg);
+        assert!(state.inspecting_removal.is_none());
+        let modal = state.modal.as_ref().expect("modal open");
+        assert_eq!(modal.focused, ModalFocus::Cancel);
+        assert!(!modal.busy);
+        drop(state.view());
+
+        // Depth-1 and scrim isolation: duplicate removal & underlying Preferences messages suppressed.
+        assert_eq!(
+            state
+                .update(Message::RequestRemoveAccount(acct_id.clone()))
+                .units(),
+            0
+        );
+        let _ = state.update(Message::BackToInbox);
+        assert_eq!(state.surface, ActiveSurface::Preferences);
+        let _ = state.update(Message::OpenAddAccount);
+        assert_eq!(state.surface, ActiveSurface::Preferences);
+        let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
+        assert_eq!(state.surface, ActiveSurface::Preferences);
+        let _ = state.update(Message::ToggleIdentities(acct_id.clone()));
+        assert!(state.expanded_identities.is_empty());
+        assert_eq!(
+            state
+                .update(Message::TestAccountConnection(acct_id.clone()))
+                .units(),
+            0
+        );
+
+        // Keyboard trap: Tab and Shift+Tab cycle strictly Cancel <-> Confirm.
+        let win_id = iced::window::Id::unique();
+        let tab_msg = map_modal_event(
+            key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+            event::Status::Ignored,
+            win_id,
+        )
+        .expect("Tab toggles modal focus");
+        let _ = state.update(tab_msg);
+        assert_eq!(state.modal.as_ref().expect("modal").focused, ModalFocus::Confirm);
+
+        let shift_tab_msg = map_modal_event(
+            key_press(Key::Named(Named::Tab), Modifiers::SHIFT, false),
+            event::Status::Ignored,
+            win_id,
+        )
+        .expect("Shift+Tab toggles modal focus");
+        let _ = state.update(shift_tab_msg);
+        assert_eq!(state.modal.as_ref().expect("modal").focused, ModalFocus::Cancel);
+
+        // Key-repeat on Enter/Space/Escape ignored so held keys cannot double-fire across close.
+        assert!(
+            map_modal_event(
+                key_press(Key::Named(Named::Enter), Modifiers::empty(), true),
+                event::Status::Ignored,
+                win_id,
+            )
+            .is_none()
+        );
+        assert!(
+            map_modal_event(
+                key_press(Key::Named(Named::Escape), Modifiers::empty(), true),
+                event::Status::Ignored,
+                win_id,
+            )
+            .is_none()
+        );
+        // OS command shortcuts must not toggle, confirm, or dismiss the modal.
+        for (key, mods) in [
+            (Key::Named(Named::Tab), Modifiers::ALT),
+            (Key::Named(Named::Enter), Modifiers::CTRL),
+            (Key::Named(Named::Escape), Modifiers::CTRL),
+            (Key::Named(Named::Escape), Modifiers::ALT),
+        ] {
+            assert!(
+                map_modal_event(key_press(key, mods, false), event::Status::Ignored, win_id)
+                    .is_none()
+            );
+        }
+
+        // Focus ring styles render exact 2px tokens::PRIMARY border when focused.
+        let cancel_focused = modal_cancel_button_style(true, button::Status::Active);
+        assert_eq!(cancel_focused.border.color, tokens::PRIMARY);
+        assert_eq!(cancel_focused.border.width, tokens::FOCUS_RING_WIDTH);
+        let confirm_focused = danger_pill_style(true, button::Status::Active);
+        assert_eq!(confirm_focused.border.color, tokens::PRIMARY);
+        assert_eq!(confirm_focused.border.width, tokens::FOCUS_RING_WIDTH);
+        let trigger_focused = danger_icon_button_style(true, button::Status::Active);
+        assert_eq!(trigger_focused.border.color, tokens::PRIMARY);
+        assert_eq!(trigger_focused.border.width, tokens::FOCUS_RING_WIDTH);
+
+        // Esc dismisses without mutating SQLite/CredMan and restores focus ring to triggering Remove button.
+        let esc_msg = map_modal_event(
+            key_press(Key::Named(Named::Escape), Modifiers::empty(), false),
+            event::Status::Ignored,
+            win_id,
+        )
+        .expect("Esc dismisses modal");
+        let _ = state.update(esc_msg);
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state.restored_focus,
+            Some(FocusTarget::RemoveAccountButton(acct_id.clone()))
+        );
+        assert_eq!(core.snapshot().await.expect("snap").accounts.len(), 1);
+        assert!(creds.get(&acct_id, CredentialSlot::ImapPass).is_ok());
+        drop(state.view());
+
+        // Space on restored Remove button re-triggers inspection without mouse input.
+        let reactivate_msg = map_restored_focus_event(
+            key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+            event::Status::Ignored,
+            win_id,
+        )
+        .expect("Space reactivates restored Remove trigger");
+        let reinspect_task = state.update(reactivate_msg);
+        let reinspected_msg = match drive_single_task(reinspect_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected AccountRemovalInspected, got {other:?}"),
+        };
+        let _ = state.update(reinspected_msg);
+        assert!(state.modal.is_some());
+
+        // Enter while Cancel is focused dismisses cleanly and restores focus.
+        let enter_cancel = map_modal_event(
+            key_press(Key::Named(Named::Enter), Modifiers::empty(), false),
+            event::Status::Ignored,
+            win_id,
+        )
+        .expect("Enter activates Cancel");
+        let _ = state.update(enter_cancel);
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state.restored_focus,
+            Some(FocusTarget::RemoveAccountButton(acct_id.clone()))
+        );
+
+        // Clicking elsewhere (Ignored or Captured by another widget) and unmodified Tab/Escape clear
+        // restored focus; captured keyboard Enter/Space and Alt+Tab/Ctrl+Escape are ignored.
+        assert!(
+            map_restored_focus_event(
+                key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+                event::Status::Captured,
+                win_id,
+            )
+            .is_none()
+        );
+        assert!(
+            map_restored_focus_event(
+                key_press(Key::Named(Named::Enter), Modifiers::empty(), false),
+                event::Status::Captured,
+                win_id,
+            )
+            .is_none()
+        );
+        assert!(
+            map_restored_focus_event(
+                key_press(Key::Named(Named::Tab), Modifiers::ALT, false),
+                event::Status::Ignored,
+                win_id,
+            )
+            .is_none()
+        );
+        assert!(
+            map_restored_focus_event(
+                key_press(Key::Named(Named::Escape), Modifiers::CTRL, false),
+                event::Status::Ignored,
+                win_id,
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            map_restored_focus_event(
+                key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ClearRestoredFocus)
+        ));
+        assert!(matches!(
+            map_restored_focus_event(
+                key_press(Key::Named(Named::Escape), Modifiers::empty(), false),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ClearRestoredFocus)
+        ));
+        assert!(matches!(
+            map_restored_focus_event(
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                event::Status::Captured,
+                win_id,
+            ),
+            Some(Message::ClearRestoredFocus)
+        ));
+        let clear_msg = map_restored_focus_event(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            event::Status::Ignored,
+            win_id,
+        )
+        .expect("mouse click clears restored focus");
+        let _ = state.update(clear_msg);
+        assert!(state.restored_focus.is_none());
+
+        // AccountRemovalInspected wiring: non-zero counts populate modal.body(), stale seq & navigation
+        // cancel late inspection results, and Err(msg) clears inspecting_removal + sets row error.
+        let non_zero_insp = mail_core::domain::AccountRemovalInspection {
+            account_id: acct_id.clone(),
+            display_name: String::from("Personal"),
+            unsent_drafts_count: 2,
+            pending_outbox_count: 3,
+        };
+        let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+        let seq1 = state.inspecting_removal.as_ref().expect("inspecting").1;
+        // Stale sequence does not open modal while seq1 is active.
+        let _ = state.update(Message::AccountRemovalInspected(
+            acct_id.clone(),
+            seq1.wrapping_sub(1),
+            Ok(non_zero_insp.clone()),
+        ));
+        assert!(state.modal.is_none());
+        assert_eq!(state.inspecting_removal, Some((acct_id.clone(), seq1)));
+
+        // Navigating away via BackToInbox, OpenAddAccount, or OpenEditAccount cancels pending inspection.
+        let _ = state.update(Message::BackToInbox);
+        assert!(state.inspecting_removal.is_none());
+        let _ = state.update(Message::AccountRemovalInspected(
+            acct_id.clone(),
+            seq1,
+            Ok(non_zero_insp.clone()),
+        ));
+        assert!(state.modal.is_none());
+        let _ = state.update(Message::OpenPreferences);
+
+        let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+        let seq_add = state.inspecting_removal.as_ref().expect("inspecting").1;
+        let _ = state.update(Message::OpenAddAccount);
+        assert!(state.inspecting_removal.is_none());
+        let _ = state.update(Message::AccountRemovalInspected(
+            acct_id.clone(),
+            seq_add,
+            Ok(non_zero_insp.clone()),
+        ));
+        assert!(state.modal.is_none());
+        let _ = state.update(Message::CancelSignIn);
+
+        let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+        let seq_edit = state.inspecting_removal.as_ref().expect("inspecting").1;
+        let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
+        assert!(state.inspecting_removal.is_none());
+        let _ = state.update(Message::AccountRemovalInspected(
+            acct_id.clone(),
+            seq_edit,
+            Ok(non_zero_insp.clone()),
+        ));
+        assert!(state.modal.is_none());
+        let _ = state.update(Message::CancelSignIn);
+
+        // Inspection error clears inspecting_removal, keeps modal closed, and sets row error.
+        let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+        let seq_err = state.inspecting_removal.as_ref().expect("inspecting").1;
+        let _ = state.update(Message::AccountRemovalInspected(
+            acct_id.clone(),
+            seq_err,
+            Err(String::from("Account removal in progress")),
+        ));
+        assert!(state.inspecting_removal.is_none());
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state.account_statuses.get(&acct_id),
+            Some(&AccountRowStatus::Error(String::from(
+                "Account removal in progress"
+            )))
+        );
+
+        // Matching non-zero AccountRemovalInspected populates modal.body() with exact counts.
+        let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+        let seq_ok = state.inspecting_removal.as_ref().expect("inspecting").1;
+        let _ = state.update(Message::AccountRemovalInspected(
+            acct_id.clone(),
+            seq_ok,
+            Ok(non_zero_insp),
+        ));
+        assert_eq!(
+            state.modal.as_ref().expect("modal open").body(),
+            "Removes local cache, saved credentials, 2 unsent drafts, and 3 pending outbox messages from this device."
+        );
+        let _ = state.update(Message::ModalDismissed);
+        let _ = state.update(Message::ClearRestoredFocus);
+
+        // Re-open modal and verify busy state suppresses Esc, Cancel, Tab, Enter, and duplicate Remove.
+        let reopen_task = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+        let reopen_msg = match drive_single_task(reopen_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected AccountRemovalInspected, got {other:?}"),
+        };
+        let _ = state.update(reopen_msg);
+        state.modal.as_mut().expect("modal").busy = true;
+        drop(state.view());
+
+        let _ = state.update(Message::ModalDismissed);
+        let _ = state.update(Message::ModalFocusToggled);
+        let _ = state.update(Message::ModalActivateFocused);
+        assert_eq!(state.update(Message::ModalConfirmed).units(), 0);
+        let busy_modal = state.modal.as_ref().expect("busy modal stays open");
+        assert!(busy_modal.busy);
+        assert_eq!(busy_modal.focused, ModalFocus::Cancel);
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_modal_error() {
+        use mail_core::domain::AddAccountRequest;
+
+        use super::ModalFocus;
+
+        let (root, _paths, creds, core) = boot_test_core("ui-remove-flow", Ok(()), Ok(())).await;
+        let acct_a = core
+            .add_account(AddAccountRequest {
+                provider_kind: ProviderKind::ICloud,
+                display_name: String::from("Alpha"),
+                from_email: String::from("alpha@m41domain.example"),
+                imap_host: String::from("imap.mail.me.com"),
+                imap_port: 993,
+                imap_tls_mode: TlsMode::ImplicitTls,
+                imap_username: String::from("alpha"),
+                imap_password: SecretString::new("alpha-pass"),
+                smtp_host: String::from("smtp.mail.me.com"),
+                smtp_port: 587,
+                smtp_tls_mode: TlsMode::RequiredStartTls,
+                smtp_username: String::from("alpha@icloud.com"),
+                smtp_password: SecretString::new("alpha-pass"),
+            })
+            .await
+            .expect("seed A");
+        let acct_b = core
+            .add_account(AddAccountRequest {
+                provider_kind: ProviderKind::Custom,
+                display_name: String::from("Beta"),
+                from_email: String::from("beta@custom.example"),
+                imap_host: String::from("imap.custom.example"),
+                imap_port: 993,
+                imap_tls_mode: TlsMode::ImplicitTls,
+                imap_username: String::from("beta"),
+                imap_password: SecretString::new("beta-pass"),
+                smtp_host: String::from("smtp.custom.example"),
+                smtp_port: 587,
+                smtp_tls_mode: TlsMode::RequiredStartTls,
+                smtp_username: String::from("beta"),
+                smtp_password: SecretString::new("beta-pass"),
+            })
+            .await
+            .expect("seed B");
+
+        let snapshot = core.snapshot().await.expect("snap");
+        let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+        let _ = state.update(Message::OpenPreferences);
+
+        // Seed per-account UI maps for both accounts so pruning is verified.
+        state
+            .account_statuses
+            .insert(acct_a.account_id.clone(), AccountRowStatus::Connected);
+        state
+            .account_statuses
+            .insert(acct_b.account_id.clone(), AccountRowStatus::Connected);
+        state.expanded_identities.insert(acct_a.account_id.clone());
+        state.expanded_identities.insert(acct_b.account_id.clone());
+        let _ = state.update(Message::IdentityDraftNameChanged(
+            acct_a.account_id.clone(),
+            String::from("AlphaAlias"),
+        ));
+        let _ = state.update(Message::IdentityDraftNameChanged(
+            acct_b.account_id.clone(),
+            String::from("BetaAlias"),
+        ));
+
+        // Open modal for account A.
+        let insp_a_task = state.update(Message::RequestRemoveAccount(acct_a.account_id.clone()));
+        let insp_a_msg = match drive_single_task(insp_a_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected AccountRemovalInspected, got {other:?}"),
+        };
+        let _ = state.update(insp_a_msg);
+        assert!(state.modal.is_some());
+
+        // Error inside modal clears busy and displays inline danger feedback without losing accounts.
+        state.modal.as_mut().expect("modal").busy = true;
+        let _ = state.update(Message::RemoveAccountCompleted(
+            acct_a.account_id.clone(),
+            Err(String::from("storage error during delete_account: sqlite_busy")),
+        ));
+        let errored_modal = state.modal.as_ref().expect("modal remains open on error");
+        assert!(!errored_modal.busy);
+        assert_eq!(
+            errored_modal.error.as_deref(),
+            Some("storage error during delete_account: sqlite_busy")
+        );
+        assert_eq!(state.snapshot.accounts.len(), 2);
+        drop(state.view());
+
+        // Confirm removal of A (2 -> 1): stays on Preferences, prunes A maps, keeps B intact.
+        let _ = state.update(Message::ModalFocusToggled);
+        assert_eq!(
+            state.modal.as_ref().expect("modal").focused,
+            ModalFocus::Confirm
+        );
+        let rm_a_task = state.update(Message::ModalActivateFocused);
+        assert!(state.modal.as_ref().expect("modal").busy);
+        let rm_a_msg = match drive_single_task(rm_a_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected RemoveAccountCompleted, got {other:?}"),
+        };
+        let _reload_after_a = state.update(rm_a_msg);
+        assert_eq!(state.surface, ActiveSurface::Preferences);
+        assert!(state.modal.is_none());
+        assert_eq!(state.snapshot.accounts.len(), 1);
+        assert_eq!(state.snapshot.accounts[0].account_id, acct_b.account_id);
+        assert_eq!(
+            state.snapshot.settings.default_account_id,
+            Some(acct_b.account_id.clone())
+        );
+        assert!(!state.account_statuses.contains_key(&acct_a.account_id));
+        assert!(!state.expanded_identities.contains(&acct_a.account_id));
+        assert!(!state.identity_drafts.contains_key(&acct_a.account_id));
+        assert!(state.account_statuses.contains_key(&acct_b.account_id));
+        assert!(state.expanded_identities.contains(&acct_b.account_id));
+        assert!(creds.get(&acct_a.account_id, CredentialSlot::ImapPass).is_err());
+        drop(state.view());
+
+        // Confirm removal of last remaining account B (1 -> 0): transitions straight to SignIn.
+        let insp_b_task = state.update(Message::RequestRemoveAccount(acct_b.account_id.clone()));
+        let insp_b_msg = match drive_single_task(insp_b_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected AccountRemovalInspected, got {other:?}"),
+        };
+        let _ = state.update(insp_b_msg);
+        let rm_b_task = state.update(Message::ModalConfirmed);
+        let rm_b_msg = match drive_single_task(rm_b_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected RemoveAccountCompleted, got {other:?}"),
+        };
+        let _reload_after_b = state.update(rm_b_msg);
+
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        assert!(state.modal.is_none());
+        assert!(state.restored_focus.is_none());
+        assert!(state.inspecting_removal.is_none());
+        assert!(state.snapshot.accounts.is_empty());
+        assert_eq!(state.snapshot.settings.default_account_id, None);
+        assert_eq!(
+            state.sign_in.mode,
+            SignInMode::Add {
+                return_to_preferences: false
+            }
+        );
+        assert!(state.sign_in.display_name.is_empty());
+        assert!(state.account_statuses.is_empty());
+        assert!(state.expanded_identities.is_empty());
+        assert!(state.identity_drafts.is_empty());
+        assert!(creds.is_empty());
+        drop(state.view());
+
+        // A second CoreEvent::AccountRemoved after already transitioning to empty SignIn must NOT
+        // wipe typed credentials, error_banner, or sign_in_seq.
+        let _ = state.update(Message::EmailChanged(String::from("fresh@icloud.com")));
+        let _ = state.update(Message::PasswordChanged(SecretString::new("typed-secret")));
+        let _ = state.update(Message::DisplayNameChanged(String::from("Fresh")));
+        state.error_banner = Some(String::from("Keep this error"));
+        let seq_before_dup = state.sign_in_seq;
+        let _ = state.update(Message::CoreControl(CoreEvent::AccountRemoved(
+            acct_b.account_id.clone(),
+        )));
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        assert_eq!(state.sign_in.email, "fresh@icloud.com");
+        assert_eq!(state.sign_in.password.expose_secret(), "typed-secret");
+        assert_eq!(state.sign_in.display_name, "Fresh");
+        assert_eq!(state.error_banner.as_deref(), Some("Keep this error"));
+        assert_eq!(state.sign_in_seq, seq_before_dup);
+
+        // CoreEvent::AccountRemoved during SignInMode::Edit (2 -> 1) resets SignInForm and returns to Preferences.
+        let acct_x = dummy_account();
+        let acct_y = dummy_account();
+        let acct_x_id = acct_x.account_id.clone();
+        let acct_y_id = acct_y.account_id.clone();
+        state.snapshot.accounts = vec![acct_x.clone(), acct_y.clone()];
+        state.snapshot.settings.default_account_id = Some(acct_x_id.clone());
+        state.surface = ActiveSurface::Preferences;
+        let _ = state.update(Message::OpenEditAccount(acct_x_id.clone()));
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        state.error_banner = Some(String::from("Edit error"));
+        let _ = state.update(Message::CoreControl(CoreEvent::AccountRemoved(
+            acct_x_id.clone(),
+        )));
+        assert_eq!(state.surface, ActiveSurface::Preferences);
+        assert_eq!(
+            state.sign_in.mode,
+            SignInMode::Add {
+                return_to_preferences: false
+            }
+        );
+        assert!(state.error_banner.is_none());
+        assert_eq!(state.snapshot.accounts.len(), 1);
+        assert_eq!(state.snapshot.accounts[0].account_id, acct_y_id);
+
+        // SnapshotLoaded pruning of modal, inspecting_removal, and restored_focus (2 -> 1 and 1 -> 0).
+        use mail_core::domain::AccountRemovalInspection;
+        use super::{ConfirmationModal, FocusTarget};
+
+        let acct_z = dummy_account();
+        let acct_z_id = acct_z.account_id.clone();
+        state.snapshot.accounts = vec![acct_y.clone(), acct_z.clone()];
+        state.surface = ActiveSurface::Preferences;
+
+        // Vanished target (acct_z) cleared across 2 -> 1 SnapshotLoaded.
+        state.modal = Some(ConfirmationModal::for_remove_account(
+            AccountRemovalInspection {
+                account_id: acct_z_id.clone(),
+                display_name: String::from("Z"),
+                unsent_drafts_count: 1,
+                pending_outbox_count: 0,
+            },
+        ));
+        state.inspecting_removal = Some((acct_z_id.clone(), 9));
+        state.restored_focus = Some(FocusTarget::RemoveAccountButton(acct_z_id.clone()));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: Some(acct_y_id.clone()),
+                    updated_at_ms: 200,
+                },
+                accounts: vec![acct_y.clone()],
+            }),
+        ));
+        assert!(state.modal.is_none());
+        assert!(state.inspecting_removal.is_none());
+        assert!(state.restored_focus.is_none());
+
+        // Surviving sibling target (acct_y) preserved across 2 -> 1 SnapshotLoaded, then cleared on 1 -> 0.
+        state.snapshot.accounts = vec![acct_y.clone(), acct_z.clone()];
+        state.modal = Some(ConfirmationModal::for_remove_account(
+            AccountRemovalInspection {
+                account_id: acct_y_id.clone(),
+                display_name: String::from("Y"),
+                unsent_drafts_count: 0,
+                pending_outbox_count: 1,
+            },
+        ));
+        state.inspecting_removal = Some((acct_y_id.clone(), 10));
+        state.restored_focus = Some(FocusTarget::RemoveAccountButton(acct_y_id.clone()));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: Some(acct_y_id.clone()),
+                    updated_at_ms: 201,
+                },
+                accounts: vec![acct_y.clone()],
+            }),
+        ));
+        assert!(state.modal.as_ref().is_some_and(|m| m.targets_account(&acct_y_id)));
+        assert_eq!(state.inspecting_removal, Some((acct_y_id.clone(), 10)));
+        assert_eq!(
+            state.restored_focus,
+            Some(FocusTarget::RemoveAccountButton(acct_y_id.clone()))
+        );
+
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: None,
+                    updated_at_ms: 202,
+                },
+                accounts: Vec::new(),
+            }),
+        ));
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        assert!(state.modal.is_none());
+        assert!(state.inspecting_removal.is_none());
+        assert!(state.restored_focus.is_none());
+
+        // CoreEvent::AccountRemoved delivered independently also prunes and switches 1 -> 0 straight to SignIn.
+        let acct_c = dummy_account();
+        let acct_c_id = acct_c.account_id.clone();
+        state.snapshot.accounts.push(acct_c);
+        state.snapshot.settings.default_account_id = Some(acct_c_id.clone());
+        state.surface = ActiveSurface::Preferences;
+        state
+            .account_statuses
+            .insert(acct_c_id.clone(), AccountRowStatus::Connected);
+        state.expanded_identities.insert(acct_c_id.clone());
+        let _ = state.update(Message::CoreControl(CoreEvent::AccountRemoved(acct_c_id)));
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        assert!(state.snapshot.accounts.is_empty());
+        assert!(state.account_statuses.is_empty());
+        assert!(state.expanded_identities.is_empty());
 
         core.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);

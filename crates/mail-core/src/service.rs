@@ -1,5 +1,6 @@
 //! Asynchronous `CoreHandle` coordinating UI requests, lossless control events, and coalesced refreshes.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -7,12 +8,15 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
 
 use crate::credentials::{CredentialSlot, CredentialStore, SecretString, WindowsCredentialStore};
 use crate::domain::{
-    AccountId, AccountPreferenceUpdate, AccountSummary, AddAccountRequest, AppSnapshot,
-    SenderIdentityId, SyncInterval, UpdateAccountConnectionRequest, validate_account_request,
-    validate_sender_identity_input, validate_update_account_connection_request,
+    AccountId, AccountPreferenceUpdate, AccountRemovalInspection, AccountSummary,
+    AddAccountRequest, AppSnapshot, SenderIdentityId, SyncInterval, UpdateAccountConnectionRequest,
+    validate_account_request, validate_sender_identity_input,
+    validate_update_account_connection_request,
 };
 use crate::error::CoreError;
-use crate::net::{ConnectionParams, ImapBackend, LettreSmtpBackend, RustlsImapBackend, SmtpBackend};
+use crate::net::{
+    BoxFuture, ConnectionParams, ImapBackend, LettreSmtpBackend, RustlsImapBackend, SmtpBackend,
+};
 use crate::presets::preset_for;
 use crate::storage_paths::AppPaths;
 use crate::store::{NewAccountRecord, ReadPool, SqliteStore, UpdateAccountConnectionRecord};
@@ -22,12 +26,62 @@ use crate::store::{NewAccountRecord, ReadPool, SqliteStore, UpdateAccountConnect
 pub enum CoreEvent {
     SnapshotReady,
     AccountUpdated(AccountId),
+    AccountRemoved(AccountId),
 }
 
 /// Coalesced refresh signals delivered from `mail-core` to `mail-ui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshSignal {
     SnapshotChanged,
+}
+
+/// Lifecycle hook invoked during Step 1 of `AD-3` account removal to cancel/join per-account
+/// workers and drop pooled transports before deleting SQLite state and OS credentials.
+pub trait AccountRemovalHook: Send + Sync {
+    fn stop_and_drop_account<'a>(&'a self, account_id: &'a AccountId) -> BoxFuture<'a, ()>;
+}
+
+/// Default no-op removal hook used before Epics 2/4 attach sync and outbox workers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopAccountRemovalHook;
+
+impl AccountRemovalHook for NoopAccountRemovalHook {
+    fn stop_and_drop_account<'a>(&'a self, _account_id: &'a AccountId) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// RAII guard removing `account_id` from `fenced_accounts` when removal finishes or aborts.
+struct AccountFenceGuard {
+    fenced_accounts: Arc<StdMutex<HashSet<AccountId>>>,
+    account_id: AccountId,
+}
+
+impl AccountFenceGuard {
+    fn try_acquire(
+        fenced_accounts: Arc<StdMutex<HashSet<AccountId>>>,
+        account_id: AccountId,
+    ) -> Result<Self, CoreError> {
+        let mut guard = fenced_accounts.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(account_id.clone()) {
+            return Err(CoreError::Validation("Account removal in progress"));
+        }
+        drop(guard);
+        Ok(Self {
+            fenced_accounts,
+            account_id,
+        })
+    }
+}
+
+impl Drop for AccountFenceGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .fenced_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.account_id);
+    }
 }
 
 /// Per-slot keyring restoration plan (`None` = untouched, `Some(None)` = delete, `Some(Some(s))` = restore).
@@ -160,6 +214,8 @@ pub struct CoreHandle {
     read_pool: ReadPool,
     store: Arc<Mutex<Option<SqliteStore>>>,
     keyring_edit_lock: Arc<Mutex<()>>,
+    fenced_accounts: Arc<StdMutex<HashSet<AccountId>>>,
+    removal_hook: Arc<dyn AccountRemovalHook>,
     shut_down: AtomicBool,
     credentials: Arc<dyn CredentialStore>,
     imap: Arc<dyn ImapBackend>,
@@ -185,6 +241,24 @@ impl CoreHandle {
         imap: Arc<dyn ImapBackend>,
         smtp: Arc<dyn SmtpBackend>,
     ) -> Result<Self, CoreError> {
+        Self::boot_with_ports_and_hook(
+            paths,
+            credentials,
+            imap,
+            smtp,
+            Arc::new(NoopAccountRemovalHook),
+        )
+        .await
+    }
+
+    /// Boots `CoreHandle` with caller-supplied ports and an `AccountRemovalHook` for lifecycle barriers.
+    pub async fn boot_with_ports_and_hook(
+        paths: AppPaths,
+        credentials: Arc<dyn CredentialStore>,
+        imap: Arc<dyn ImapBackend>,
+        smtp: Arc<dyn SmtpBackend>,
+        removal_hook: Arc<dyn AccountRemovalHook>,
+    ) -> Result<Self, CoreError> {
         let store = SqliteStore::open(paths.clone()).await?;
         let _ = paths.purge_tmp_dir()?;
         let read_pool = store.read_pool().clone();
@@ -197,6 +271,8 @@ impl CoreHandle {
             read_pool,
             store: Arc::new(Mutex::new(Some(store))),
             keyring_edit_lock: Arc::new(Mutex::new(())),
+            fenced_accounts: Arc::new(StdMutex::new(HashSet::new())),
+            removal_hook,
             shut_down: AtomicBool::new(false),
             credentials,
             imap,
@@ -205,6 +281,17 @@ impl CoreHandle {
             control_rx: Mutex::new(Some(control_rx)),
             refresh_tx,
         })
+    }
+
+    fn ensure_not_fenced(&self, account_id: &AccountId) -> Result<(), CoreError> {
+        let guard = self
+            .fenced_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(account_id) {
+            return Err(CoreError::Validation("Account removal in progress"));
+        }
+        Ok(())
     }
 
     /// Returns the resolved storage paths owned by this core instance.
@@ -392,10 +479,12 @@ impl CoreHandle {
     /// Loads persisted connection parameters and stored credentials for `account_id`, then runs
     /// live IMAP and SMTP TLS verification without mutating SQLite or the OS keyring.
     pub async fn test_account_connection(&self, account_id: &AccountId) -> Result<(), CoreError> {
+        self.ensure_not_fenced(account_id)?;
         // Hold keyring_edit_lock across summary + keyring reads so concurrent connection edits
         // never expose torn credentials or uncommitted passwords paired with stale hosts.
         let (summary, imap_password, smtp_password) = {
             let _edit_lock = self.keyring_edit_lock.lock().await;
+            self.ensure_not_fenced(account_id)?;
             let acct_id = account_id.clone();
             let summary = self
                 .read_pool
@@ -458,6 +547,7 @@ impl CoreHandle {
         validate_update_account_connection_request(&req)?;
 
         let account_id = req.account_id.clone();
+        self.ensure_not_fenced(&account_id)?;
         let acct_lookup = account_id.clone();
         let _existing = self
             .read_pool
@@ -483,6 +573,18 @@ impl CoreHandle {
             (opt_imap, opt_smtp) => {
                 // Lock keyring_edit_lock briefly so blank slots never read torn or uncommitted secrets.
                 let _edit_lock = self.keyring_edit_lock.lock().await;
+                self.ensure_not_fenced(&account_id)?;
+                let acct_recheck = account_id.clone();
+                let still_exists = self
+                    .read_pool
+                    .read("update_account_connection_pre_recheck", move |conn| {
+                        crate::store::load_account_summary_sync(conn, &acct_recheck)
+                    })
+                    .await?
+                    .is_some();
+                if !still_exists {
+                    return Err(CoreError::Validation("Account not found"));
+                }
                 let creds = Arc::clone(&self.credentials);
                 let acct_for_read = account_id.clone();
                 tokio::task::spawn_blocking(move || {
@@ -531,6 +633,18 @@ impl CoreHandle {
                 op: "update_account_connection",
                 reason: "core_shut_down",
             });
+        }
+        self.ensure_not_fenced(&account_id)?;
+        let acct_recheck = account_id.clone();
+        let still_exists = self
+            .read_pool
+            .read("update_account_connection_recheck", move |conn| {
+                crate::store::load_account_summary_sync(conn, &acct_recheck)
+            })
+            .await?
+            .is_some();
+        if !still_exists {
+            return Err(CoreError::Validation("Account not found"));
         }
         if reused_imap_pass.is_some() || reused_smtp_pass.is_some() {
             let creds_for_recheck = Arc::clone(&self.credentials);
@@ -778,6 +892,7 @@ impl CoreHandle {
         account_id: &AccountId,
         update: AccountPreferenceUpdate,
     ) -> Result<AccountSummary, CoreError> {
+        self.ensure_not_fenced(account_id)?;
         if let AccountPreferenceUpdate::AddSenderIdentity {
             display_name,
             email_address,
@@ -786,6 +901,10 @@ impl CoreHandle {
             validate_sender_identity_input(display_name, email_address)?;
         }
 
+        // Serialize under `keyring_edit_lock -> store` so preference updates never overlap removal
+        // Step 1 or emit `AccountUpdated` after `AccountRemoved`.
+        let edit_guard = Arc::clone(&self.keyring_edit_lock).lock_owned().await;
+        self.ensure_not_fenced(account_id)?;
         let store_guard = Arc::clone(&self.store).lock_owned().await;
         if store_guard.as_ref().is_none() {
             return Err(CoreError::Runtime {
@@ -800,6 +919,7 @@ impl CoreHandle {
         let control_tx = self.control_tx.clone();
         let refresh_tx = self.refresh_tx.clone();
         let commit_task = tokio::spawn(async move {
+            let _edit_guard = edit_guard;
             let db_result = match store_guard.as_ref() {
                 Some(store) => store.apply_account_preference_update(&acct_id, update).await,
                 None => Err(CoreError::Runtime {
@@ -823,6 +943,183 @@ impl CoreHandle {
         commit_task.await.map_err(|_| CoreError::Runtime {
             op: "update_account_preferences",
             reason: "commit_task_panicked",
+        })?
+    }
+
+    /// Returns exact counts of unsent local drafts and non-sent outbox items for `account_id`
+    /// without mutating SQLite, credentials, or local blob directories.
+    pub async fn inspect_account_removal(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<AccountRemovalInspection, CoreError> {
+        self.ensure_not_fenced(account_id)?;
+        let acct_id = account_id.clone();
+        self.read_pool
+            .read("inspect_account_removal", move |conn| {
+                crate::store::inspect_account_removal_sync(conn, &acct_id)
+            })
+            .await?
+            .ok_or(CoreError::Validation("Account not found"))
+    }
+
+    /// Executes the strict 5-step `AD-3` two-phase account removal barrier inside an uncancelled
+    /// task serialized under `keyring_edit_lock` (preserving lock order `keyring_edit_lock -> store`):
+    /// 1. Fence new commands for `account_id` and await `AccountRemovalHook::stop_and_drop_account`.
+    /// 2. Atomically `DELETE FROM accounts` inside `BEGIN IMMEDIATE` (+ reassign default account).
+    ///    If Step 2 fails, unfence `account_id` and return `Err` without running Steps 3–5.
+    /// 3. Delete both `imap_pass` and `smtp_pass` from `CredentialStore` (`NoEntry` = idempotent ok).
+    /// 4. Purge `{blobs,draft_blobs,outbox_blobs}/<account_id>/` via junction-safe `purge_account_blobs`.
+    /// 5. Emit lossless `CoreEvent::AccountRemoved(account_id)` and coalesced `SnapshotChanged`.
+    pub async fn confirm_remove_account(&self, account_id: &AccountId) -> Result<(), CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "confirm_remove_account",
+                reason: "core_shut_down",
+            });
+        }
+        self.ensure_not_fenced(account_id)?;
+
+        let edit_guard = Arc::clone(&self.keyring_edit_lock).lock_owned().await;
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "confirm_remove_account",
+                reason: "core_shut_down",
+            });
+        }
+
+        let acct_check = account_id.clone();
+        let exists = self
+            .read_pool
+            .read("confirm_remove_account_lookup", move |conn| {
+                crate::store::load_account_summary_sync(conn, &acct_check)
+            })
+            .await?
+            .is_some();
+        if !exists {
+            return Err(CoreError::Validation("Account not found"));
+        }
+
+        let fence_guard =
+            AccountFenceGuard::try_acquire(Arc::clone(&self.fenced_accounts), account_id.clone())?;
+
+        let acct_id = account_id.clone();
+        let store = Arc::clone(&self.store);
+        let credentials = Arc::clone(&self.credentials);
+        let paths = self.paths.clone();
+        let removal_hook = Arc::clone(&self.removal_hook);
+        let control_tx = self.control_tx.clone();
+        let refresh_tx = self.refresh_tx.clone();
+
+        // Run Steps 1-5 in an uncancelled task holding `keyring_edit_lock` so mid-removal caller
+        // cancellation or concurrent shutdown cannot leave orphaned secrets or miss AccountRemoved.
+        let removal_task = tokio::spawn(async move {
+            let _edit_guard = edit_guard;
+            let _fence_guard = fence_guard;
+
+            // Step 1: Fence is active; cancel/join workers and drop pooled transports.
+            removal_hook.stop_and_drop_account(&acct_id).await;
+
+            // Step 2: Atomic SQLite DELETE FROM accounts (`ON DELETE CASCADE`) + default reassignment.
+            {
+                let store_guard = store.lock().await;
+                match store_guard.as_ref() {
+                    Some(sqlite_store) => sqlite_store.delete_account(&acct_id).await?,
+                    None => {
+                        return Err(CoreError::Runtime {
+                            op: "confirm_remove_account",
+                            reason: "core_shut_down",
+                        });
+                    }
+                }
+            }
+
+            // Step 3: Delete both credential slots (NoEntry = idempotent ok; attempt both even if first fails).
+            let creds_for_del = Arc::clone(&credentials);
+            let acct_for_creds = acct_id.clone();
+            let cred_results = tokio::task::spawn_blocking(move || {
+                let imap_res = creds_for_del.delete(&acct_for_creds, CredentialSlot::ImapPass);
+                let smtp_res = creds_for_del.delete(&acct_for_creds, CredentialSlot::SmtpPass);
+                (imap_res, smtp_res)
+            })
+            .await;
+            match cred_results {
+                Ok((imap_res, smtp_res)) => {
+                    if let Err(err) = imap_res {
+                        tracing::warn!(
+                            target: "mail_core::accounts",
+                            account_id = %acct_id,
+                            slot = CredentialSlot::ImapPass.as_slot_str(),
+                            error = %err,
+                            "account_removal_credential_delete_failed"
+                        );
+                    }
+                    if let Err(err) = smtp_res {
+                        tracing::warn!(
+                            target: "mail_core::accounts",
+                            account_id = %acct_id,
+                            slot = CredentialSlot::SmtpPass.as_slot_str(),
+                            error = %err,
+                            "account_removal_credential_delete_failed"
+                        );
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        target: "mail_core::accounts",
+                        account_id = %acct_id,
+                        "account_removal_credential_task_panicked"
+                    );
+                }
+            }
+
+            // Step 4: Junction-safe per-account blob purge across blobs, draft_blobs, and outbox_blobs.
+            let acct_for_blobs = acct_id.clone();
+            let blob_res =
+                tokio::task::spawn_blocking(move || paths.purge_account_blobs(&acct_for_blobs))
+                    .await;
+            match blob_res {
+                Ok(Ok(report)) => {
+                    if report.skipped_locked > 0 || report.skipped_reparse_points > 0 {
+                        tracing::warn!(
+                            target: "mail_core::accounts",
+                            account_id = %acct_id,
+                            skipped_locked = report.skipped_locked,
+                            skipped_reparse_points = report.skipped_reparse_points,
+                            "account_removal_blob_purge_partial"
+                        );
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        target: "mail_core::accounts",
+                        account_id = %acct_id,
+                        error = %err,
+                        "account_removal_blob_purge_failed"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        target: "mail_core::accounts",
+                        account_id = %acct_id,
+                        "account_removal_blob_purge_task_panicked"
+                    );
+                }
+            }
+
+            // Step 5: Emit lossless CoreEvent::AccountRemoved and coalesced SnapshotChanged.
+            tracing::info!(
+                target: "mail_core::accounts",
+                account_id = %acct_id,
+                "account_removed"
+            );
+            let _ = control_tx.send(CoreEvent::AccountRemoved(acct_id));
+            let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
+            Ok(())
+        });
+
+        removal_task.await.map_err(|_| CoreError::Runtime {
+            op: "confirm_remove_account",
+            reason: "removal_task_panicked",
         })?
     }
 
@@ -3488,6 +3785,1031 @@ mod tests {
                 .expose_secret(),
             "abcd-efgh-ijkl-mnop"
         );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn confirm_remove_account_executes_strict_five_step_barrier_in_order() {
+        use super::AccountRemovalHook;
+
+        let root = std::env::temp_dir().join(format!("m41l-rm-order-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let steps: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        struct OrderingHook {
+            steps: Arc<StdMutex<Vec<String>>>,
+            db_path: std::path::PathBuf,
+            creds: Arc<InMemoryCredentialStore>,
+            paths: AppPaths,
+        }
+
+        impl AccountRemovalHook for OrderingHook {
+            fn stop_and_drop_account<'a>(
+                &'a self,
+                account_id: &'a AccountId,
+            ) -> BoxFuture<'a, ()> {
+                let steps = Arc::clone(&self.steps);
+                let db_path = self.db_path.clone();
+                let creds = Arc::clone(&self.creds);
+                let paths = self.paths.clone();
+                let acct = account_id.clone();
+                Box::pin(async move {
+                    // Step 1 must run BEFORE Step 2 (SQLite), Step 3 (CredMan), and Step 4 (blobs).
+                    let conn = SyncConnection::open(&db_path).expect("open db in hook");
+                    let count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM accounts WHERE account_id = ?1",
+                            rusqlite::params![acct.as_str()],
+                            |r| r.get(0),
+                        )
+                        .expect("count account in hook");
+                    assert_eq!(count, 1, "account must still exist in SQLite during Step 1");
+                    assert!(
+                        creds.get(&acct, CredentialSlot::ImapPass).is_ok(),
+                        "credentials must still exist during Step 1"
+                    );
+                    assert!(
+                        paths.blobs_dir().join(acct.as_str()).exists(),
+                        "blob dir must still exist during Step 1"
+                    );
+                    steps.lock().expect("lock").push(String::from("1:hook"));
+                })
+            }
+        }
+
+        struct OrderingCreds {
+            inner: Arc<InMemoryCredentialStore>,
+            steps: Arc<StdMutex<Vec<String>>>,
+            db_path: std::path::PathBuf,
+            paths: AppPaths,
+        }
+
+        impl CredentialStore for OrderingCreds {
+            fn set(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+                secret: &SecretString,
+            ) -> Result<(), CoreError> {
+                self.inner.set(account_id, slot, secret)
+            }
+
+            fn get(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<SecretString, CoreError> {
+                self.inner.get(account_id, slot)
+            }
+
+            fn delete(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<(), CoreError> {
+                // Step 3 must run AFTER Step 2 (SQLite row + cascaded sender_identities already deleted)
+                // and BEFORE Step 4 (blob directories still present).
+                let conn = SyncConnection::open(&self.db_path).expect("open db in cred delete");
+                let acct_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM accounts WHERE account_id = ?1",
+                        rusqlite::params![account_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .expect("count accounts");
+                let ident_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sender_identities WHERE account_id = ?1",
+                        rusqlite::params![account_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .expect("count identities");
+                assert_eq!(acct_count, 0, "SQLite account must be deleted before Step 3");
+                assert_eq!(ident_count, 0, "sender_identities must cascade before Step 3");
+                assert!(
+                    self.paths.blobs_dir().join(account_id.as_str()).exists(),
+                    "blob dirs must still exist during Step 3 before Step 4"
+                );
+                self.steps
+                    .lock()
+                    .expect("lock")
+                    .push(format!("3:cred:{}", slot.as_slot_str()));
+                self.inner.delete(account_id, slot)
+            }
+        }
+
+        let inner_creds = Arc::new(InMemoryCredentialStore::new());
+        let creds = Arc::new(OrderingCreds {
+            inner: Arc::clone(&inner_creds),
+            steps: Arc::clone(&steps),
+            db_path: paths.db_path(),
+            paths: paths.clone(),
+        });
+        let hook = Arc::new(OrderingHook {
+            steps: Arc::clone(&steps),
+            db_path: paths.db_path(),
+            creds: Arc::clone(&inner_creds),
+            paths: paths.clone(),
+        });
+
+        let core = CoreHandle::boot_with_ports_and_hook(
+            paths.clone(),
+            creds,
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+            hook,
+        )
+        .await
+        .expect("boot");
+
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+        let mut refresh_rx = core.subscribe_refresh();
+
+        let acct_a = core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("add A");
+        let _ = refresh_rx.recv().await.expect("add A refresh");
+
+        let mut req_b = valid_icloud_request();
+        req_b.display_name = String::from("Second");
+        req_b.from_email = String::from("second@m41domain.example");
+        let acct_b = core.add_account(req_b).await.expect("add B");
+        let _ = refresh_rx.recv().await.expect("add B refresh");
+
+        // Populate all 3 per-account blob dirs for both accounts.
+        for dir in paths.account_blob_dirs(&acct_a.account_id) {
+            std::fs::create_dir_all(&dir).expect("create A blob dir");
+            std::fs::write(dir.join("msg.eml"), b"a-blob").expect("write A blob");
+        }
+        for dir in paths.account_blob_dirs(&acct_b.account_id) {
+            std::fs::create_dir_all(&dir).expect("create B blob dir");
+            std::fs::write(dir.join("keep.eml"), b"b-blob").expect("write B blob");
+        }
+
+        // Inspection returns 0 counts cleanly before removal without mutating state.
+        let insp = core
+            .inspect_account_removal(&acct_a.account_id)
+            .await
+            .expect("inspect A");
+        assert_eq!(insp.unsent_drafts_count, 0);
+        assert_eq!(insp.pending_outbox_count, 0);
+
+        core.confirm_remove_account(&acct_a.account_id)
+            .await
+            .expect("remove A");
+
+        // Verify strict ordering of Steps 1 -> 2 -> 3 -> 4 -> 5.
+        assert_eq!(
+            *steps.lock().expect("lock"),
+            vec!["1:hook", "3:cred:imap_pass", "3:cred:smtp_pass"]
+        );
+        for dir in paths.account_blob_dirs(&acct_a.account_id) {
+            assert!(!dir.exists(), "A blob dir {} must be purged in Step 4", dir.display());
+        }
+        for dir in paths.account_blob_dirs(&acct_b.account_id) {
+            assert!(dir.join("keep.eml").exists(), "B blob dir must stay intact");
+        }
+        assert!(inner_creds.get(&acct_a.account_id, CredentialSlot::ImapPass).is_err());
+        assert!(inner_creds.get(&acct_a.account_id, CredentialSlot::SmtpPass).is_err());
+        assert!(inner_creds.get(&acct_b.account_id, CredentialSlot::ImapPass).is_ok());
+
+        // Step 5 events delivered cleanly.
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct_a.account_id.clone()))
+        );
+        assert_eq!(
+            refresh_rx.recv().await.expect("refresh"),
+            RefreshSignal::SnapshotChanged
+        );
+
+        // Default account reassigned to B; B remains intact.
+        let snap = core.snapshot().await.expect("snap");
+        assert_eq!(snap.accounts.len(), 1);
+        assert_eq!(snap.accounts[0].account_id, acct_b.account_id);
+        assert_eq!(snap.settings.default_account_id, Some(acct_b.account_id));
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn confirm_remove_account_is_idempotent_with_missing_creds_missing_blobs_and_partial_cred_error()
+    {
+        let root = std::env::temp_dir().join(format!("m41l-rm-idemp-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+
+        struct PartialFailCreds {
+            inner: InMemoryCredentialStore,
+            fail_imap_delete: AtomicBool,
+            smtp_deleted: AtomicBool,
+        }
+
+        impl CredentialStore for PartialFailCreds {
+            fn set(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+                secret: &SecretString,
+            ) -> Result<(), CoreError> {
+                self.inner.set(account_id, slot, secret)
+            }
+
+            fn get(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<SecretString, CoreError> {
+                self.inner.get(account_id, slot)
+            }
+
+            fn delete(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<(), CoreError> {
+                if slot == CredentialSlot::ImapPass && self.fail_imap_delete.load(Ordering::SeqCst)
+                {
+                    return Err(CoreError::Credentials {
+                        op: "cred_delete",
+                        reason: "platform_failure",
+                    });
+                }
+                if slot == CredentialSlot::SmtpPass {
+                    self.smtp_deleted.store(true, Ordering::SeqCst);
+                }
+                self.inner.delete(account_id, slot)
+            }
+        }
+
+        let creds = Arc::new(PartialFailCreds {
+            inner: InMemoryCredentialStore::new(),
+            fail_imap_delete: AtomicBool::new(false),
+            smtp_deleted: AtomicBool::new(false),
+        });
+
+        let core = CoreHandle::boot_with_ports(
+            paths.clone(),
+            creds.clone(),
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("boot");
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+
+        // (a) Account with already-missing CredMan slots (NoEntry) and missing blob directories.
+        let acct1 = core.add_account(valid_icloud_request()).await.expect("add 1");
+        creds
+            .inner
+            .delete(&acct1.account_id, CredentialSlot::ImapPass)
+            .expect("pre-clear imap");
+        creds
+            .inner
+            .delete(&acct1.account_id, CredentialSlot::SmtpPass)
+            .expect("pre-clear smtp");
+        core.confirm_remove_account(&acct1.account_id)
+            .await
+            .expect("idempotent removal succeeds");
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct1.account_id.clone()))
+        );
+        assert!(core.snapshot().await.expect("snap").accounts.is_empty());
+
+        // (b) Even if imap_pass deletion errors, smtp_pass deletion still executes and AccountRemoved fires.
+        let acct2 = core.add_account(valid_icloud_request()).await.expect("add 2");
+        creds.fail_imap_delete.store(true, Ordering::SeqCst);
+        creds.smtp_deleted.store(false, Ordering::SeqCst);
+        core.confirm_remove_account(&acct2.account_id)
+            .await
+            .expect("removal completes despite imap delete warning");
+        assert!(creds.smtp_deleted.load(Ordering::SeqCst), "smtp_pass delete must still be attempted");
+        assert!(creds.inner.get(&acct2.account_id, CredentialSlot::SmtpPass).is_err());
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct2.account_id))
+        );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn confirm_remove_account_sqlite_failure_unfences_and_skips_steps_3_to_5() {
+        let root = std::env::temp_dir().join(format!("m41l-rm-dbfail-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = CoreHandle::boot_with_ports(
+            paths.clone(),
+            creds.clone(),
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("boot");
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+        let mut refresh_rx = core.subscribe_refresh();
+
+        let acct = core.add_account(valid_icloud_request()).await.expect("add");
+        let _ = refresh_rx.recv().await.expect("add refresh");
+
+        for dir in paths.account_blob_dirs(&acct.account_id) {
+            std::fs::create_dir_all(&dir).expect("create blob dir");
+            std::fs::write(dir.join("keep.eml"), b"untouched").expect("write blob");
+        }
+
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_account_delete BEFORE DELETE ON accounts
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated delete failure');
+                 END;",
+            )
+            .expect("install trigger");
+        }
+
+        let err = core
+            .confirm_remove_account(&acct.account_id)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::Storage {
+                op: "delete_account",
+                kind: StorageErrorKind::ConstraintViolation,
+            }
+        );
+
+        // Steps 3-5 must NOT run: CredMan secrets and blob dirs untouched, no AccountRemoved event.
+        assert_eq!(
+            creds
+                .get(&acct.account_id, CredentialSlot::ImapPass)
+                .expect("imap untouched")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            creds
+                .get(&acct.account_id, CredentialSlot::SmtpPass)
+                .expect("smtp untouched")
+                .expose_secret(),
+            "abcd-efgh-ijkl-mnop"
+        );
+        for dir in paths.account_blob_dirs(&acct.account_id) {
+            assert!(dir.join("keep.eml").exists(), "blob must remain untouched");
+        }
+        assert!(control_rx.try_recv().is_err(), "AccountRemoved must not be emitted");
+        assert!(refresh_rx.try_recv().is_err(), "SnapshotChanged must not be emitted");
+
+        // Account must be unfenced after Step 2 failure so normal commands still work.
+        let insp = core
+            .inspect_account_removal(&acct.account_id)
+            .await
+            .expect("unfenced account can be inspected again");
+        assert_eq!(insp.account_id, acct.account_id);
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn confirm_remove_account_fences_all_account_commands_during_step_1() {
+        use tokio::sync::Notify;
+
+        use super::AccountRemovalHook;
+
+        struct PausingHook {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl AccountRemovalHook for PausingHook {
+            fn stop_and_drop_account<'a>(
+                &'a self,
+                _account_id: &'a AccountId,
+            ) -> BoxFuture<'a, ()> {
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("m41l-rm-fence-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports_and_hook(
+                paths,
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+                Arc::new(PausingHook {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+            )
+            .await
+            .expect("boot"),
+        );
+
+        let acct_a = core.add_account(valid_icloud_request()).await.expect("add A");
+        let mut req_b = valid_icloud_request();
+        req_b.display_name = String::from("Sibling");
+        req_b.from_email = String::from("sibling@m41domain.example");
+        let acct_b = core.add_account(req_b).await.expect("add B");
+
+        let core_bg = Arc::clone(&core);
+        let acct_a_id = acct_a.account_id.clone();
+        let remove_task = tokio::spawn(async move { core_bg.confirm_remove_account(&acct_a_id).await });
+
+        entered.notified().await;
+
+        // Every account command targeting the fenced account must fail cleanly without mutating DB/keyring.
+        assert_eq!(
+            core.test_account_connection(&acct_a.account_id)
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account removal in progress")
+        );
+        assert_eq!(
+            core.update_account_connection(UpdateAccountConnectionRequest {
+                account_id: acct_a.account_id.clone(),
+                provider_kind: ProviderKind::ICloud,
+                display_name: String::from("BlockedEdit"),
+                imap_host: String::from("imap.mail.me.com"),
+                imap_port: 993,
+                imap_tls_mode: TlsMode::ImplicitTls,
+                imap_username: String::from("alice"),
+                imap_password: Some(SecretString::new("blocked-pw")),
+                smtp_host: String::from("smtp.mail.me.com"),
+                smtp_port: 587,
+                smtp_tls_mode: TlsMode::RequiredStartTls,
+                smtp_username: String::from("alice@icloud.com"),
+                smtp_password: Some(SecretString::new("blocked-pw")),
+            })
+            .await
+            .unwrap_err(),
+            CoreError::Validation("Account removal in progress")
+        );
+        assert_eq!(
+            core.update_account_preferences(
+                &acct_a.account_id,
+                AccountPreferenceUpdate::AddSenderIdentity {
+                    display_name: String::from("Blocked"),
+                    email_address: String::from("blocked@m41domain.example"),
+                },
+            )
+            .await
+            .unwrap_err(),
+            CoreError::Validation("Account removal in progress")
+        );
+        assert_eq!(
+            core.inspect_account_removal(&acct_a.account_id)
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account removal in progress")
+        );
+        assert_eq!(
+            core.confirm_remove_account(&acct_a.account_id)
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account removal in progress")
+        );
+
+        // Unfenced sibling account remains inspectable while A is fenced.
+        let sibling_insp = core
+            .inspect_account_removal(&acct_b.account_id)
+            .await
+            .expect("sibling inspect allowed");
+        assert_eq!(sibling_insp.account_id, acct_b.account_id);
+
+        // Release Step 1 and verify removal completes cleanly.
+        release.notify_one();
+        remove_task
+            .await
+            .expect("join removal")
+            .expect("removal succeeds");
+
+        // Subsequent removal for already-deleted account fails cleanly with Account not found.
+        assert_eq!(
+            core.confirm_remove_account(&acct_a.account_id)
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn confirm_remove_account_completes_on_caller_cancel_and_serializes_with_shutdown() {
+        use tokio::sync::Notify;
+
+        use super::AccountRemovalHook;
+
+        struct GateHook {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl AccountRemovalHook for GateHook {
+            fn stop_and_drop_account<'a>(
+                &'a self,
+                _account_id: &'a AccountId,
+            ) -> BoxFuture<'a, ()> {
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("m41l-rm-cancel-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports_and_hook(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+                Arc::new(GateHook {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+            )
+            .await
+            .expect("boot"),
+        );
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+
+        let acct = core.add_account(valid_icloud_request()).await.expect("add");
+        for dir in paths.account_blob_dirs(&acct.account_id) {
+            std::fs::create_dir_all(&dir).expect("create blob dir");
+            std::fs::write(dir.join("msg.eml"), b"data").expect("write blob");
+        }
+
+        // Spawn confirm_remove_account and drop/abort the caller future once Step 1 begins.
+        let core_for_rm = Arc::clone(&core);
+        let acct_id = acct.account_id.clone();
+        let caller_handle =
+            tokio::spawn(async move { core_for_rm.confirm_remove_account(&acct_id).await });
+        entered.notified().await;
+        caller_handle.abort();
+        let _ = caller_handle.await;
+
+        // Start shutdown concurrently; it must wait on keyring_edit_lock until removal completes.
+        let shutdown_done = Arc::new(AtomicBool::new(false));
+        let core_for_sd = Arc::clone(&core);
+        let sd_flag = Arc::clone(&shutdown_done);
+        let shutdown_handle = tokio::spawn(async move {
+            let res = core_for_sd.shutdown().await;
+            sd_flag.store(true, Ordering::SeqCst);
+            res
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !shutdown_done.load(Ordering::SeqCst),
+            "shutdown must wait until active removal releases keyring_edit_lock"
+        );
+
+        // Release Step 1 -> uncancelled removal task completes Steps 1-5, then shutdown finishes.
+        release.notify_one();
+        shutdown_handle
+            .await
+            .expect("join shutdown")
+            .expect("shutdown succeeds cleanly");
+
+        // All 5 steps completed despite caller cancellation and concurrent shutdown.
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct.account_id.clone()))
+        );
+        assert!(creds.is_empty(), "credentials must be deleted with zero orphans");
+        for dir in paths.account_blob_dirs(&acct.account_id) {
+            assert!(!dir.exists(), "blob dirs must be purged");
+        }
+
+        // Verify SQLite persisted deletion cleanly across restart.
+        let reopened = CoreHandle::boot_with_ports(
+            paths,
+            creds,
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("reopen");
+        assert!(reopened.snapshot().await.expect("snap").accounts.is_empty());
+        reopened.shutdown().await.expect("final shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn confirm_remove_account_logs_junction_rejection_without_losing_account_removed() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("m41l-rm-junc-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = CoreHandle::boot_with_ports(
+            paths.clone(),
+            creds.clone(),
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("boot");
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+
+        let acct = core.add_account(valid_icloud_request()).await.expect("add");
+
+        // Create external target with sentinel file and point blobs/<account_id> at it via NTFS junction.
+        let external = root.join("external-sentinel");
+        std::fs::create_dir_all(&external).expect("create external");
+        let sentinel = external.join("must-survive.txt");
+        std::fs::write(&sentinel, b"safe").expect("write sentinel");
+
+        let junc_blobs = paths.blobs_dir().join(acct.account_id.as_str());
+        let output = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junc_blobs)
+            .arg(&external)
+            .output()
+            .expect("mklink /J");
+        assert!(output.status.success(), "mklink /J failed");
+
+        let draft_dir = paths.draft_blobs_dir().join(acct.account_id.as_str());
+        let outbox_dir = paths.outbox_blobs_dir().join(acct.account_id.as_str());
+        std::fs::create_dir_all(&draft_dir).expect("create draft dir");
+        std::fs::create_dir_all(&outbox_dir).expect("create outbox dir");
+        std::fs::write(draft_dir.join("d.eml"), b"draft").expect("write draft");
+        std::fs::write(outbox_dir.join("o.eml"), b"outbox").expect("write outbox");
+
+        core.confirm_remove_account(&acct.account_id)
+            .await
+            .expect("removal completes and logs PathRejected without losing AccountRemoved");
+
+        assert!(sentinel.exists(), "sentinel behind junction must never be deleted");
+        assert!(!draft_dir.exists(), "real sibling draft_blobs must be purged");
+        assert!(!outbox_dir.exists(), "real sibling outbox_blobs must be purged");
+        assert!(creds.is_empty());
+        assert!(core.snapshot().await.expect("snap").accounts.is_empty());
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct.account_id))
+        );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir(&junc_blobs);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_preferences_serialized_with_confirm_remove_account_never_emits_updated_after_removed()
+    {
+        let root = std::env::temp_dir().join(format!("m41l-rm-pref-order-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+        let mut control_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+
+        // (a) Preference write enters first (holds keyring_edit_lock -> store while SQLite writer waits
+        //     on external lock); concurrent confirm_remove_account waits on keyring_edit_lock so
+        //     AccountUpdated is ALWAYS emitted strictly before AccountRemoved.
+        let acct1 = core.add_account(valid_icloud_request()).await.expect("add 1");
+        let lock_conn = SyncConnection::open(paths.db_path()).expect("open lock conn");
+        lock_conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold external write lock");
+
+        let core_pref = Arc::clone(&core);
+        let acct1_pref = acct1.account_id.clone();
+        let pref_task = tokio::spawn(async move {
+            core_pref
+                .update_account_preferences(
+                    &acct1_pref,
+                    AccountPreferenceUpdate::AddSenderIdentity {
+                        display_name: String::from("Support"),
+                        email_address: String::from("support@m41domain.example"),
+                    },
+                )
+                .await
+        });
+
+        for _ in 0..100 {
+            if core.store.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(core.store.try_lock().is_err(), "preference write must hold store");
+
+        let core_rm = Arc::clone(&core);
+        let acct1_rm = acct1.account_id.clone();
+        let rm_task = tokio::spawn(async move { core_rm.confirm_remove_account(&acct1_rm).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        lock_conn.execute_batch("COMMIT;").expect("release external lock");
+        drop(lock_conn);
+
+        pref_task
+            .await
+            .expect("join pref")
+            .expect("pref succeeds before removal");
+        rm_task
+            .await
+            .expect("join rm")
+            .expect("removal succeeds after pref");
+
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountUpdated(acct1.account_id.clone()))
+        );
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct1.account_id))
+        );
+        assert!(control_rx.try_recv().is_err());
+
+        // (b) confirm_remove_account queues first on keyring_edit_lock ahead of update_account_preferences:
+        //     removal commits first, preference update returns Account not found, and zero AccountUpdated fires.
+        let acct2 = core.add_account(valid_icloud_request()).await.expect("add 2");
+        let hold = core.keyring_edit_lock.lock().await;
+
+        let core_rm2 = Arc::clone(&core);
+        let acct2_rm = acct2.account_id.clone();
+        let rm2_task = tokio::spawn(async move { core_rm2.confirm_remove_account(&acct2_rm).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let core_pref2 = Arc::clone(&core);
+        let acct2_pref = acct2.account_id.clone();
+        let pref2_task = tokio::spawn(async move {
+            core_pref2
+                .update_account_preferences(
+                    &acct2_pref,
+                    AccountPreferenceUpdate::AddSenderIdentity {
+                        display_name: String::from("Late"),
+                        email_address: String::from("late@m41domain.example"),
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(hold);
+
+        rm2_task.await.expect("join rm2").expect("rm2 succeeds");
+        assert_eq!(
+            pref2_task.await.expect("join pref2").unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+        assert_eq!(
+            control_rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct2.account_id))
+        );
+        assert!(control_rx.try_recv().is_err(), "AccountUpdated must never follow AccountRemoved");
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_concurrent_removal_before_first_keyring_read_returns_account_not_found()
+    {
+        let root = std::env::temp_dir().join(format!("m41l-rm-pre-recheck-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths,
+                creds,
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+
+        let acct = core.add_account(valid_icloud_request()).await.expect("add");
+        let hold = core.keyring_edit_lock.lock().await;
+
+        // Queue confirm_remove_account first on FIFO keyring_edit_lock.
+        let core_rm = Arc::clone(&core);
+        let acct_rm = acct.account_id.clone();
+        let rm_task = tokio::spawn(async move { core_rm.confirm_remove_account(&acct_rm).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Spawn blank-password update_account_connection: passes initial lookup (account still in DB)
+        // and queues behind confirm_remove_account on the first keyring_edit_lock.
+        let core_upd = Arc::clone(&core);
+        let acct_upd = acct.account_id.clone();
+        let upd_task = tokio::spawn(async move {
+            core_upd
+                .update_account_connection(UpdateAccountConnectionRequest {
+                    account_id: acct_upd,
+                    provider_kind: ProviderKind::ICloud,
+                    display_name: String::from("ConcurrentBlank"),
+                    imap_host: String::from("imap.mail.me.com"),
+                    imap_port: 993,
+                    imap_tls_mode: TlsMode::ImplicitTls,
+                    imap_username: String::from("alice"),
+                    imap_password: None,
+                    smtp_host: String::from("smtp.mail.me.com"),
+                    smtp_port: 587,
+                    smtp_tls_mode: TlsMode::RequiredStartTls,
+                    smtp_username: String::from("alice@icloud.com"),
+                    smtp_password: None,
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        drop(hold);
+
+        rm_task.await.expect("join rm").expect("removal succeeds");
+        assert_eq!(
+            upd_task.await.expect("join upd").unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_concurrent_removal_during_verification_aborts_without_keyring_writes()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        use tokio::sync::Notify;
+
+        struct PausingImap {
+            pause_next: AtomicBool,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl ImapBackend for PausingImap {
+            fn verify_connection<'a>(
+                &'a self,
+                _params: &'a ConnectionParams,
+            ) -> BoxFuture<'a, Result<(), CoreError>> {
+                let should_pause = self.pause_next.swap(false, Ordering::SeqCst);
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    if should_pause {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        struct CountingCreds {
+            inner: InMemoryCredentialStore,
+            set_calls: AtomicUsize,
+        }
+
+        impl CredentialStore for CountingCreds {
+            fn set(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+                secret: &SecretString,
+            ) -> Result<(), CoreError> {
+                self.set_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.set(account_id, slot, secret)
+            }
+
+            fn get(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<SecretString, CoreError> {
+                self.inner.get(account_id, slot)
+            }
+
+            fn delete(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<(), CoreError> {
+                self.inner.delete(account_id, slot)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("m41l-rm-post-verify-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(CountingCreds {
+            inner: InMemoryCredentialStore::new(),
+            set_calls: AtomicUsize::new(0),
+        });
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let imap = Arc::new(PausingImap {
+            pause_next: AtomicBool::new(false),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths,
+                creds.clone(),
+                imap.clone(),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+
+        // Run for both (a) blank-password and (b) replacement-password update requests.
+        for replacement_passwords in [false, true] {
+            let acct = core.add_account(valid_icloud_request()).await.expect("add");
+            creds.set_calls.store(0, Ordering::SeqCst);
+            imap.pause_next.store(true, Ordering::SeqCst);
+
+            let core_upd = Arc::clone(&core);
+            let acct_id = acct.account_id.clone();
+            let upd_task = tokio::spawn(async move {
+                core_upd
+                    .update_account_connection(UpdateAccountConnectionRequest {
+                        account_id: acct_id,
+                        provider_kind: ProviderKind::ICloud,
+                        display_name: String::from("RacedEdit"),
+                        imap_host: String::from("imap.mail.me.com"),
+                        imap_port: 993,
+                        imap_tls_mode: TlsMode::ImplicitTls,
+                        imap_username: String::from("alice"),
+                        imap_password: replacement_passwords
+                            .then(|| SecretString::new("raced-new-pass")),
+                        smtp_host: String::from("smtp.mail.me.com"),
+                        smtp_port: 587,
+                        smtp_tls_mode: TlsMode::RequiredStartTls,
+                        smtp_username: String::from("alice@icloud.com"),
+                        smtp_password: replacement_passwords
+                            .then(|| SecretString::new("raced-new-pass")),
+                    })
+                    .await
+            });
+
+            entered.notified().await;
+            core.confirm_remove_account(&acct.account_id)
+                .await
+                .expect("remove while verify paused");
+            release.notify_one();
+
+            assert_eq!(
+                upd_task.await.expect("join upd").unwrap_err(),
+                CoreError::Validation("Account not found")
+            );
+            assert_eq!(
+                creds.set_calls.load(Ordering::SeqCst),
+                0,
+                "post-removal recheck must prevent CredentialStore::set writes (replacement={replacement_passwords})"
+            );
+            assert!(creds.inner.is_empty());
+        }
 
         core.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);

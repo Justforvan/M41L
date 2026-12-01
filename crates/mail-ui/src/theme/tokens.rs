@@ -4,7 +4,7 @@
 
 use iced::font::{Family, Weight};
 use iced::theme::Palette;
-use iced::{Color, Font, Theme, color};
+use iced::{Color, Font, Shadow, Theme, Vector, color};
 
 /// Embedded `Plus Jakarta Sans` Regular (`400`) font bytes (`SIL OFL-1.1`).
 pub const FONT_PLUS_JAKARTA_REGULAR: &[u8] =
@@ -63,8 +63,21 @@ pub const SUCCESS_SOFT: Color = color!(0xE6F4EC);
 pub const WARNING: Color = color!(0x8A5300);
 pub const WARNING_SOFT: Color = color!(0xFFF6E5);
 pub const DANGER: Color = color!(0xBA1A1A);
+pub const DANGER_STRONG: Color = color!(0x93000A);
 pub const DANGER_SOFT: Color = color!(0xFFDAD6);
 pub const SCRIM: Color = Color::from_rgba(0x1A as f32 / 255.0, 0x1C as f32 / 255.0, 0x1E as f32 / 255.0, 0.34);
+
+/// Layer 3 elevation shadow reserved exclusively for floating popovers and confirmation modals.
+pub const LAYER_3_SHADOW: Shadow = Shadow {
+    color: Color::from_rgba(
+        0x1A as f32 / 255.0,
+        0x1C as f32 / 255.0,
+        0x1E as f32 / 255.0,
+        0.16,
+    ),
+    offset: Vector::new(0.0, 12.0),
+    blur_radius: 32.0,
+};
 
 /// Paired font size, line height, and font weight token.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,6 +159,7 @@ pub const CANVAS_GUTTER_X_MAX: f32 = 44.0;
 pub const CANVAS_GUTTER_TOP: f32 = 28.0;
 pub const CANVAS_HTML_FRAME: f32 = 920.0;
 pub const CANVAS_MAX_AUTH: f32 = 440.0;
+pub const MODAL_MAX_WIDTH: f32 = 420.0;
 
 pub const LOGO_INBOX_WIDTH: f32 = 30.0;
 pub const LOGO_INBOX_HEIGHT: f32 = 32.0;
@@ -255,6 +269,8 @@ mod tests {
         assert!(contrast(PRIMARY_STRONG, PRIMARY_SOFT) >= 4.5);
         assert!(contrast(BORDER_CONTROL, CANVAS) >= 3.0);
         assert!(contrast(DANGER, DANGER_SOFT) >= 4.5);
+        assert!(contrast(ON_PRIMARY, DANGER) >= 4.5);
+        assert!(contrast(ON_PRIMARY, DANGER_STRONG) >= 4.5);
         assert!(contrast(WARNING, WARNING_SOFT) >= 4.5);
         assert!(contrast(SUCCESS, SUCCESS_SOFT) >= 4.5);
     }
@@ -262,6 +278,8 @@ mod tests {
     #[test]
     fn layout_tokens_match_design_spine() {
         assert_eq!(CANVAS_MAX_AUTH, 440.0);
+        assert_eq!(MODAL_MAX_WIDTH, 420.0);
+        assert!(LAYER_3_SHADOW.blur_radius > 0.0);
         assert_eq!(LOGO_AUTH_WIDTH, 40.0);
         assert_eq!(LOGO_AUTH_HEIGHT, 43.0);
         assert_eq!(MIN_WINDOW_WIDTH, 640.0);

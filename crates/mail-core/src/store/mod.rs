@@ -11,9 +11,9 @@ use tokio::sync::Semaphore;
 use tokio_rusqlite::Connection as AsyncConnection;
 
 use crate::domain::{
-    AccountId, AccountPreferenceUpdate, AccountSummary, AppSettings, AppSnapshot, EnvelopeFromMode,
-    ProviderKind, SenderIdentity, SenderIdentityId, SyncInterval, TlsMode,
-    validate_sender_identity_input,
+    AccountId, AccountPreferenceUpdate, AccountRemovalInspection, AccountSummary, AppSettings,
+    AppSnapshot, EnvelopeFromMode, ProviderKind, SenderIdentity, SenderIdentityId, SyncInterval,
+    TlsMode, validate_sender_identity_input,
 };
 use crate::error::{CoreError, StorageErrorKind};
 use crate::presets::preset_for;
@@ -248,6 +248,20 @@ impl SqliteStore {
                 load_account_summary_sync(conn, &acct_id)
             })
             .await
+    }
+
+    /// Counts unsent local drafts and non-sent outbox items for `account_id` without mutating SQLite.
+    pub async fn inspect_account_removal(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<AccountRemovalInspection, CoreError> {
+        let acct_id = account_id.clone();
+        self.read_pool
+            .read("inspect_account_removal", move |conn| {
+                inspect_account_removal_sync(conn, &acct_id)
+            })
+            .await?
+            .ok_or(CoreError::Validation("Account not found"))
     }
 
     /// Executes an exclusive write closure inside `BEGIN IMMEDIATE` on the single writer thread.
@@ -675,6 +689,54 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomically deletes an account (`ON DELETE CASCADE` removes child rows) and promotes the
+    /// oldest remaining account into `app_settings.default_account_id` when it becomes `NULL`.
+    pub async fn delete_account(&self, account_id: &AccountId) -> Result<(), CoreError> {
+        let acct_id = account_id.clone();
+        let now_ms = Timestamp::now().as_millisecond();
+
+        self.write_immediate_core("delete_account", move |conn| {
+            let affected = conn
+                .execute(
+                    "DELETE FROM accounts WHERE account_id = ?1",
+                    rusqlite::params![acct_id.as_str()],
+                )
+                .map_err(|err| CoreError::from_rusqlite("delete_account", &err))?;
+
+            if affected != 1 {
+                return Err(CoreError::Validation("Account not found"));
+            }
+
+            let current_default: Option<String> = conn
+                .query_row(
+                    "SELECT default_account_id FROM app_settings WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|err| CoreError::from_rusqlite("delete_account", &err))?;
+
+            if current_default.is_none() {
+                let next_default: Option<String> = conn
+                    .query_row(
+                        "SELECT account_id FROM accounts ORDER BY created_at_ms ASC, account_id ASC LIMIT 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| CoreError::from_rusqlite("delete_account", &err))?;
+
+                conn.execute(
+                    "UPDATE app_settings SET default_account_id = ?1, updated_at_ms = ?2 WHERE id = 1",
+                    rusqlite::params![next_default, now_ms],
+                )
+                .map_err(|err| CoreError::from_rusqlite("delete_account", &err))?;
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)`, closes SQLite handles, and cleans `tmp/`.
     pub async fn shutdown(self) -> Result<(), CoreError> {
         self.read_pool.drain_and_close().await;
@@ -875,6 +937,72 @@ pub(crate) fn load_account_summary_sync(
     let result = load_account_summary_inner(conn, account_id);
     let _ = conn.execute_batch("COMMIT;");
     result
+}
+
+pub(crate) fn inspect_account_removal_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+) -> rusqlite::Result<Option<AccountRemovalInspection>> {
+    conn.execute_batch("BEGIN DEFERRED;")?;
+    let result = inspect_account_removal_inner(conn, account_id);
+    let _ = conn.execute_batch("COMMIT;");
+    result
+}
+
+fn table_exists(conn: &SyncConnection, table_name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        rusqlite::params![table_name],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|opt| opt.is_some())
+}
+
+fn inspect_account_removal_inner(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+) -> rusqlite::Result<Option<AccountRemovalInspection>> {
+    let display_name: Option<String> = conn
+        .query_row(
+            "SELECT display_name FROM accounts WHERE account_id = ?1",
+            rusqlite::params![account_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let Some(display_name) = display_name else {
+        return Ok(None);
+    };
+
+    let unsent_drafts_count = if table_exists(conn, "local_drafts")? {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM local_drafts WHERE account_id = ?1",
+            rusqlite::params![account_id.as_str()],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let pending_outbox_count = if table_exists(conn, "outbox_items")? {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM outbox_items WHERE account_id = ?1 AND COALESCE(LOWER(state), '') != 'sent'",
+            rusqlite::params![account_id.as_str()],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok(Some(AccountRemovalInspection {
+        account_id: account_id.clone(),
+        display_name,
+        unsent_drafts_count,
+        pending_outbox_count,
+    }))
 }
 
 fn load_account_summary_inner(
@@ -2267,6 +2395,247 @@ mod tests {
         assert_eq!(after_del.sender_identities.len(), 1);
         assert_eq!(after_del.sender_identities[0].identity_id, ident_a4);
         assert!(after_del.sender_identities[0].is_default);
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn inspect_account_removal_returns_zero_before_epic4_tables_and_counts_when_present() {
+        let (root, paths) = temp_paths("inspect-removal");
+        let store = SqliteStore::open(paths.clone()).await.expect("open store");
+
+        let acct_a = AccountId::new_v7();
+        let acct_b = AccountId::new_v7();
+        let acct_a_str = acct_a.as_str().to_owned();
+        let acct_b_str = acct_b.as_str().to_owned();
+
+        store
+            .write_immediate("seed_two_accounts", move |conn| {
+                insert_test_account(conn, &acct_a_str)?;
+                insert_test_account(conn, &acct_b_str)?;
+                conn.execute(
+                    "UPDATE accounts SET display_name = 'Alpha' WHERE account_id = ?1",
+                    rusqlite::params![acct_a_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed accounts");
+
+        // Unknown account rejected cleanly with CoreError::Validation("Account not found").
+        assert_eq!(
+            store
+                .inspect_account_removal(&AccountId::new_v7())
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+
+        // On clean v1 DB (no local_drafts / outbox_items tables), returns exact 0 counts without mutating DB.
+        let v1_inspection = store
+            .inspect_account_removal(&acct_a)
+            .await
+            .expect("inspect v1 account");
+        assert_eq!(v1_inspection.account_id, acct_a);
+        assert_eq!(v1_inspection.display_name, "Alpha");
+        assert_eq!(v1_inspection.unsent_drafts_count, 0);
+        assert_eq!(v1_inspection.pending_outbox_count, 0);
+
+        // Simulate future Epic 4 tables with rows across target and other accounts plus Sent vs non-Sent states.
+        let acct_a_str = acct_a.as_str().to_owned();
+        let acct_b_str = acct_b.as_str().to_owned();
+        store
+            .write_immediate("seed_epic4_tables", move |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE local_drafts (
+                         draft_id TEXT PRIMARY KEY,
+                         account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE
+                     );
+                     CREATE TABLE outbox_items (
+                         outbox_id TEXT PRIMARY KEY,
+                         account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+                         state TEXT NOT NULL
+                     );",
+                )?;
+                conn.execute(
+                    "INSERT INTO local_drafts (draft_id, account_id) VALUES ('d1', ?1), ('d2', ?1), ('d3', ?2)",
+                    rusqlite::params![acct_a_str, acct_b_str],
+                )?;
+                conn.execute(
+                    "INSERT INTO outbox_items (outbox_id, account_id, state) VALUES
+                         ('o1', ?1, 'Pending'),
+                         ('o2', ?1, 'Failed'),
+                         ('o3', ?1, 'Uncertain'),
+                         ('o4', ?1, 'Sent'),
+                         ('o5', ?2, 'Pending')",
+                    rusqlite::params![acct_a_str, acct_b_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed epic4 tables");
+
+        let populated = store
+            .inspect_account_removal(&acct_a)
+            .await
+            .expect("inspect populated");
+        assert_eq!(populated.account_id, acct_a);
+        assert_eq!(populated.display_name, "Alpha");
+        assert_eq!(populated.unsent_drafts_count, 2);
+        assert_eq!(populated.pending_outbox_count, 3);
+
+        // Other account still has its own exact counts.
+        let other = store
+            .inspect_account_removal(&acct_b)
+            .await
+            .expect("inspect other");
+        assert_eq!(other.unsent_drafts_count, 1);
+        assert_eq!(other.pending_outbox_count, 1);
+
+        store.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn delete_account_cascades_identities_and_reassigns_default_to_oldest_or_null() {
+        let (root, paths) = temp_paths("delete-account");
+        let store = SqliteStore::open(paths.clone()).await.expect("open store");
+
+        let acct_a = AccountId::new_v7();
+        let acct_b = AccountId::new_v7();
+        let acct_c = AccountId::new_v7();
+        let acct_d = AccountId::new_v7();
+        let ident_a = SenderIdentityId::new_v7();
+        let ident_b = SenderIdentityId::new_v7();
+        let ident_c = SenderIdentityId::new_v7();
+        let ident_d = SenderIdentityId::new_v7();
+
+        let acct_a_str = acct_a.as_str().to_owned();
+        let acct_b_str = acct_b.as_str().to_owned();
+        let acct_c_str = acct_c.as_str().to_owned();
+        let acct_d_str = acct_d.as_str().to_owned();
+        let ident_a_str = ident_a.as_str().to_owned();
+        let ident_b_str = ident_b.as_str().to_owned();
+        let ident_c_str = ident_c.as_str().to_owned();
+        let ident_d_str = ident_d.as_str().to_owned();
+
+        store
+            .write_immediate("seed_multi_accounts", move |conn| {
+                insert_test_account(conn, &acct_a_str)?;
+                insert_test_account(conn, &acct_b_str)?;
+                insert_test_account(conn, &acct_c_str)?;
+                insert_test_account(conn, &acct_d_str)?;
+                conn.execute(
+                    "UPDATE accounts SET created_at_ms = 1000, display_name = 'First' WHERE account_id = ?1",
+                    rusqlite::params![acct_a_str],
+                )?;
+                conn.execute(
+                    "UPDATE accounts SET created_at_ms = 2000, display_name = 'Second' WHERE account_id = ?1",
+                    rusqlite::params![acct_b_str],
+                )?;
+                conn.execute(
+                    "UPDATE accounts SET created_at_ms = 3000, display_name = 'Third' WHERE account_id = ?1",
+                    rusqlite::params![acct_c_str],
+                )?;
+                conn.execute(
+                    "UPDATE accounts SET created_at_ms = 4000, display_name = 'Fourth' WHERE account_id = ?1",
+                    rusqlite::params![acct_d_str],
+                )?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'First', 'first@example.test', 1, '2026-12-01T00:00:00Z', 1000)",
+                    rusqlite::params![ident_a_str, acct_a_str],
+                )?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Second', 'second@example.test', 1, '2026-12-01T00:00:00Z', 2000)",
+                    rusqlite::params![ident_b_str, acct_b_str],
+                )?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Third', 'third@example.test', 1, '2026-12-01T00:00:00Z', 3000)",
+                    rusqlite::params![ident_c_str, acct_c_str],
+                )?;
+                conn.execute(
+                    "INSERT INTO sender_identities (identity_id, account_id, display_name, email_address, is_default, created_at, created_at_ms)
+                     VALUES (?1, ?2, 'Fourth', 'fourth@example.test', 1, '2026-12-01T00:00:00Z', 4000)",
+                    rusqlite::params![ident_d_str, acct_d_str],
+                )?;
+                // Set C (non-oldest) as default so non-default removal and oldest-promotion are both verified.
+                conn.execute(
+                    "UPDATE app_settings SET default_account_id = ?1, updated_at_ms = 3000 WHERE id = 1",
+                    rusqlite::params![acct_c_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed accounts");
+
+        // Deleting unknown account fails with Validation("Account not found").
+        assert_eq!(
+            store.delete_account(&AccountId::new_v7()).await.unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+
+        // Deleting non-default account B preserves default_account_id = Some(C) and cascades B's identities.
+        store.delete_account(&acct_b).await.expect("delete non-default B");
+        let snap_after_b = store.load_snapshot().await.expect("snap after B");
+        assert_eq!(snap_after_b.accounts.len(), 3);
+        assert_eq!(snap_after_b.settings.default_account_id, Some(acct_c.clone()));
+        let remaining_b_idents: i64 = store
+            .read_pool()
+            .read("check_cascade_b", {
+                let id = acct_b.as_str().to_owned();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM sender_identities WHERE account_id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get(0),
+                    )
+                }
+            })
+            .await
+            .expect("count B identities");
+        assert_eq!(remaining_b_idents, 0);
+
+        // Deleting default account C when 2+ accounts remain (A oldest=1000, D newest=4000)
+        // cascades C's identities and promotes oldest remaining account A.
+        store.delete_account(&acct_c).await.expect("delete default C");
+        let snap_after_c = store.load_snapshot().await.expect("snap after C");
+        assert_eq!(snap_after_c.accounts.len(), 2);
+        assert_eq!(snap_after_c.accounts[0].account_id, acct_a);
+        assert_eq!(snap_after_c.accounts[1].account_id, acct_d);
+        assert_eq!(snap_after_c.settings.default_account_id, Some(acct_a.clone()));
+        let remaining_c_idents: i64 = store
+            .read_pool()
+            .read("check_cascade_c", {
+                let id = acct_c.as_str().to_owned();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM sender_identities WHERE account_id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get(0),
+                    )
+                }
+            })
+            .await
+            .expect("count C identities");
+        assert_eq!(remaining_c_idents, 0);
+
+        // Deleting default account A promotes sole remaining account D.
+        store.delete_account(&acct_a).await.expect("delete default A");
+        let snap_after_a = store.load_snapshot().await.expect("snap after A");
+        assert_eq!(snap_after_a.accounts.len(), 1);
+        assert_eq!(snap_after_a.accounts[0].account_id, acct_d);
+        assert_eq!(snap_after_a.accounts[0].sender_identities.len(), 1);
+        assert_eq!(snap_after_a.settings.default_account_id, Some(acct_d.clone()));
+
+        // Removing last remaining account D sets default_account_id = NULL.
+        store.delete_account(&acct_d).await.expect("delete last D");
+        let snap_after_d = store.load_snapshot().await.expect("snap after D");
+        assert!(snap_after_d.accounts.is_empty());
+        assert_eq!(snap_after_d.settings.default_account_id, None);
 
         store.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);

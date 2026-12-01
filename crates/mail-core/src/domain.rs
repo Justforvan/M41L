@@ -247,6 +247,15 @@ pub struct AppSnapshot {
     pub accounts: Vec<AccountSummary>,
 }
 
+/// Read-only inspection summary of unsent local data that would be lost by removing an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRemovalInspection {
+    pub account_id: AccountId,
+    pub display_name: String,
+    pub unsent_drafts_count: u64,
+    pub pending_outbox_count: u64,
+}
+
 /// Request payload for onboarding and verifying a new IMAP/SMTP account.
 #[derive(Debug, Clone)]
 pub struct AddAccountRequest {
