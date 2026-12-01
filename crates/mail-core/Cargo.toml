@@ -7,15 +7,23 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+async-imap = { workspace = true }
 directories = { workspace = true }
 jiff = { workspace = true }
+keyring-core = { workspace = true }
+lettre = { workspace = true }
 mail-render = { path = "../mail-render", default-features = false }
 rusqlite = { workspace = true }
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rusqlite = { workspace = true }
+tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 windows = { workspace = true }
+windows-native-keyring-store = { workspace = true }
+zeroize = { workspace = true }

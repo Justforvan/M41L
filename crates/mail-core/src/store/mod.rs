@@ -145,6 +145,29 @@ impl ReadPool {
     }
 }
 
+/// Record inserted atomically by `SqliteStore::insert_account_with_default_identity`.
+#[derive(Debug, Clone)]
+pub struct NewAccountRecord {
+    pub account_id: AccountId,
+    pub default_identity_id: SenderIdentityId,
+    pub display_name: String,
+    pub identity_display_name: String,
+    pub from_email: String,
+    pub provider_kind: ProviderKind,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls_mode: TlsMode,
+    pub imap_username: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls_mode: TlsMode,
+    pub smtp_username: String,
+    pub auto_saves_sent: bool,
+    pub envelope_from_mode: EnvelopeFromMode,
+    pub sync_interval: SyncInterval,
+    pub notifications_enabled: bool,
+}
+
 /// Durable SQLite WAL store pairing one dedicated writer thread with a bounded read pool.
 pub struct SqliteStore {
     paths: AppPaths,
@@ -221,6 +244,100 @@ impl SqliteStore {
             })
             .await
             .map_err(map_tokio_rusqlite_err(op))
+    }
+
+    /// Atomically inserts a verified account, its default sender identity (`is_default = 1`),
+    /// and sets `app_settings.default_account_id` if currently `NULL` in one `BEGIN IMMEDIATE` transaction.
+    pub async fn insert_account_with_default_identity(
+        &self,
+        record: NewAccountRecord,
+    ) -> Result<AccountSummary, CoreError> {
+        let now = Timestamp::now();
+        let now_iso = now.to_string();
+        let now_ms = now.as_millisecond();
+
+        let summary = AccountSummary {
+            account_id: record.account_id.clone(),
+            display_name: record.display_name.clone(),
+            provider_kind: record.provider_kind,
+            imap_host: record.imap_host.clone(),
+            imap_port: record.imap_port,
+            imap_tls_mode: record.imap_tls_mode,
+            imap_username: record.imap_username.clone(),
+            smtp_host: record.smtp_host.clone(),
+            smtp_port: record.smtp_port,
+            smtp_tls_mode: record.smtp_tls_mode,
+            smtp_username: record.smtp_username.clone(),
+            auto_saves_sent: record.auto_saves_sent,
+            envelope_from_mode: record.envelope_from_mode,
+            sync_interval: record.sync_interval,
+            notifications_enabled: record.notifications_enabled,
+            sender_identities: vec![SenderIdentity {
+                identity_id: record.default_identity_id.clone(),
+                account_id: record.account_id.clone(),
+                display_name: record.identity_display_name.clone(),
+                email_address: record.from_email.clone(),
+                is_default: true,
+            }],
+        };
+
+        self.write_immediate("insert_account_with_default_identity", move |conn| {
+            conn.execute(
+                "INSERT INTO accounts (
+                    account_id, display_name, provider_kind,
+                    imap_host, imap_port, imap_tls_mode, imap_username,
+                    smtp_host, smtp_port, smtp_tls_mode, smtp_username,
+                    auto_saves_sent, envelope_from_mode, sync_interval, notifications_enabled,
+                    created_at, created_at_ms, updated_at, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?16, ?17)",
+                rusqlite::params![
+                    record.account_id.as_str(),
+                    record.display_name,
+                    record.provider_kind.as_db_str(),
+                    record.imap_host,
+                    record.imap_port,
+                    record.imap_tls_mode.as_db_str(),
+                    record.imap_username,
+                    record.smtp_host,
+                    record.smtp_port,
+                    record.smtp_tls_mode.as_db_str(),
+                    record.smtp_username,
+                    i64::from(record.auto_saves_sent),
+                    record.envelope_from_mode.as_db_str(),
+                    record.sync_interval.as_db_str(),
+                    i64::from(record.notifications_enabled),
+                    now_iso,
+                    now_ms,
+                ],
+            )?;
+
+            conn.execute(
+                "INSERT INTO sender_identities (
+                    identity_id, account_id, display_name, email_address, is_default,
+                    created_at, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                rusqlite::params![
+                    record.default_identity_id.as_str(),
+                    record.account_id.as_str(),
+                    record.identity_display_name,
+                    record.from_email,
+                    now_iso,
+                    now_ms,
+                ],
+            )?;
+
+            conn.execute(
+                "UPDATE app_settings
+                 SET default_account_id = ?1, updated_at_ms = ?2
+                 WHERE id = 1 AND default_account_id IS NULL",
+                rusqlite::params![record.account_id.as_str(), now_ms],
+            )?;
+
+            Ok(())
+        })
+        .await?;
+
+        Ok(summary)
     }
 
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)`, closes SQLite handles, and cleans `tmp/`.

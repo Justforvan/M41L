@@ -2,9 +2,12 @@
 //!
 //! Enforces zero GUI dependencies.
 
+pub mod credentials;
 pub mod domain;
 pub mod error;
 pub mod logging;
+pub mod net;
+pub mod presets;
 pub mod service;
 pub mod storage_paths;
 pub mod store;

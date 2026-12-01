@@ -2,8 +2,12 @@
 
 use std::fmt;
 
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
+
+use crate::credentials::SecretString;
+use crate::error::CoreError;
 
 /// Stable UUIDv7 identifier for a local mail account.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -243,13 +247,161 @@ pub struct AppSnapshot {
     pub accounts: Vec<AccountSummary>,
 }
 
+/// Request payload for onboarding and verifying a new IMAP/SMTP account.
+#[derive(Debug, Clone)]
+pub struct AddAccountRequest {
+    pub provider_kind: ProviderKind,
+    pub display_name: String,
+    pub from_email: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls_mode: TlsMode,
+    pub imap_username: String,
+    pub imap_password: SecretString,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls_mode: TlsMode,
+    pub smtp_username: String,
+    pub smtp_password: SecretString,
+}
+
+/// Validates a bare ASCII RFC 5322 `local@domain` email address (no specials, whitespace, or CRLF).
+pub fn validate_email_address(email: &str) -> Result<(), CoreError> {
+    if email.is_empty()
+        || email.len() > 254
+        || email
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | '"' | '\\'))
+    {
+        return Err(CoreError::Validation("Invalid From email address"));
+    }
+
+    let mut parts = email.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(CoreError::Validation("Invalid From email address"));
+    };
+
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"()<>[]:,;\"\\".contains(&b))
+        || domain.is_empty()
+        || domain.len() > 253
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return Err(CoreError::Validation("Invalid From email address"));
+    }
+
+    if !domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        return Err(CoreError::Validation("Invalid From email address"));
+    }
+
+    Ok(())
+}
+
+/// Validates an IMAP/SMTP hostname or IP literal acceptable for strict TLS SNI verification.
+pub fn validate_host(host: &str) -> Result<(), CoreError> {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#'))
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return Err(CoreError::Validation("Invalid server host"));
+    }
+
+    ServerName::try_from(host).map_err(|_| CoreError::Validation("Invalid server host"))?;
+    Ok(())
+}
+
+/// Validates all fields of an `AddAccountRequest` before any network, keyring, or DB work.
+pub fn validate_account_request(req: &AddAccountRequest) -> Result<(), CoreError> {
+    let display_name = req.display_name.trim();
+    if display_name.is_empty() || display_name.chars().any(char::is_control) {
+        return Err(CoreError::Validation("Name is required"));
+    }
+
+    validate_email_address(req.from_email.trim())?;
+    validate_host(req.imap_host.trim())?;
+    if req.imap_port == 0 {
+        return Err(CoreError::Validation("Invalid IMAP port"));
+    }
+
+    let imap_user = req.imap_username.trim();
+    if imap_user.is_empty() || imap_user.chars().any(char::is_control) {
+        return Err(CoreError::Validation("IMAP username is required"));
+    }
+    req.imap_password.validate()?;
+
+    validate_host(req.smtp_host.trim())?;
+    if req.smtp_port == 0 {
+        return Err(CoreError::Validation("Invalid SMTP port"));
+    }
+
+    let smtp_user = req.smtp_username.trim();
+    if smtp_user.is_empty() || smtp_user.chars().any(char::is_control) {
+        return Err(CoreError::Validation("SMTP username is required"));
+    }
+    req.smtp_password.validate()?;
+
+    if req.provider_kind == ProviderKind::ICloud {
+        let valid_icloud_smtp = validate_email_address(smtp_user).is_ok()
+            && smtp_user.to_ascii_lowercase().ends_with("@icloud.com");
+        if !valid_icloud_smtp {
+            return Err(CoreError::Validation(
+                "iCloud SMTP username must end with @icloud.com",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
     use serde::de::IntoDeserializer;
     use serde::de::value::Error as DeError;
 
-    use super::{AccountId, SenderIdentityId};
+    use super::{
+        AccountId, AddAccountRequest, ProviderKind, SenderIdentityId, TlsMode,
+        validate_account_request, validate_email_address, validate_host,
+    };
+    use crate::credentials::SecretString;
+    use crate::error::CoreError;
+
+    fn sample_icloud_request() -> AddAccountRequest {
+        AddAccountRequest {
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("M41"),
+            from_email: String::from("hello@m41domain.example"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: SecretString::new("app-specific-password"),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: SecretString::new("app-specific-password"),
+        }
+    }
 
     #[test]
     fn id_deserialization_validates_uuids() {
@@ -271,5 +423,106 @@ mod tests {
         assert!(empty_acct.is_err());
         assert!(bad_acct.is_err());
         assert!(bad_ident.is_err());
+    }
+
+    #[test]
+    fn icloud_smtp_username_requires_at_icloud_com() {
+        let mut req = sample_icloud_request();
+        assert!(validate_account_request(&req).is_ok());
+
+        req.smtp_username = String::from("alice");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation(
+                "iCloud SMTP username must end with @icloud.com"
+            ))
+        );
+
+        req.smtp_username = String::from("alice@example.com");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation(
+                "iCloud SMTP username must end with @icloud.com"
+            ))
+        );
+
+        req.smtp_username = String::from("@icloud.com");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation(
+                "iCloud SMTP username must end with @icloud.com"
+            ))
+        );
+    }
+
+    #[test]
+    fn validates_from_email_host_port_and_passwords() {
+        assert!(validate_email_address("hello@m41domain.example").is_ok());
+        assert!(validate_email_address("user+tag.1@sub.m41domain.example").is_ok());
+        assert!(validate_email_address("missing-at.example").is_err());
+        assert!(validate_email_address("bad space@example.com").is_err());
+        assert!(validate_email_address("crlf@example.com\r\n").is_err());
+        assert!(validate_email_address("user@nodot").is_err());
+        assert!(validate_email_address("a(b)@example.com").is_err());
+        assert!(validate_email_address("a[b]@example.com").is_err());
+        assert!(validate_email_address("a:b@example.com").is_err());
+        assert!(validate_email_address("alíce@example.com").is_err());
+        let local_65 = format!("{}@example.com", "a".repeat(65));
+        assert!(validate_email_address(&local_65).is_err());
+        let domain_254 = format!(
+            "a@{}.{}.{}.{}.com",
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63),
+            "e".repeat(61)
+        );
+        assert!(validate_email_address(&domain_254).is_err());
+        let total_255 = format!(
+            "{}@{}.{}.{}.com",
+            "a".repeat(64),
+            "b".repeat(62),
+            "c".repeat(62),
+            "d".repeat(60)
+        );
+        assert_eq!(total_255.len(), 255);
+        assert!(validate_email_address(&total_255).is_err());
+
+        assert!(validate_host("imap.mail.me.com").is_ok());
+        assert!(validate_host("localhost").is_ok());
+        assert!(validate_host("127.0.0.1").is_ok());
+        assert!(validate_host("").is_err());
+        assert!(validate_host("bad host").is_err());
+        assert!(validate_host("imap.example.com:993").is_err());
+        assert!(validate_host("host\r\n").is_err());
+
+        let mut req = sample_icloud_request();
+        req.imap_port = 0;
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("Invalid IMAP port"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.smtp_port = 0;
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("Invalid SMTP port"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.from_email = String::from("bad\r\n@example.com");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("Invalid From email address"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.imap_password = SecretString::new("🔐".repeat(501));
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation(
+                "Password exceeds 1000 UTF-16 code units"
+            ))
+        );
     }
 }

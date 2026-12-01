@@ -14,6 +14,7 @@ allow = [
     "GPL-3.0-only",
     "MIT",
     "Apache-2.0",
+    "0BSD",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
@@ -38,7 +39,7 @@ deny = [
     { crate = "aws-lc-sys" },
     { crate = "aws-lc-rs" },
     { crate = "r2d2_sqlite" },
-    { crate = "chrono" },
+    { crate = "chrono", wrappers = ["async-imap"] },
 ]
 
 [sources]

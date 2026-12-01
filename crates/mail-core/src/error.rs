@@ -65,6 +65,29 @@ pub enum CoreError {
     #[error("Auth rejected: {host}:{port}")]
     AuthRejected { host: String, port: u16 },
 
+    /// Mandatory TLS verification or STARTTLS upgrade failed (host/port + static reason only).
+    #[error("TLS error ({host}:{port}): {reason}")]
+    TlsError {
+        host: String,
+        port: u16,
+        reason: &'static str,
+    },
+
+    /// Network transport connection or protocol failure (host/port + static reason only).
+    #[error("Connection failed ({host}:{port}): {reason}")]
+    ConnectionFailed {
+        host: String,
+        port: u16,
+        reason: &'static str,
+    },
+
+    /// OS credential store failure (operation + static reason only).
+    #[error("Credential error ({op}): {reason}")]
+    Credentials {
+        op: &'static str,
+        reason: &'static str,
+    },
+
     /// Required credentials are absent from the OS keyring.
     #[error("Missing credentials for account {account_id}")]
     MissingCredentials { account_id: AccountId },

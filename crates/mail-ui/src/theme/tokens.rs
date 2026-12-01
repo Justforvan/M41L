@@ -160,6 +160,20 @@ pub const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
 pub const HAIRLINE_WIDTH: f32 = 1.0;
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
 pub const MIN_TAP_TARGET: f32 = 44.0;
+pub const INPUT_HEIGHT: f32 = 42.0;
+pub const ICON_BUTTON_SIZE: f32 = 38.0;
+pub const AVATAR_DOT_SIZE: f32 = 28.0;
+pub const PORT_INPUT_WIDTH: f32 = 88.0;
+pub const NARROW_SNAP_BREAKPOINT: f32 = 720.0;
+
+/// Returns `44px` hit target on compact snap windows (`<= 720px`), `38px` on standard desktop.
+pub fn icon_button_size(window_width: f32) -> f32 {
+    if window_width <= NARROW_SNAP_BREAKPOINT {
+        MIN_TAP_TARGET
+    } else {
+        ICON_BUTTON_SIZE
+    }
+}
 
 /// Radii hierarchy tokens.
 pub const RADIUS_NONE: f32 = 0.0;
@@ -256,5 +270,8 @@ mod tests {
         assert_eq!(fluid_gutter_x(1920.0), 44.0);
         assert_eq!(fluid_gutter_x(f32::NAN), CANVAS_GUTTER_X);
         assert_eq!(fluid_gutter_x(f32::INFINITY), CANVAS_GUTTER_X);
+        assert_eq!(icon_button_size(640.0), MIN_TAP_TARGET);
+        assert_eq!(icon_button_size(720.0), MIN_TAP_TARGET);
+        assert_eq!(icon_button_size(721.0), ICON_BUTTON_SIZE);
     }
 }
