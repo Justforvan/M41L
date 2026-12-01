@@ -1,0 +1,512 @@
+//! Reusable Light Calm UI widgets and Iced component style functions.
+
+use iced::widget::{button, column, container, row, rule, text, text_input, tooltip};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
+use mail_core::domain::{AccountSummary, TlsMode};
+
+use super::Message;
+use crate::theme::{icons, tokens};
+
+/// Visual style variant for a tooltip-wrapped icon button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IconButtonStyle {
+    Normal { active: bool },
+    Danger { focused: bool },
+}
+
+/// Builds a tooltip-wrapped icon button with responsive hit target and hover/focus states.
+pub(super) fn tooltip_icon_button<'a>(
+    kind: icons::IconKind,
+    icon_size: f32,
+    button_size: f32,
+    label: &'static str,
+    style: IconButtonStyle,
+    on_press: Option<Message>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    let icon_color = if on_press.is_none() {
+        tokens::INK_MUTED
+    } else {
+        match style {
+            IconButtonStyle::Normal { active: true } => tokens::PRIMARY_STRONG,
+            IconButtonStyle::Normal { active: false } => tokens::INK_PRIMARY,
+            IconButtonStyle::Danger { .. } => tokens::DANGER,
+        }
+    };
+
+    let btn = button(
+        container(icons::icon(kind, icon_size, icon_color))
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill),
+    )
+    .width(button_size)
+    .height(button_size)
+    .style(move |_theme, status| match style {
+        IconButtonStyle::Normal { active } => icon_button_style(active, status),
+        IconButtonStyle::Danger { focused } => danger_icon_button_style(focused, status),
+    })
+    .on_press_maybe(on_press);
+
+    tooltip(btn, tooltip_label(label), position)
+        .style(|_theme| icon_tooltip_style())
+        .into()
+}
+
+pub(super) fn view_error_banner(error_text: &str) -> Element<'_, Message> {
+    container(
+        row![
+            icons::icon(icons::IconKind::Alert, icons::ICON_SIZE, tokens::DANGER),
+            text(error_text)
+                .size(tokens::BODY_MD.size)
+                .line_height(tokens::BODY_MD.line_height)
+                .font(tokens::BODY_MD.font)
+                .color(tokens::DANGER),
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center),
+    )
+    .width(Fill)
+    .padding(Padding {
+        top: tokens::SPACE_3,
+        bottom: tokens::SPACE_3,
+        left: tokens::SPACE_4,
+        right: tokens::SPACE_4,
+    })
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(tokens::DANGER_SOFT)),
+        border: Border {
+            color: tokens::DANGER,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_MD.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+pub(super) fn account_monogram(display_name: &str) -> String {
+    display_name
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| String::from("M"))
+}
+
+pub(super) fn account_badge(account: &AccountSummary) -> Element<'_, Message> {
+    let initial = account_monogram(&account.display_name);
+    let dot = container(
+        text(initial)
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::FONT_SANS_SEMI_BOLD)
+            .color(tokens::ON_PRIMARY),
+    )
+    .width(tokens::AVATAR_DOT_SIZE)
+    .height(tokens::AVATAR_DOT_SIZE)
+    .center_x(tokens::AVATAR_DOT_SIZE)
+    .center_y(tokens::AVATAR_DOT_SIZE)
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(tokens::PRIMARY)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        ..container::Style::default()
+    });
+
+    row![
+        dot,
+        text(account.display_name.as_str())
+            .size(tokens::LABEL_LG.size)
+            .line_height(tokens::LABEL_LG.line_height)
+            .font(tokens::LABEL_LG.font)
+            .color(tokens::INK_PRIMARY),
+    ]
+    .spacing(tokens::SPACE_2)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+pub(super) fn field_label<'a>(label: &'static str) -> Element<'a, Message> {
+    text(label)
+        .size(tokens::LABEL_MD.size)
+        .line_height(tokens::LABEL_MD.line_height)
+        .font(tokens::LABEL_MD.font)
+        .color(tokens::INK_SECONDARY)
+        .into()
+}
+
+pub(super) fn tls_mode_row<'a>(
+    current: TlsMode,
+    disabled: bool,
+    on_select: impl Fn(TlsMode) -> Message + Copy + 'a,
+) -> Element<'a, Message> {
+    let options = [
+        (TlsMode::ImplicitTls, "SSL/TLS"),
+        (TlsMode::RequiredStartTls, "STARTTLS"),
+    ];
+    let mut r = row![].spacing(tokens::SPACE_2).width(Fill);
+    for (mode, label) in options {
+        let active = current == mode;
+        let btn = button(
+            container(
+                text(label)
+                    .size(tokens::LABEL_MD.size)
+                    .line_height(tokens::LABEL_MD.line_height)
+                    .font(tokens::LABEL_MD.font),
+            )
+            .width(Fill)
+            .center_x(Fill),
+        )
+        .width(Fill)
+        .padding(Padding {
+            top: tokens::SPACE_2,
+            bottom: tokens::SPACE_2,
+            left: tokens::SPACE_2,
+            right: tokens::SPACE_2,
+        })
+        .style(move |_theme, status| preset_button_style(active, status))
+        .on_press_maybe((!disabled).then(|| on_select(mode)));
+        r = r.push(btn);
+    }
+    column![field_label("TLS"), r]
+        .spacing(tokens::SPACE_1)
+        .width(Fill)
+        .into()
+}
+
+pub(super) fn inline_status_strip<'a>(
+    kind: icons::IconKind,
+    label: &'a str,
+    fg: Color,
+    bg: Color,
+) -> Element<'a, Message> {
+    container(
+        row![
+            icons::icon(kind, icons::ICON_SIZE_SM, fg),
+            text(label)
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(fg),
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: tokens::SPACE_1,
+        bottom: tokens::SPACE_1,
+        left: tokens::SPACE_3,
+        right: tokens::SPACE_3,
+    })
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: fg,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_XS.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+pub(super) fn default_identity_badge<'a>() -> Element<'a, Message> {
+    container(
+        row![
+            icons::icon(
+                icons::IconKind::Check,
+                icons::ICON_SIZE_SM,
+                tokens::PRIMARY_STRONG,
+            ),
+            text("Default")
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::PRIMARY_STRONG),
+        ]
+        .spacing(tokens::SPACE_1)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: tokens::SPACE_1,
+        bottom: tokens::SPACE_1,
+        left: tokens::SPACE_2,
+        right: tokens::SPACE_3,
+    })
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(tokens::PRIMARY_SOFT)),
+        border: Border {
+            color: tokens::PRIMARY,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_XS.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+pub(super) fn hairline_rule<'a>() -> Element<'a, Message> {
+    rule::horizontal(tokens::HAIRLINE_WIDTH)
+        .style(|_theme| rule::Style {
+            color: tokens::BORDER_HAIRLINE,
+            radius: tokens::RADIUS_NONE.into(),
+            fill_mode: rule::FillMode::Full,
+            snap: true,
+        })
+        .into()
+}
+
+fn tooltip_label<'a>(label: &'static str) -> Element<'a, Message> {
+    text(label)
+        .size(tokens::LABEL_MD.size)
+        .line_height(tokens::LABEL_MD.line_height)
+        .font(tokens::LABEL_MD.font)
+        .color(tokens::INK_PRIMARY)
+        .into()
+}
+
+pub(super) fn icon_tooltip_style() -> container::Style {
+    container::Style {
+        background: Some(Background::Color(tokens::SURFACE_PURE)),
+        border: Border {
+            color: tokens::BORDER_HAIRLINE,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_XS.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub(super) fn preset_button_style(selected: bool, status: button::Status) -> button::Style {
+    let background = if selected {
+        Some(Background::Color(tokens::PRIMARY_SOFT))
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Some(Background::Color(tokens::SURFACE_WELL))
+    } else {
+        Some(Background::Color(tokens::CANVAS))
+    };
+
+    let (border_color, border_width, text_color) = if selected {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH, tokens::PRIMARY_STRONG)
+    } else {
+        (tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH, tokens::INK_PRIMARY)
+    };
+
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn primary_pill_style(status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed | button::Status::Disabled => {
+            tokens::PRIMARY_STRONG
+        }
+        button::Status::Active => tokens::PRIMARY,
+    };
+
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: tokens::ON_PRIMARY,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn secondary_button_style(status: button::Status) -> button::Style {
+    let (background, border_color, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => (
+            Some(Background::Color(tokens::SURFACE_WELL)),
+            tokens::BORDER_CONTROL,
+            tokens::INK_PRIMARY,
+        ),
+        button::Status::Active => (
+            Some(Background::Color(tokens::CANVAS)),
+            tokens::BORDER_CONTROL,
+            tokens::INK_PRIMARY,
+        ),
+        button::Status::Disabled => (
+            Some(Background::Color(tokens::SURFACE_WELL)),
+            tokens::BORDER_HAIRLINE,
+            tokens::INK_MUTED,
+        ),
+    };
+
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: border_color,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn icon_button_style(active: bool, status: button::Status) -> button::Style {
+    let (background, border_color, border_width, text_color) = if active {
+        (
+            Some(Background::Color(tokens::PRIMARY_SOFT)),
+            tokens::PRIMARY,
+            tokens::HAIRLINE_WIDTH,
+            tokens::PRIMARY_STRONG,
+        )
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => (
+                Some(Background::Color(tokens::SURFACE_WELL)),
+                Color::TRANSPARENT,
+                0.0,
+                tokens::INK_PRIMARY,
+            ),
+            button::Status::Active => (None, Color::TRANSPARENT, 0.0, tokens::INK_PRIMARY),
+            button::Status::Disabled => (None, Color::TRANSPARENT, 0.0, tokens::INK_MUTED),
+        }
+    };
+
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn danger_icon_button_style(focused: bool, status: button::Status) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => (
+            Some(Background::Color(tokens::DANGER_SOFT)),
+            tokens::DANGER,
+        ),
+        button::Status::Active => (None, tokens::DANGER),
+        button::Status::Disabled => (None, tokens::INK_MUTED),
+    };
+    let (border_color, border_width) = if focused && status != button::Status::Disabled {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+    } else {
+        (Color::TRANSPARENT, 0.0)
+    };
+
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn modal_cancel_button_style(focused: bool, status: button::Status) -> button::Style {
+    let mut style = secondary_button_style(status);
+    if focused && status != button::Status::Disabled {
+        style.border.color = tokens::PRIMARY;
+        style.border.width = tokens::FOCUS_RING_WIDTH;
+    }
+    style
+}
+
+pub(super) fn danger_pill_style(focused: bool, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed | button::Status::Disabled => {
+            tokens::DANGER_STRONG
+        }
+        button::Status::Active => tokens::DANGER,
+    };
+    let (border_color, border_width) = if focused && status != button::Status::Disabled {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+    } else {
+        (Color::TRANSPARENT, 0.0)
+    };
+
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: tokens::ON_PRIMARY,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn disclosure_button_style(status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            Some(Background::Color(tokens::SURFACE_WELL))
+        }
+        button::Status::Active | button::Status::Disabled => None,
+    };
+
+    button::Style {
+        background,
+        text_color: tokens::INK_SECONDARY,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn input_style(status: text_input::Status) -> text_input::Style {
+    let (bg, border_color, border_width) = match status {
+        text_input::Status::Focused { .. } => {
+            (tokens::SURFACE_PURE, tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+        }
+        text_input::Status::Hovered => {
+            (tokens::SURFACE_WELL, tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH)
+        }
+        text_input::Status::Active => {
+            (tokens::CANVAS, tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH)
+        }
+        text_input::Status::Disabled => {
+            (tokens::SURFACE_WELL, tokens::BORDER_HAIRLINE, tokens::HAIRLINE_WIDTH)
+        }
+    };
+
+    text_input::Style {
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        icon: tokens::INK_MUTED,
+        placeholder: tokens::INK_MUTED,
+        value: tokens::INK_PRIMARY,
+        selection: tokens::PRIMARY_SOFT,
+    }
+}

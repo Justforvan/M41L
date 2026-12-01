@@ -83,11 +83,6 @@ fn main() -> iced::Result {
         std::process::exit(1);
     }
 
-    if let Err(err) = paths.ensure_protected_dirs() {
-        tracing::error!(target: "mail_ui::boot", "protected_dirs_failed={err}");
-        std::process::exit(1);
-    }
-
     // Keep one shared Tokio runtime across core boot and the Iced event loop.
     let runtime = Arc::new(
         tokio::runtime::Runtime::new().expect("create single tokio runtime for m41-mail"),

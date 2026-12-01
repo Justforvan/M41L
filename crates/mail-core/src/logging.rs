@@ -19,8 +19,8 @@ pub const MAX_LOG_FILES: usize = 3;
 
 const LOG_FILE_NAME: &str = "m41-mail.log";
 
-/// Network and TLS crate targets clamped to `warn` even when `RUST_LOG=trace`.
-pub const RESTRICTED_CRATE_TARGETS: [&str; 7] = [
+/// Network, TLS, and credential crate targets clamped to `warn` even when `RUST_LOG=trace`.
+pub const RESTRICTED_CRATE_TARGETS: [&str; 11] = [
     "async_imap",
     "imap_proto",
     "lettre",
@@ -28,6 +28,10 @@ pub const RESTRICTED_CRATE_TARGETS: [&str; 7] = [
     "hyper",
     "h2",
     "rustls",
+    "tokio_rustls",
+    "rustls_platform_verifier",
+    "keyring_core",
+    "windows_native_keyring_store",
 ];
 
 #[derive(Debug)]
@@ -410,7 +414,7 @@ mod tests {
     #[test]
     fn env_filter_clamps_restricted_crates_to_warn_even_under_trace() {
         let filter = build_env_filter(Some(
-            "trace,[secret_span]=trace,mail_core[op]=trace,async_imap=trace,async_imap::client=debug,rustls=error,lettre=info",
+            "trace,[secret_span]=trace,mail_core[op]=trace,async_imap=trace,async_imap::client=debug,rustls=error,lettre=info,tokio_rustls=trace,keyring_core=debug",
         ));
         let capture = CaptureWriter::default();
         let layer = tracing_subscriber::fmt::layer()
@@ -432,11 +436,34 @@ mod tests {
             tracing::trace!(target: "rustls", "LEAK_RUSTLS");
             tracing::warn!(target: "rustls", "LEAK_RUSTLS_WARN_UNDER_ERROR");
             tracing::error!(target: "rustls", "RUSTLS_ERROR_ALLOWED");
+            tracing::info!(target: "tokio_rustls", "LEAK_TOKIO_RUSTLS");
+            tracing::warn!(target: "tokio_rustls", "TOKIO_RUSTLS_WARN_ALLOWED");
+            tracing::debug!(target: "rustls_platform_verifier", "LEAK_PLATFORM_VERIFIER");
+            tracing::warn!(
+                target: "rustls_platform_verifier",
+                "PLATFORM_VERIFIER_WARN_ALLOWED"
+            );
+            tracing::trace!(target: "keyring_core", "LEAK_KEYRING_CORE");
+            tracing::info!(target: "keyring_core::entry", "LEAK_KEYRING_CORE_SUB");
+            tracing::warn!(target: "keyring_core", "KEYRING_CORE_WARN_ALLOWED");
+            tracing::info!(target: "windows_native_keyring_store", "LEAK_WIN_KEYRING");
+            tracing::debug!(
+                target: "windows_native_keyring_store::store",
+                "LEAK_WIN_KEYRING_SUB"
+            );
+            tracing::warn!(
+                target: "windows_native_keyring_store",
+                "WIN_KEYRING_WARN_ALLOWED"
+            );
         });
 
         let output = String::from_utf8(capture.0.lock().expect("lock").clone()).expect("utf8");
         assert!(output.contains("boot_ok"));
         assert!(output.contains("RUSTLS_ERROR_ALLOWED"));
+        assert!(output.contains("TOKIO_RUSTLS_WARN_ALLOWED"));
+        assert!(output.contains("PLATFORM_VERIFIER_WARN_ALLOWED"));
+        assert!(output.contains("KEYRING_CORE_WARN_ALLOWED"));
+        assert!(output.contains("WIN_KEYRING_WARN_ALLOWED"));
         assert!(!output.contains("LEAK_"));
     }
 

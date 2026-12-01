@@ -1,0 +1,611 @@
+//! Tests for confirmation modal copy, depth-1 focus trap, focus restoration, and event hardening.
+
+use std::sync::Arc;
+
+use iced::event::{self, Event};
+use iced::futures::{StreamExt, stream};
+use iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+use iced::mouse;
+use iced::widget::button;
+use iced_runtime::futures::subscription;
+use mail_core::credentials::{CredentialSlot, CredentialStore, SecretString};
+use mail_core::domain::{
+    AccountId, AccountRemovalInspection, AddAccountRequest, ProviderKind, SenderIdentityId, TlsMode,
+};
+
+use super::{boot_test_core, drive_output};
+use crate::app::modal::{
+    ConfirmationModal, ConfirmationTone, FocusTarget, ModalFocus, format_remove_account_body,
+    map_modal_event, map_restored_focus_event,
+};
+use crate::app::preferences::AccountRowStatus;
+use crate::app::widgets::{danger_icon_button_style, danger_pill_style, modal_cancel_button_style};
+use crate::app::{ActiveSurface, AppState, Message};
+use crate::theme::tokens;
+
+fn make_key_press(key: Key, modifiers: Modifiers, repeat: bool) -> Event {
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat,
+    })
+}
+
+#[test]
+fn confirmation_modal_copy_formatting_handles_zero_singular_and_plural_without_em_dash() {
+    let cases = [
+        (0, 0, None, None),
+        (1, 0, Some("1 unsent draft"), None),
+        (0, 1, None, Some("1 pending outbox message")),
+        (0, 2, None, Some("2 pending outbox messages")),
+        (1, 1, Some("1 unsent draft"), Some("1 pending outbox message")),
+        (
+            2,
+            3,
+            Some("2 unsent drafts"),
+            Some("3 pending outbox messages"),
+        ),
+    ];
+
+    for (drafts, outbox, expected_draft_phrase, expected_outbox_phrase) in cases {
+        let body = format_remove_account_body(drafts, outbox);
+        assert!(!body.contains('\u{2014}'), "Rule 4 forbids em dash: {body}");
+        assert_eq!(
+            body.matches('.').count(),
+            1,
+            "must be 1 terse sentence: {body}"
+        );
+        assert!(body.ends_with('.'));
+        if let Some(phrase) = expected_draft_phrase {
+            assert!(body.contains(phrase), "expected '{phrase}' in '{body}'");
+        } else {
+            assert!(
+                !body.contains("unsent draft"),
+                "unexpected draft mention in '{body}'"
+            );
+        }
+        if let Some(phrase) = expected_outbox_phrase {
+            assert!(body.contains(phrase), "expected '{phrase}' in '{body}'");
+        } else {
+            assert!(
+                !body.contains("pending outbox"),
+                "unexpected outbox mention in '{body}'"
+            );
+        }
+    }
+
+    let modal = ConfirmationModal::for_remove_account(AccountRemovalInspection {
+        account_id: AccountId::new_v7(),
+        display_name: String::from("Work"),
+        unsent_drafts_count: 2,
+        pending_outbox_count: 3,
+    });
+    assert_eq!(modal.title(), "Remove Work?");
+    assert_eq!(
+        modal.body(),
+        "Removes local cache, saved credentials, 2 unsent drafts, and 3 pending outbox messages from this device."
+    );
+    assert_eq!(modal.cancel_label(), "Cancel");
+    assert_eq!(modal.confirm_label(), "Remove");
+    assert_eq!(modal.tone(), ConfirmationTone::Danger);
+    assert_eq!(modal.focused, ModalFocus::Cancel);
+    assert!(!modal.busy);
+    assert!(modal.error.is_none());
+}
+
+#[tokio::test]
+async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_restoration() {
+    let (root, _paths, creds, core) = boot_test_core("modal-trap", Ok(()), Ok(())).await;
+    let acct = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("Personal"),
+            from_email: String::from("hello@m41domain.example"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: SecretString::new("app-pass"),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: SecretString::new("app-pass"),
+        })
+        .await
+        .expect("seed account");
+    let acct_id = acct.account_id.clone();
+
+    let snapshot = core.snapshot().await.expect("snap");
+    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+    let _ = state.update(Message::OpenPreferences);
+    assert_eq!(state.surface, ActiveSurface::Preferences);
+
+    let win_id = iced::window::Id::unique();
+    let drive_listener_recipe = |sub: iced::Subscription<Message>, events: Vec<Event>| async move {
+        let mut recipes = subscription::into_recipes(sub);
+        let count = recipes.len();
+        let msgs = if count > 3 {
+            let listener = recipes.pop().expect("listener recipe");
+            let input = stream::iter(events.into_iter().map(move |event| {
+                subscription::Event::Interaction {
+                    window: win_id,
+                    event,
+                    status: event::Status::Ignored,
+                }
+            }))
+            .boxed();
+            listener.stream(input).collect::<Vec<_>>().await
+        } else {
+            Vec::new()
+        };
+        (count, msgs)
+    };
+
+    // Closed state attaches only the 3 base subscriptions (neither modal nor restored-focus listener).
+    let (closed_sub_count, _) = drive_listener_recipe(state.subscription(), Vec::new()).await;
+    assert_eq!(closed_sub_count, 3);
+
+    // Click Remove -> starts inspection; duplicate request while inspecting is ignored (depth 1).
+    let inspect_task = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+    assert!(state.inspecting_removal.is_some());
+    assert_eq!(
+        state
+            .update(Message::RequestRemoveAccount(acct_id.clone()))
+            .units(),
+        0
+    );
+
+    let inspected_msg = drive_output(inspect_task).await;
+    let _ = state.update(inspected_msg);
+    assert!(state.inspecting_removal.is_none());
+    let modal = state.modal.as_ref().expect("modal open");
+    assert_eq!(modal.focused, ModalFocus::Cancel);
+    assert!(!modal.busy);
+    drop(state.view());
+
+    // Modal-open subscription attaches map_modal_event (not map_restored_focus_event).
+    let (modal_sub_count, modal_sub_msgs) = drive_listener_recipe(
+        state.subscription(),
+        vec![
+            make_key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+            make_key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+        ],
+    )
+    .await;
+    assert_eq!(modal_sub_count, 4);
+    assert!(matches!(
+        modal_sub_msgs.as_slice(),
+        [Message::ModalFocusToggled, Message::ModalActivateFocused]
+    ));
+
+    // Depth-1 and scrim isolation: duplicate removal, navigation, and Preferences identity handlers suppressed.
+    assert_eq!(
+        state
+            .update(Message::RequestRemoveAccount(acct_id.clone()))
+            .units(),
+        0
+    );
+    let _ = state.update(Message::BackToInbox);
+    assert_eq!(state.surface, ActiveSurface::Preferences);
+    let _ = state.update(Message::OpenAddAccount);
+    assert_eq!(state.surface, ActiveSurface::Preferences);
+    let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
+    assert_eq!(state.surface, ActiveSurface::Preferences);
+    let _ = state.update(Message::ToggleIdentities(acct_id.clone()));
+    assert!(state.expanded_identities.is_empty());
+    assert_eq!(
+        state
+            .update(Message::TestAccountConnection(acct_id.clone()))
+            .units(),
+        0
+    );
+    let _ = state.update(Message::IdentityDraftNameChanged(
+        acct_id.clone(),
+        String::from("Blocked"),
+    ));
+    let _ = state.update(Message::IdentityDraftEmailChanged(
+        acct_id.clone(),
+        String::from("blocked@m41domain.example"),
+    ));
+    assert!(state.identity_drafts.get(&acct_id).is_none());
+    assert_eq!(
+        state
+            .update(Message::AddIdentitySubmitted(acct_id.clone()))
+            .units(),
+        0
+    );
+    let dummy_ident_id = SenderIdentityId::new_v7();
+    assert_eq!(
+        state
+            .update(Message::SetDefaultIdentity(
+                acct_id.clone(),
+                dummy_ident_id.clone(),
+            ))
+            .units(),
+        0
+    );
+    assert_eq!(
+        state
+            .update(Message::DeleteIdentity(acct_id.clone(), dummy_ident_id))
+            .units(),
+        0
+    );
+    assert!(state.identity_drafts.get(&acct_id).is_none());
+    state.restored_focus = Some(FocusTarget::RemoveAccountButton(acct_id.clone()));
+    let (both_sub_count, both_sub_msgs) = drive_listener_recipe(
+        state.subscription(),
+        vec![make_key_press(
+            Key::Named(Named::Tab),
+            Modifiers::empty(),
+            false,
+        )],
+    )
+    .await;
+    assert_eq!(both_sub_count, 4);
+    assert!(matches!(
+        both_sub_msgs.as_slice(),
+        [Message::ModalFocusToggled]
+    ));
+    let _ = state.update(Message::OpenPreferences);
+    assert!(state.restored_focus.is_some());
+    assert_eq!(state.update(Message::ActivateRestoredFocus).units(), 0);
+    assert!(state.inspecting_removal.is_none());
+    state.restored_focus = None;
+
+    // Keyboard trap: Tab and Shift+Tab cycle strictly Cancel <-> Confirm.
+    let tab_msg = map_modal_event(
+        make_key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+        event::Status::Ignored,
+        win_id,
+    )
+    .expect("Tab toggles modal focus");
+    let _ = state.update(tab_msg);
+    assert_eq!(
+        state.modal.as_ref().expect("modal").focused,
+        ModalFocus::Confirm
+    );
+
+    let shift_tab_msg = map_modal_event(
+        make_key_press(Key::Named(Named::Tab), Modifiers::SHIFT, false),
+        event::Status::Ignored,
+        win_id,
+    )
+    .expect("Shift+Tab toggles modal focus");
+    let _ = state.update(shift_tab_msg);
+    assert_eq!(
+        state.modal.as_ref().expect("modal").focused,
+        ModalFocus::Cancel
+    );
+
+    // Key-repeat on Enter/Space/Escape ignored so held keys cannot double-fire across close.
+    assert!(
+        map_modal_event(
+            make_key_press(Key::Named(Named::Enter), Modifiers::empty(), true),
+            event::Status::Ignored,
+            win_id,
+        )
+        .is_none()
+    );
+    assert!(
+        map_modal_event(
+            make_key_press(Key::Named(Named::Escape), Modifiers::empty(), true),
+            event::Status::Ignored,
+            win_id,
+        )
+        .is_none()
+    );
+    // OS command shortcuts must not toggle, confirm, or dismiss the modal.
+    for (key, mods) in [
+        (Key::Named(Named::Tab), Modifiers::ALT),
+        (Key::Named(Named::Enter), Modifiers::CTRL),
+        (Key::Named(Named::Escape), Modifiers::CTRL),
+        (Key::Named(Named::Escape), Modifiers::ALT),
+    ] {
+        assert!(
+            map_modal_event(
+                make_key_press(key, mods, false),
+                event::Status::Ignored,
+                win_id
+            )
+            .is_none()
+        );
+    }
+
+    // Focus ring styles render exact 2px tokens::PRIMARY border when focused.
+    let cancel_focused = modal_cancel_button_style(true, button::Status::Active);
+    assert_eq!(cancel_focused.border.color, tokens::PRIMARY);
+    assert_eq!(cancel_focused.border.width, tokens::FOCUS_RING_WIDTH);
+    let confirm_focused = danger_pill_style(true, button::Status::Active);
+    assert_eq!(confirm_focused.border.color, tokens::PRIMARY);
+    assert_eq!(confirm_focused.border.width, tokens::FOCUS_RING_WIDTH);
+    let trigger_focused = danger_icon_button_style(true, button::Status::Active);
+    assert_eq!(trigger_focused.border.color, tokens::PRIMARY);
+    assert_eq!(trigger_focused.border.width, tokens::FOCUS_RING_WIDTH);
+
+    // Esc dismisses without mutating SQLite/CredMan and restores focus ring to triggering Remove button.
+    let esc_msg = map_modal_event(
+        make_key_press(Key::Named(Named::Escape), Modifiers::empty(), false),
+        event::Status::Ignored,
+        win_id,
+    )
+    .expect("Esc dismisses modal");
+    let _ = state.update(esc_msg);
+    assert!(state.modal.is_none());
+    assert_eq!(
+        state.restored_focus,
+        Some(FocusTarget::RemoveAccountButton(acct_id.clone()))
+    );
+    assert_eq!(core.snapshot().await.expect("snap").accounts.len(), 1);
+    assert!(creds.get(&acct_id, CredentialSlot::ImapPass).is_ok());
+    drop(state.view());
+
+    // Restored-focus subscription attaches map_restored_focus_event when modal is closed.
+    let (restored_sub_count, restored_sub_msgs) = drive_listener_recipe(
+        state.subscription(),
+        vec![
+            make_key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+            make_key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+        ],
+    )
+    .await;
+    assert_eq!(restored_sub_count, 4);
+    assert!(matches!(
+        restored_sub_msgs.as_slice(),
+        [Message::ClearRestoredFocus, Message::ActivateRestoredFocus]
+    ));
+
+    // Space on restored Remove button re-triggers inspection without mouse input.
+    let reactivate_msg = map_restored_focus_event(
+        make_key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+        event::Status::Ignored,
+        win_id,
+    )
+    .expect("Space reactivates restored Remove trigger");
+    let reinspect_task = state.update(reactivate_msg);
+    let reinspected_msg = drive_output(reinspect_task).await;
+    let _ = state.update(reinspected_msg);
+    assert!(state.modal.is_some());
+
+    // Enter while Cancel is focused dismisses cleanly and restores focus.
+    let enter_cancel = map_modal_event(
+        make_key_press(Key::Named(Named::Enter), Modifiers::empty(), false),
+        event::Status::Ignored,
+        win_id,
+    )
+    .expect("Enter activates Cancel");
+    let _ = state.update(enter_cancel);
+    assert!(state.modal.is_none());
+    assert_eq!(
+        state.restored_focus,
+        Some(FocusTarget::RemoveAccountButton(acct_id.clone()))
+    );
+
+    // Clicking elsewhere and unmodified Tab/Escape clear restored focus; captured keys are ignored.
+    assert!(
+        map_restored_focus_event(
+            make_key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+            event::Status::Captured,
+            win_id,
+        )
+        .is_none()
+    );
+    assert!(
+        map_restored_focus_event(
+            make_key_press(Key::Named(Named::Enter), Modifiers::empty(), false),
+            event::Status::Captured,
+            win_id,
+        )
+        .is_none()
+    );
+    assert!(
+        map_restored_focus_event(
+            make_key_press(Key::Named(Named::Tab), Modifiers::ALT, false),
+            event::Status::Ignored,
+            win_id,
+        )
+        .is_none()
+    );
+    assert!(
+        map_restored_focus_event(
+            make_key_press(Key::Named(Named::Escape), Modifiers::CTRL, false),
+            event::Status::Ignored,
+            win_id,
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        map_restored_focus_event(
+            make_key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+            event::Status::Ignored,
+            win_id,
+        ),
+        Some(Message::ClearRestoredFocus)
+    ));
+    assert!(matches!(
+        map_restored_focus_event(
+            make_key_press(Key::Named(Named::Escape), Modifiers::empty(), false),
+            event::Status::Ignored,
+            win_id,
+        ),
+        Some(Message::ClearRestoredFocus)
+    ));
+    assert!(matches!(
+        map_restored_focus_event(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            event::Status::Captured,
+            win_id,
+        ),
+        Some(Message::ClearRestoredFocus)
+    ));
+    let clear_msg = map_restored_focus_event(
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        event::Status::Ignored,
+        win_id,
+    )
+    .expect("mouse click clears restored focus");
+    let _ = state.update(clear_msg);
+    assert!(state.restored_focus.is_none());
+
+    // AccountRemovalInspected wiring: non-zero counts, stale seq & navigation cancel, Err sets row error.
+    let non_zero_insp = AccountRemovalInspection {
+        account_id: acct_id.clone(),
+        display_name: String::from("Personal"),
+        unsent_drafts_count: 2,
+        pending_outbox_count: 3,
+    };
+    let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+    let seq1 = state.inspecting_removal.as_ref().expect("inspecting").1;
+    let _ = state.update(Message::AccountRemovalInspected(
+        acct_id.clone(),
+        seq1.wrapping_sub(1),
+        Ok(non_zero_insp.clone()),
+    ));
+    assert!(state.modal.is_none());
+    assert_eq!(state.inspecting_removal, Some((acct_id.clone(), seq1)));
+
+    // Navigating away via BackToInbox, OpenAddAccount, or OpenEditAccount cancels pending inspection.
+    let _ = state.update(Message::BackToInbox);
+    assert!(state.inspecting_removal.is_none());
+    let _ = state.update(Message::AccountRemovalInspected(
+        acct_id.clone(),
+        seq1,
+        Ok(non_zero_insp.clone()),
+    ));
+    assert!(state.modal.is_none());
+    let _ = state.update(Message::OpenPreferences);
+
+    let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+    let seq_add = state.inspecting_removal.as_ref().expect("inspecting").1;
+    let _ = state.update(Message::OpenAddAccount);
+    assert!(state.inspecting_removal.is_none());
+    let _ = state.update(Message::AccountRemovalInspected(
+        acct_id.clone(),
+        seq_add,
+        Ok(non_zero_insp.clone()),
+    ));
+    assert!(state.modal.is_none());
+    let _ = state.update(Message::CancelSignIn);
+
+    let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+    let seq_edit = state.inspecting_removal.as_ref().expect("inspecting").1;
+    let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
+    assert!(state.inspecting_removal.is_none());
+    let _ = state.update(Message::AccountRemovalInspected(
+        acct_id.clone(),
+        seq_edit,
+        Ok(non_zero_insp.clone()),
+    ));
+    assert!(state.modal.is_none());
+    let _ = state.update(Message::CancelSignIn);
+
+    // Inspection error clears inspecting_removal, keeps modal closed, and sets row error.
+    let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+    let seq_err = state.inspecting_removal.as_ref().expect("inspecting").1;
+    let _ = state.update(Message::AccountRemovalInspected(
+        acct_id.clone(),
+        seq_err,
+        Err(String::from("Account removal in progress")),
+    ));
+    assert!(state.inspecting_removal.is_none());
+    assert!(state.modal.is_none());
+    assert_eq!(
+        state.account_statuses.get(&acct_id),
+        Some(&AccountRowStatus::Error(String::from(
+            "Account removal in progress"
+        )))
+    );
+
+    // Matching non-zero AccountRemovalInspected populates modal.body() with exact counts.
+    let _ = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+    let seq_ok = state.inspecting_removal.as_ref().expect("inspecting").1;
+    let _ = state.update(Message::AccountRemovalInspected(
+        acct_id.clone(),
+        seq_ok,
+        Ok(non_zero_insp),
+    ));
+    assert_eq!(
+        state.modal.as_ref().expect("modal open").body(),
+        "Removes local cache, saved credentials, 2 unsent drafts, and 3 pending outbox messages from this device."
+    );
+    let _ = state.update(Message::ModalDismissed);
+    let _ = state.update(Message::ClearRestoredFocus);
+
+    // Re-open modal and verify busy state suppresses Esc, Cancel, Tab, Enter, and duplicate Remove.
+    let reopen_task = state.update(Message::RequestRemoveAccount(acct_id.clone()));
+    let reopen_msg = drive_output(reopen_task).await;
+    let _ = state.update(reopen_msg);
+    state.modal.as_mut().expect("modal").busy = true;
+    drop(state.view());
+
+    let _ = state.update(Message::ModalDismissed);
+    let _ = state.update(Message::ModalFocusToggled);
+    let _ = state.update(Message::ModalActivateFocused);
+    assert_eq!(state.update(Message::ModalConfirmed).units(), 0);
+    let busy_modal = state.modal.as_ref().expect("busy modal stays open");
+    assert!(busy_modal.busy);
+    assert_eq!(busy_modal.focused, ModalFocus::Cancel);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn modal_ignores_tab_auto_repeat_and_handles_scroll_ignored_cleanly() {
+    let win_id = iced::window::Id::unique();
+
+    // Repeated Tab and Shift+Tab must not strobe focus between Cancel and Confirm.
+    assert!(
+        map_modal_event(
+            make_key_press(Key::Named(Named::Tab), Modifiers::empty(), true),
+            event::Status::Ignored,
+            win_id,
+        )
+        .is_none()
+    );
+    assert!(
+        map_modal_event(
+            make_key_press(Key::Named(Named::Tab), Modifiers::SHIFT, true),
+            event::Status::Ignored,
+            win_id,
+        )
+        .is_none()
+    );
+
+    let (root, _paths, _creds, core) = boot_test_core("modal-scroll", Ok(()), Ok(())).await;
+    let snapshot = core.snapshot().await.expect("snap");
+    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+    let acct_id = AccountId::new_v7();
+    state.modal = Some(ConfirmationModal::for_remove_account(
+        AccountRemovalInspection {
+            account_id: acct_id,
+            display_name: String::from("Personal"),
+            unsent_drafts_count: 0,
+            pending_outbox_count: 0,
+        },
+    ));
+
+    // Non-busy modal view renders with wheel-scroll absorption and ModalScrollIgnored is a clean no-op.
+    drop(state.view());
+    assert_eq!(state.update(Message::ModalScrollIgnored).units(), 0);
+    assert!(state.modal.is_some());
+    assert_eq!(
+        state.modal.as_ref().expect("modal").focused,
+        ModalFocus::Cancel
+    );
+
+    // Busy modal view also renders cleanly and handles ModalScrollIgnored without changing state.
+    state.modal.as_mut().expect("modal").busy = true;
+    drop(state.view());
+    assert_eq!(state.update(Message::ModalScrollIgnored).units(), 0);
+    assert!(state.modal.as_ref().expect("modal").busy);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
