@@ -3503,6 +3503,102 @@ mod tests {
         assert!(!shut_draft.busy);
         assert!(shut_draft.error.is_none());
 
+        // Post-CloseRequested guards suppress all 7 removal and confirmation-modal handlers.
+        use mail_core::domain::AccountRemovalInspection;
+        use super::{ConfirmationModal, FocusTarget};
+
+        assert_eq!(
+            state
+                .update(Message::RequestRemoveAccount(existing_acct.clone()))
+                .units(),
+            0
+        );
+        assert!(state.inspecting_removal.is_none());
+
+        assert_eq!(
+            state
+                .update(Message::CoreControl(CoreEvent::AccountRemoved(
+                    existing_acct.clone(),
+                )))
+                .units(),
+            0
+        );
+        assert_eq!(state.snapshot.accounts.len(), 1);
+        assert_eq!(state.surface, surface_before);
+
+        state.surface = ActiveSurface::Preferences;
+        state.restored_focus = Some(FocusTarget::RemoveAccountButton(existing_acct.clone()));
+        assert_eq!(state.update(Message::ActivateRestoredFocus).units(), 0);
+        assert!(state.inspecting_removal.is_none());
+        state.restored_focus = None;
+
+        let shut_insp = AccountRemovalInspection {
+            account_id: existing_acct.clone(),
+            display_name: String::from("Personal"),
+            unsent_drafts_count: 1,
+            pending_outbox_count: 0,
+        };
+        state.inspecting_removal = Some((existing_acct.clone(), 41));
+        assert_eq!(
+            state
+                .update(Message::AccountRemovalInspected(
+                    existing_acct.clone(),
+                    41,
+                    Ok(shut_insp.clone()),
+                ))
+                .units(),
+            0
+        );
+        assert!(state.inspecting_removal.is_none());
+        assert!(state.modal.is_none());
+
+        state.inspecting_removal = Some((existing_acct.clone(), 42));
+        assert_eq!(
+            state
+                .update(Message::AccountRemovalInspected(
+                    existing_acct.clone(),
+                    42,
+                    Err(String::from("ignored-inspect-err")),
+                ))
+                .units(),
+            0
+        );
+        assert!(state.inspecting_removal.is_none());
+        assert!(state.account_statuses.get(&existing_acct).is_none());
+
+        state.modal = Some(ConfirmationModal::for_remove_account(shut_insp));
+        assert_eq!(state.update(Message::ModalConfirmed).units(), 0);
+        assert!(!state.modal.as_ref().expect("modal").busy);
+
+        state.modal.as_mut().expect("modal").busy = true;
+        assert_eq!(
+            state
+                .update(Message::RemoveAccountCompleted(
+                    existing_acct.clone(),
+                    Ok(()),
+                ))
+                .units(),
+            0
+        );
+        assert!(!state.modal.as_ref().expect("modal").busy);
+        assert_eq!(state.snapshot.accounts.len(), 1);
+
+        state.modal.as_mut().expect("modal").busy = true;
+        assert_eq!(
+            state
+                .update(Message::RemoveAccountCompleted(
+                    existing_acct.clone(),
+                    Err(String::from("ignored-remove-err")),
+                ))
+                .units(),
+            0
+        );
+        let shut_modal = state.modal.as_ref().expect("modal");
+        assert!(!shut_modal.busy);
+        assert!(shut_modal.error.is_none());
+        state.modal = None;
+        state.surface = surface_before;
+
         let shutdown_msg = match drive_single_task(close_req_task).await {
             Action::Output(msg) => msg,
             other => panic!("expected ShutdownCompleted output, got {other:?}"),
@@ -4869,6 +4965,34 @@ mod tests {
         let _ = state.update(Message::OpenPreferences);
         assert_eq!(state.surface, ActiveSurface::Preferences);
 
+        let win_id = iced::window::Id::unique();
+        let drive_listener_recipe = |sub: iced::Subscription<Message>, events: Vec<Event>| async move {
+            use iced::futures::stream;
+            use iced_runtime::futures::subscription;
+
+            let mut recipes = subscription::into_recipes(sub);
+            let count = recipes.len();
+            let msgs = if count > 3 {
+                let listener = recipes.pop().expect("listener recipe");
+                let input = stream::iter(events.into_iter().map(move |event| {
+                    subscription::Event::Interaction {
+                        window: win_id,
+                        event,
+                        status: event::Status::Ignored,
+                    }
+                }))
+                .boxed();
+                listener.stream(input).collect::<Vec<_>>().await
+            } else {
+                Vec::new()
+            };
+            (count, msgs)
+        };
+
+        // Closed state attaches only the 3 base subscriptions (neither modal nor restored-focus listener).
+        let (closed_sub_count, _) = drive_listener_recipe(state.subscription(), Vec::new()).await;
+        assert_eq!(closed_sub_count, 3);
+
         // Click Remove -> starts inspection; duplicate request while inspecting is ignored (depth 1).
         let inspect_task = state.update(Message::RequestRemoveAccount(acct_id.clone()));
         assert!(state.inspecting_removal.is_some());
@@ -4890,7 +5014,22 @@ mod tests {
         assert!(!modal.busy);
         drop(state.view());
 
-        // Depth-1 and scrim isolation: duplicate removal & underlying Preferences messages suppressed.
+        // Modal-open subscription attaches map_modal_event (not map_restored_focus_event).
+        let (modal_sub_count, modal_sub_msgs) = drive_listener_recipe(
+            state.subscription(),
+            vec![
+                key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+                key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+            ],
+        )
+        .await;
+        assert_eq!(modal_sub_count, 4);
+        assert!(matches!(
+            modal_sub_msgs.as_slice(),
+            [Message::ModalFocusToggled, Message::ModalActivateFocused]
+        ));
+
+        // Depth-1 and scrim isolation: duplicate removal, navigation, and Preferences identity handlers suppressed.
         assert_eq!(
             state
                 .update(Message::RequestRemoveAccount(acct_id.clone()))
@@ -4911,9 +5050,56 @@ mod tests {
                 .units(),
             0
         );
+        let _ = state.update(Message::IdentityDraftNameChanged(
+            acct_id.clone(),
+            String::from("Blocked"),
+        ));
+        let _ = state.update(Message::IdentityDraftEmailChanged(
+            acct_id.clone(),
+            String::from("blocked@m41domain.example"),
+        ));
+        assert!(state.identity_drafts.get(&acct_id).is_none());
+        assert_eq!(
+            state
+                .update(Message::AddIdentitySubmitted(acct_id.clone()))
+                .units(),
+            0
+        );
+        let dummy_ident_id = mail_core::domain::SenderIdentityId::new_v7();
+        assert_eq!(
+            state
+                .update(Message::SetDefaultIdentity(
+                    acct_id.clone(),
+                    dummy_ident_id.clone(),
+                ))
+                .units(),
+            0
+        );
+        assert_eq!(
+            state
+                .update(Message::DeleteIdentity(acct_id.clone(), dummy_ident_id))
+                .units(),
+            0
+        );
+        assert!(state.identity_drafts.get(&acct_id).is_none());
+        state.restored_focus = Some(FocusTarget::RemoveAccountButton(acct_id.clone()));
+        let (both_sub_count, both_sub_msgs) = drive_listener_recipe(
+            state.subscription(),
+            vec![key_press(Key::Named(Named::Tab), Modifiers::empty(), false)],
+        )
+        .await;
+        assert_eq!(both_sub_count, 4);
+        assert!(matches!(
+            both_sub_msgs.as_slice(),
+            [Message::ModalFocusToggled]
+        ));
+        let _ = state.update(Message::OpenPreferences);
+        assert!(state.restored_focus.is_some());
+        assert_eq!(state.update(Message::ActivateRestoredFocus).units(), 0);
+        assert!(state.inspecting_removal.is_none());
+        state.restored_focus = None;
 
         // Keyboard trap: Tab and Shift+Tab cycle strictly Cancel <-> Confirm.
-        let win_id = iced::window::Id::unique();
         let tab_msg = map_modal_event(
             key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
             event::Status::Ignored,
@@ -4989,6 +5175,21 @@ mod tests {
         assert_eq!(core.snapshot().await.expect("snap").accounts.len(), 1);
         assert!(creds.get(&acct_id, CredentialSlot::ImapPass).is_ok());
         drop(state.view());
+
+        // Restored-focus subscription attaches map_restored_focus_event when modal is closed.
+        let (restored_sub_count, restored_sub_msgs) = drive_listener_recipe(
+            state.subscription(),
+            vec![
+                key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
+                key_press(Key::Named(Named::Space), Modifiers::empty(), false),
+            ],
+        )
+        .await;
+        assert_eq!(restored_sub_count, 4);
+        assert!(matches!(
+            restored_sub_msgs.as_slice(),
+            [Message::ClearRestoredFocus, Message::ActivateRestoredFocus]
+        ));
 
         // Space on restored Remove button re-triggers inspection without mouse input.
         let reactivate_msg = map_restored_focus_event(
@@ -5296,7 +5497,18 @@ mod tests {
             Action::Output(msg) => msg,
             other => panic!("expected RemoveAccountCompleted, got {other:?}"),
         };
-        let _reload_after_a = state.update(rm_a_msg);
+        let seq_before_a = state.snapshot_seq;
+        let stale_snap_before_a = state.snapshot.clone();
+        let reload_after_a = state.update(rm_a_msg);
+        assert!(
+            state.snapshot_seq > seq_before_a,
+            "RemoveAccountCompleted(Ok) must advance snapshot_seq"
+        );
+        assert_eq!(reload_after_a.units(), 1);
+        let _ = state.update(Message::SnapshotLoaded(
+            seq_before_a,
+            Ok(stale_snap_before_a),
+        ));
         assert_eq!(state.surface, ActiveSurface::Preferences);
         assert!(state.modal.is_none());
         assert_eq!(state.snapshot.accounts.len(), 1);
@@ -5311,6 +5523,13 @@ mod tests {
         assert!(state.account_statuses.contains_key(&acct_b.account_id));
         assert!(state.expanded_identities.contains(&acct_b.account_id));
         assert!(creds.get(&acct_a.account_id, CredentialSlot::ImapPass).is_err());
+        let reload_a_msg = match drive_single_task(reload_after_a).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded after removing A, got {other:?}"),
+        };
+        let _ = state.update(reload_a_msg);
+        assert_eq!(state.snapshot.accounts.len(), 1);
+        assert_eq!(state.snapshot.accounts[0].account_id, acct_b.account_id);
         drop(state.view());
 
         // Confirm removal of last remaining account B (1 -> 0): transitions straight to SignIn.
@@ -5325,7 +5544,23 @@ mod tests {
             Action::Output(msg) => msg,
             other => panic!("expected RemoveAccountCompleted, got {other:?}"),
         };
-        let _reload_after_b = state.update(rm_b_msg);
+        let seq_before_b = state.snapshot_seq;
+        let stale_snap_before_b = state.snapshot.clone();
+        let reload_after_b = state.update(rm_b_msg);
+        assert!(
+            state.snapshot_seq > seq_before_b,
+            "1->0 RemoveAccountCompleted(Ok) must advance snapshot_seq"
+        );
+        assert_eq!(reload_after_b.units(), 1);
+        let _ = state.update(Message::SnapshotLoaded(
+            seq_before_b,
+            Ok(stale_snap_before_b),
+        ));
+        let reload_b_msg = match drive_single_task(reload_after_b).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded after removing B, got {other:?}"),
+        };
+        let _ = state.update(reload_b_msg);
 
         assert_eq!(state.surface, ActiveSurface::SignIn);
         assert!(state.modal.is_none());
@@ -5479,11 +5714,29 @@ mod tests {
             .account_statuses
             .insert(acct_c_id.clone(), AccountRowStatus::Connected);
         state.expanded_identities.insert(acct_c_id.clone());
-        let _ = state.update(Message::CoreControl(CoreEvent::AccountRemoved(acct_c_id)));
+        let seq_before_c = state.snapshot_seq;
+        let stale_snap_before_c = state.snapshot.clone();
+        let reload_after_c = state.update(Message::CoreControl(CoreEvent::AccountRemoved(acct_c_id)));
+        assert!(
+            state.snapshot_seq > seq_before_c,
+            "CoreEvent::AccountRemoved must advance snapshot_seq"
+        );
+        assert_eq!(reload_after_c.units(), 1);
+        let _ = state.update(Message::SnapshotLoaded(
+            seq_before_c,
+            Ok(stale_snap_before_c),
+        ));
         assert_eq!(state.surface, ActiveSurface::SignIn);
         assert!(state.snapshot.accounts.is_empty());
         assert!(state.account_statuses.is_empty());
         assert!(state.expanded_identities.is_empty());
+        let reload_c_msg = match drive_single_task(reload_after_c).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded after CoreEvent::AccountRemoved, got {other:?}"),
+        };
+        let _ = state.update(reload_c_msg);
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        assert!(state.snapshot.accounts.is_empty());
 
         core.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);

@@ -854,7 +854,6 @@ impl CoreHandle {
             match db_result {
                 Ok(summary) => {
                     drop(store_guard);
-                    drop(edit_guard);
                     tracing::info!(
                         target: "mail_core::accounts",
                         account_id = %account_id,
@@ -863,6 +862,7 @@ impl CoreHandle {
                     );
                     let _ = control_tx.send(CoreEvent::AccountUpdated(account_id));
                     let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
+                    drop(edit_guard);
                     Ok(summary)
                 }
                 Err(db_err) => {
@@ -4413,17 +4413,50 @@ mod tests {
             assert!(!dir.exists(), "blob dirs must be purged");
         }
 
-        // Verify SQLite persisted deletion cleanly across restart.
-        let reopened = CoreHandle::boot_with_ports(
-            paths,
-            creds,
-            Arc::new(StubImap::ok()),
-            Arc::new(StubSmtp::ok()),
-        )
-        .await
-        .expect("reopen");
+        // Post-shutdown pre-lock guard rejects removal with explicit core_shut_down metadata.
+        assert_eq!(
+            core.confirm_remove_account(&acct.account_id)
+                .await
+                .unwrap_err(),
+            CoreError::Runtime {
+                op: "confirm_remove_account",
+                reason: "core_shut_down",
+            }
+        );
+
+        // Verify SQLite persisted deletion cleanly across restart, and check post-lock shutdown guard.
+        let reopened = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths,
+                creds,
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("reopen"),
+        );
         assert!(reopened.snapshot().await.expect("snap").accounts.is_empty());
-        reopened.shutdown().await.expect("final shutdown");
+
+        let hold = reopened.keyring_edit_lock.lock().await;
+        let reopened_sd = Arc::clone(&reopened);
+        let sd_task = tokio::spawn(async move { reopened_sd.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let reopened_rm = Arc::clone(&reopened);
+        let probe_id = AccountId::new_v7();
+        let queued_rm =
+            tokio::spawn(async move { reopened_rm.confirm_remove_account(&probe_id).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(hold);
+
+        sd_task.await.expect("join final sd").expect("final shutdown");
+        assert_eq!(
+            queued_rm.await.expect("join queued rm").unwrap_err(),
+            CoreError::Runtime {
+                op: "confirm_remove_account",
+                reason: "core_shut_down",
+            }
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4810,6 +4843,149 @@ mod tests {
             );
             assert!(creds.inner.is_empty());
         }
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_account_connection_serialized_with_confirm_remove_account_never_emits_updated_after_removed()
+    {
+        use tokio::sync::{Mutex, mpsc};
+
+        use super::AccountRemovalHook;
+
+        struct AssertUpdatedQueuedHook {
+            expected_account: AccountId,
+            control_rx: Arc<Mutex<mpsc::UnboundedReceiver<CoreEvent>>>,
+            saw_updated_before_step_1: Arc<AtomicBool>,
+        }
+
+        impl AccountRemovalHook for AssertUpdatedQueuedHook {
+            fn stop_and_drop_account<'a>(
+                &'a self,
+                _account_id: &'a AccountId,
+            ) -> BoxFuture<'a, ()> {
+                let expected = self.expected_account.clone();
+                let control_rx = Arc::clone(&self.control_rx);
+                let flag = Arc::clone(&self.saw_updated_before_step_1);
+                Box::pin(async move {
+                    let mut rx = control_rx.lock().await;
+                    if let Ok(CoreEvent::AccountUpdated(id)) = rx.try_recv()
+                        && id == expected
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("m41l-rm-conn-order-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        // Seed an account first, then reopen with the ordering hook pinned to its account_id.
+        let seed_core = CoreHandle::boot_with_ports(
+            paths.clone(),
+            creds.clone(),
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("seed boot");
+        let acct = seed_core
+            .add_account(valid_icloud_request())
+            .await
+            .expect("seed add");
+        seed_core.shutdown().await.expect("seed shutdown");
+
+        let (placeholder_tx, placeholder_rx) = mpsc::unbounded_channel();
+        drop(placeholder_tx);
+        let shared_rx = Arc::new(Mutex::new(placeholder_rx));
+        let saw_updated_before_step_1 = Arc::new(AtomicBool::new(false));
+        let core = Arc::new(
+            CoreHandle::boot_with_ports_and_hook(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+                Arc::new(AssertUpdatedQueuedHook {
+                    expected_account: acct.account_id.clone(),
+                    control_rx: Arc::clone(&shared_rx),
+                    saw_updated_before_step_1: Arc::clone(&saw_updated_before_step_1),
+                }),
+            )
+            .await
+            .expect("boot"),
+        );
+        let mut real_rx = core.take_control_receiver().await.expect("control rx");
+        assert_eq!(real_rx.recv().await, Some(CoreEvent::SnapshotReady));
+        *shared_rx.lock().await = real_rx;
+
+        // Hold an external SQLite write lock so update_account_connection pauses while holding
+        // keyring_edit_lock -> store, letting confirm_remove_account queue on keyring_edit_lock.
+        let lock_conn = SyncConnection::open(paths.db_path()).expect("open lock conn");
+        lock_conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold external write lock");
+
+        let core_upd = Arc::clone(&core);
+        let acct_upd = acct.account_id.clone();
+        let upd_task = tokio::spawn(async move {
+            core_upd
+                .update_account_connection(UpdateAccountConnectionRequest {
+                    account_id: acct_upd,
+                    provider_kind: ProviderKind::ICloud,
+                    display_name: String::from("Renamed"),
+                    imap_host: String::from("imap.mail.me.com"),
+                    imap_port: 993,
+                    imap_tls_mode: TlsMode::ImplicitTls,
+                    imap_username: String::from("alice"),
+                    imap_password: None,
+                    smtp_host: String::from("smtp.mail.me.com"),
+                    smtp_port: 587,
+                    smtp_tls_mode: TlsMode::RequiredStartTls,
+                    smtp_username: String::from("alice@icloud.com"),
+                    smtp_password: None,
+                })
+                .await
+        });
+
+        for _ in 0..100 {
+            if core.store.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(core.store.try_lock().is_err(), "connection update must hold store");
+
+        let core_rm = Arc::clone(&core);
+        let acct_rm = acct.account_id.clone();
+        let rm_task = tokio::spawn(async move { core_rm.confirm_remove_account(&acct_rm).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        lock_conn.execute_batch("COMMIT;").expect("release external lock");
+        drop(lock_conn);
+
+        upd_task
+            .await
+            .expect("join upd")
+            .expect("update commits before removal");
+        rm_task
+            .await
+            .expect("join rm")
+            .expect("removal completes after update");
+
+        assert!(
+            saw_updated_before_step_1.load(Ordering::SeqCst),
+            "AccountUpdated must be enqueued before confirm_remove_account enters Step 1"
+        );
+        let mut rx = shared_rx.lock().await;
+        assert_eq!(
+            rx.recv().await,
+            Some(CoreEvent::AccountRemoved(acct.account_id))
+        );
+        assert!(rx.try_recv().is_err(), "no event may trail AccountRemoved");
 
         core.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);

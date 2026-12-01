@@ -1135,6 +1135,7 @@ mod tests {
         let unlocked_sibling = blobs_acct.join("sibling.eml");
         std::fs::create_dir_all(&locked_remove_dir).expect("create locked_empty_subdir");
         std::fs::create_dir_all(&locked_read_dir).expect("create locked_unreadable_subdir");
+        std::fs::write(locked_read_dir.join("child.eml"), b"inside").expect("write child blob");
         std::fs::write(&unlocked_sibling, b"removable").expect("write sibling");
 
         let draft_acct = paths.draft_blobs_dir().join(acct.as_str());
@@ -1149,26 +1150,26 @@ mod tests {
             .open(&locked_remove_dir)
             .expect("open directory handle blocking delete");
 
-        // Hold exclusive share_mode(0) on second subdir: read_dir hits SHARING_VIOLATION without aborting sibling purge.
+        // Hold FILE_SHARE_DELETE only on non-empty subdir: read_dir hits SHARING_VIOLATION while remove_dir hits ERROR_DIR_NOT_EMPTY.
         let read_lock_handle = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-            .share_mode(0)
+            .share_mode(4)
             .open(&locked_read_dir)
-            .expect("open exclusive directory handle");
+            .expect("open directory handle blocking read_dir");
 
         let report = paths
             .purge_account_blobs(&acct)
             .expect("locked nested directories are tolerated");
-        assert!(
-            report.skipped_locked >= 2,
-            "expected skipped_locked >= 2 for locked empty and unreadable subdirs, got {}",
+        assert_eq!(
+            report.skipped_locked, 2,
+            "expected exactly 1 locked remove_dir + 1 locked read_dir, got {}",
             report.skipped_locked
         );
         assert!(!unlocked_sibling.exists(), "unlocked sibling blob must be purged");
         assert!(!draft_acct.exists(), "unlocked sibling draft_blobs dir must be purged");
         assert!(locked_remove_dir.exists());
-        assert!(locked_read_dir.exists());
+        assert!(locked_read_dir.join("child.eml").exists());
 
         drop(remove_lock_handle);
         drop(read_lock_handle);
