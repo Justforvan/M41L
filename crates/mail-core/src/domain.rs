@@ -524,5 +524,65 @@ mod tests {
                 "Password exceeds 1000 UTF-16 code units"
             ))
         );
+
+        let mut req = sample_icloud_request();
+        req.display_name = String::from("   ");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("Name is required"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.display_name = String::from("Bad\r\nName");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("Name is required"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.imap_username = String::from("  ");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("IMAP username is required"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.imap_username = String::from("alice\r\nLOGIN");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("IMAP username is required"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.provider_kind = ProviderKind::Custom;
+        req.smtp_username = String::from("  ");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("SMTP username is required"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.provider_kind = ProviderKind::Custom;
+        req.smtp_username = String::from("bob\nAUTH");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("SMTP username is required"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.smtp_password = SecretString::new("");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation("Password is required"))
+        );
+
+        let mut req = sample_icloud_request();
+        req.smtp_password = SecretString::new("pass\0word");
+        assert_eq!(
+            validate_account_request(&req),
+            Err(CoreError::Validation(
+                "Password contains invalid control characters"
+            ))
+        );
     }
 }

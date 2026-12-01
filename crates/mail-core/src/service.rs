@@ -1,6 +1,7 @@
 //! Asynchronous `CoreHandle` coordinating UI requests, lossless control events, and coalesced refreshes.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::{Mutex, broadcast, mpsc};
 
@@ -27,18 +28,39 @@ pub enum RefreshSignal {
     SnapshotChanged,
 }
 
-/// Best-effort rollback guard deleting keyring slots if `add_account` is cancelled/dropped before commit.
+/// Serializes keyring writes against drop-triggered rollback deletes on cancellation.
+struct KeyringWriteSync {
+    cancelled: AtomicBool,
+    op_lock: StdMutex<()>,
+}
+
+impl KeyringWriteSync {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            op_lock: StdMutex::new(()),
+        }
+    }
+}
+
+/// Best-effort rollback guard deleting keyring slots if `add_account` is cancelled before commit dispatch.
 struct KeyringRollbackGuard {
     credentials: Arc<dyn CredentialStore>,
     account_id: AccountId,
+    write_sync: Arc<KeyringWriteSync>,
     armed: bool,
 }
 
 impl KeyringRollbackGuard {
-    fn new(credentials: Arc<dyn CredentialStore>, account_id: AccountId) -> Self {
+    fn new(
+        credentials: Arc<dyn CredentialStore>,
+        account_id: AccountId,
+        write_sync: Arc<KeyringWriteSync>,
+    ) -> Self {
         Self {
             credentials,
             account_id,
+            write_sync,
             armed: true,
         }
     }
@@ -53,16 +75,19 @@ impl Drop for KeyringRollbackGuard {
         if !self.armed {
             return;
         }
+        self.write_sync.cancelled.store(true, Ordering::SeqCst);
         let creds = Arc::clone(&self.credentials);
         let account_id = self.account_id.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
-                let _ = creds.delete(&account_id, CredentialSlot::ImapPass);
-                let _ = creds.delete(&account_id, CredentialSlot::SmtpPass);
-            });
-        } else {
+        let write_sync = Arc::clone(&self.write_sync);
+        let cleanup = move || {
+            let _op = write_sync.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = creds.delete(&account_id, CredentialSlot::ImapPass);
             let _ = creds.delete(&account_id, CredentialSlot::SmtpPass);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(cleanup);
+        } else {
+            cleanup();
         }
     }
 }
@@ -71,7 +96,7 @@ impl Drop for KeyringRollbackGuard {
 pub struct CoreHandle {
     paths: AppPaths,
     read_pool: ReadPool,
-    store: Mutex<Option<SqliteStore>>,
+    store: Arc<Mutex<Option<SqliteStore>>>,
     credentials: Arc<dyn CredentialStore>,
     imap: Arc<dyn ImapBackend>,
     smtp: Arc<dyn SmtpBackend>,
@@ -106,7 +131,7 @@ impl CoreHandle {
         Ok(Self {
             paths,
             read_pool,
-            store: Mutex::new(Some(store)),
+            store: Arc::new(Mutex::new(Some(store))),
             credentials,
             imap,
             smtp,
@@ -163,16 +188,38 @@ impl CoreHandle {
         let account_id = AccountId::new_v7();
         let identity_id = SenderIdentityId::new_v7();
 
-        // Arm rollback guard before writing secrets so cancellation mid-write or mid-commit cleans up both slots.
-        let mut keyring_guard =
-            KeyringRollbackGuard::new(Arc::clone(&self.credentials), account_id.clone());
+        // Arm rollback guard before writing secrets so mid-write cancellation never leaves orphaned slots.
+        let write_sync = Arc::new(KeyringWriteSync::new());
+        let mut keyring_guard = KeyringRollbackGuard::new(
+            Arc::clone(&self.credentials),
+            account_id.clone(),
+            Arc::clone(&write_sync),
+        );
 
         let creds_for_write = Arc::clone(&self.credentials);
         let acct_for_write = account_id.clone();
+        let write_sync_for_write = Arc::clone(&write_sync);
         let imap_pass = req.imap_password.clone();
         let smtp_pass = req.smtp_password.clone();
         let keyring_res = tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+            let _op = write_sync_for_write
+                .op_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if write_sync_for_write.cancelled.load(Ordering::SeqCst) {
+                return Err(CoreError::Runtime {
+                    op: "add_account_keyring",
+                    reason: "cancelled",
+                });
+            }
             creds_for_write.set(&acct_for_write, CredentialSlot::ImapPass, &imap_pass)?;
+            if write_sync_for_write.cancelled.load(Ordering::SeqCst) {
+                let _ = creds_for_write.delete(&acct_for_write, CredentialSlot::ImapPass);
+                return Err(CoreError::Runtime {
+                    op: "add_account_keyring",
+                    reason: "cancelled",
+                });
+            }
             if let Err(err) =
                 creds_for_write.set(&acct_for_write, CredentialSlot::SmtpPass, &smtp_pass)
             {
@@ -213,41 +260,65 @@ impl CoreHandle {
             notifications_enabled: true,
         };
 
-        let db_result = {
-            let guard = self.store.lock().await;
-            match guard.as_ref() {
+        let store_guard = Arc::clone(&self.store).lock_owned().await;
+        if store_guard.as_ref().is_none() {
+            drop(store_guard);
+            keyring_guard.disarm();
+            let creds_for_rollback = Arc::clone(&self.credentials);
+            let acct_for_rollback = account_id;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = creds_for_rollback.delete(&acct_for_rollback, CredentialSlot::ImapPass);
+                let _ = creds_for_rollback.delete(&acct_for_rollback, CredentialSlot::SmtpPass);
+            })
+            .await;
+            return Err(CoreError::Runtime {
+                op: "add_account",
+                reason: "core_shut_down",
+            });
+        }
+
+        // Run SQLite commit and keyring reconciliation in an uncancelled task so dropping add_account
+        // mid-commit cannot delete credentials for an account that SQLite finishes committing.
+        keyring_guard.disarm();
+        let creds_for_commit = Arc::clone(&self.credentials);
+        let refresh_tx = self.refresh_tx.clone();
+        let provider_kind = req.provider_kind;
+        let commit_task = tokio::spawn(async move {
+            let db_result = match store_guard.as_ref() {
                 Some(store) => store.insert_account_with_default_identity(record).await,
                 None => Err(CoreError::Runtime {
                     op: "add_account",
                     reason: "core_shut_down",
                 }),
-            }
-        };
+            };
+            drop(store_guard);
 
-        match db_result {
-            Ok(summary) => {
-                keyring_guard.disarm();
-                tracing::info!(
-                    target: "mail_core::accounts",
-                    account_id = %account_id,
-                    provider = req.provider_kind.as_db_str(),
-                    "account_added"
-                );
-                self.notify_refresh(RefreshSignal::SnapshotChanged);
-                Ok(summary)
+            match db_result {
+                Ok(summary) => {
+                    tracing::info!(
+                        target: "mail_core::accounts",
+                        account_id = %account_id,
+                        provider = provider_kind.as_db_str(),
+                        "account_added"
+                    );
+                    let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
+                    Ok(summary)
+                }
+                Err(db_err) => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = creds_for_commit.delete(&account_id, CredentialSlot::ImapPass);
+                        let _ = creds_for_commit.delete(&account_id, CredentialSlot::SmtpPass);
+                    })
+                    .await;
+                    Err(db_err)
+                }
             }
-            Err(db_err) => {
-                keyring_guard.disarm();
-                let creds_for_rollback = Arc::clone(&self.credentials);
-                let acct_for_rollback = account_id;
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = creds_for_rollback.delete(&acct_for_rollback, CredentialSlot::ImapPass);
-                    let _ = creds_for_rollback.delete(&acct_for_rollback, CredentialSlot::SmtpPass);
-                })
-                .await;
-                Err(db_err)
-            }
-        }
+        });
+
+        commit_task.await.map_err(|_| CoreError::Runtime {
+            op: "add_account",
+            reason: "commit_task_panicked",
+        })?
     }
 
     /// Claims the lossless control-event receiver for the UI subscription.
@@ -278,6 +349,7 @@ impl CoreHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
 
@@ -643,6 +715,170 @@ mod tests {
             "dropping cancelled add_account future must roll back both keyring slots"
         );
         assert!(core.snapshot().await.expect("snap").accounts.is_empty());
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mid_write_cancellation_does_not_leave_orphaned_keyring_slots() {
+        let root = std::env::temp_dir().join(format!("m41l-cancel-midwrite-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+
+        struct BlockingFirstWriteStore {
+            inner: InMemoryCredentialStore,
+            started: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            set_returned: Arc<AtomicBool>,
+        }
+
+        impl CredentialStore for BlockingFirstWriteStore {
+            fn set(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+                secret: &SecretString,
+            ) -> Result<(), CoreError> {
+                if slot == CredentialSlot::ImapPass {
+                    self.started.store(true, Ordering::SeqCst);
+                    while !self.release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                let res = self.inner.set(account_id, slot, secret);
+                if slot == CredentialSlot::ImapPass {
+                    self.set_returned.store(true, Ordering::SeqCst);
+                }
+                res
+            }
+
+            fn get(
+                &self,
+                account_id: &AccountId,
+                slot: CredentialSlot,
+            ) -> Result<SecretString, CoreError> {
+                self.inner.get(account_id, slot)
+            }
+
+            fn delete(&self, account_id: &AccountId, slot: CredentialSlot) -> Result<(), CoreError> {
+                self.inner.delete(account_id, slot)
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let set_returned = Arc::new(AtomicBool::new(false));
+        let creds = Arc::new(BlockingFirstWriteStore {
+            inner: InMemoryCredentialStore::new(),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            set_returned: Arc::clone(&set_returned),
+        });
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+
+        let core_bg = Arc::clone(&core);
+        let handle = tokio::spawn(async move { core_bg.add_account(valid_icloud_request()).await });
+
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started.load(Ordering::SeqCst), "ImapPass write should have started");
+
+        // Abort while set(ImapPass) is blocked mid-execution, then let the blocking thread finish.
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.store(true, Ordering::SeqCst);
+
+        for _ in 0..100 {
+            if set_returned.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(set_returned.load(Ordering::SeqCst), "ImapPass write should have completed");
+
+        for _ in 0..100 {
+            if creds.inner.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            creds.inner.is_empty(),
+            "mid-write cancellation must leave zero orphaned keyring slots"
+        );
+        assert!(core.snapshot().await.expect("snap").accounts.is_empty());
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mid_commit_cancellation_preserves_credentials_for_committed_account() {
+        let root = std::env::temp_dir().join(format!("m41l-cancel-commit-{}", AccountId::new_v7()));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths.clone(),
+                creds.clone(),
+                Arc::new(StubImap::ok()),
+                Arc::new(StubSmtp::ok()),
+            )
+            .await
+            .expect("boot"),
+        );
+
+        // Hold an external SQLite write lock so insert_account_with_default_identity blocks in BEGIN IMMEDIATE.
+        let lock_conn = SyncConnection::open(paths.db_path()).expect("open lock conn");
+        lock_conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold external write lock");
+
+        let core_bg = Arc::clone(&core);
+        let handle = tokio::spawn(async move { core_bg.add_account(valid_icloud_request()).await });
+
+        // Wait until add_account has written keyring slots and acquired core.store to dispatch SQLite commit.
+        for _ in 0..100 {
+            if creds.len() == 2 && core.store.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(creds.len(), 2);
+        assert!(core.store.try_lock().is_err(), "commit task should hold store lock");
+
+        // Abort caller future while SQLite commit is in flight, then release the external SQLite lock.
+        handle.abort();
+        let _ = handle.await;
+        lock_conn.execute_batch("ROLLBACK;").expect("release lock");
+        drop(lock_conn);
+
+        // Wait for the uncancelled commit task to finish and release core.store.
+        let _guard = core.store.lock().await;
+        drop(_guard);
+
+        let snap = core.snapshot().await.expect("snap");
+        assert_eq!(snap.accounts.len(), 1, "SQLite commit should complete cleanly");
+        let acct_id = &snap.accounts[0].account_id;
+        assert_eq!(creds.len(), 2, "committed account must keep both keyring slots");
+        assert!(creds.get(acct_id, CredentialSlot::ImapPass).is_ok());
+        assert!(creds.get(acct_id, CredentialSlot::SmtpPass).is_ok());
 
         core.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);

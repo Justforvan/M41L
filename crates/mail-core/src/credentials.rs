@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use keyring_core::api::CredentialStoreApi;
 use zeroize::Zeroize;
 
 use crate::domain::AccountId;
@@ -121,7 +120,7 @@ pub trait CredentialStore: Send + Sync {
 
 /// Process-mutex-serialized Windows Credential Manager adapter (`keyring-core` + `windows-native-keyring-store`).
 pub struct WindowsCredentialStore {
-    store: Arc<windows_native_keyring_store::Store>,
+    store: Arc<keyring_core::CredentialStore>,
 }
 
 impl WindowsCredentialStore {
@@ -134,6 +133,11 @@ impl WindowsCredentialStore {
             }
         })?;
         Ok(Self { store })
+    }
+
+    #[cfg(test)]
+    fn with_store(store: Arc<keyring_core::CredentialStore>) -> Self {
+        Self { store }
     }
 
     fn build_entry(
@@ -423,5 +427,199 @@ mod tests {
             );
             assert!(!mapped.to_string().contains("secret"));
         }
+    }
+
+    #[test]
+    fn windows_store_set_get_delete_validate_no_entry_and_redact_errors() {
+        use std::any::Any;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use super::KEYRING_SERVICE_PREFIX;
+
+        struct FakeCred {
+            key: String,
+            entries: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+            fail_ops: Arc<AtomicBool>,
+        }
+
+        impl keyring_core::api::CredentialApi for FakeCred {
+            fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
+                if self.fail_ops.load(Ordering::SeqCst) {
+                    return Err(keyring_core::Error::PlatformFailure(Box::new(
+                        std::io::Error::other("raw-secret-failure"),
+                    )));
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(self.key.clone(), secret.to_vec());
+                Ok(())
+            }
+
+            fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+                if self.fail_ops.load(Ordering::SeqCst) {
+                    return Err(keyring_core::Error::NoStorageAccess(Box::new(
+                        std::io::Error::other("raw-secret-failure"),
+                    )));
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .get(&self.key)
+                    .cloned()
+                    .ok_or(keyring_core::Error::NoEntry)
+            }
+
+            fn delete_credential(&self) -> keyring_core::Result<()> {
+                if self.fail_ops.load(Ordering::SeqCst) {
+                    return Err(keyring_core::Error::PlatformFailure(Box::new(
+                        std::io::Error::other("raw-secret-failure"),
+                    )));
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .remove(&self.key)
+                    .map(|_| ())
+                    .ok_or(keyring_core::Error::NoEntry)
+            }
+
+            fn get_credential(&self) -> keyring_core::Result<Option<Arc<keyring_core::Credential>>> {
+                Ok(None)
+            }
+
+            fn get_specifiers(&self) -> Option<(String, String)> {
+                None
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        struct FakeStore {
+            entries: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+            fail_ops: Arc<AtomicBool>,
+        }
+
+        impl keyring_core::api::CredentialStoreApi for FakeStore {
+            fn vendor(&self) -> String {
+                String::from("test")
+            }
+
+            fn id(&self) -> String {
+                String::from("fake-win-cred")
+            }
+
+            fn build(
+                &self,
+                service: &str,
+                user: &str,
+                modifiers: Option<&HashMap<&str, &str>>,
+            ) -> keyring_core::Result<keyring_core::Entry> {
+                let target = modifiers
+                    .and_then(|m| m.get("target").copied())
+                    .expect("target modifier");
+                let persistence = modifiers
+                    .and_then(|m| m.get("persistence").copied())
+                    .expect("persistence modifier");
+                assert_eq!(service, KEYRING_SERVICE_PREFIX);
+                assert_eq!(persistence, "Local");
+                assert!(target.ends_with(user));
+                Ok(keyring_core::Entry::new_with_credential(Arc::new(FakeCred {
+                    key: target.to_owned(),
+                    entries: Arc::clone(&self.entries),
+                    fail_ops: Arc::clone(&self.fail_ops),
+                })))
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let fail_ops = Arc::new(AtomicBool::new(false));
+        let entries = Arc::new(Mutex::new(HashMap::new()));
+        let store = WindowsCredentialStore::with_store(Arc::new(FakeStore {
+            entries: Arc::clone(&entries),
+            fail_ops: Arc::clone(&fail_ops),
+        }));
+        let acct = AccountId::new_v7();
+
+        // Missing slot maps NoEntry -> MissingCredentials in get and Ok(()) in delete.
+        assert_eq!(
+            store.get(&acct, CredentialSlot::ImapPass).unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: acct.clone(),
+            }
+        );
+        store
+            .delete(&acct, CredentialSlot::ImapPass)
+            .expect("deleting unwritten slot is idempotent");
+
+        // Pre-write validation rejects invalid password before touching store.
+        assert_eq!(
+            store
+                .set(&acct, CredentialSlot::ImapPass, &SecretString::new("bad\r\n"))
+                .unwrap_err(),
+            CoreError::Validation("Password contains invalid control characters")
+        );
+        assert!(entries.lock().unwrap().is_empty());
+
+        // Round-trip set -> get -> delete -> idempotent delete.
+        store
+            .set(&acct, CredentialSlot::ImapPass, &SecretString::new("win-secret-1"))
+            .expect("set");
+        assert_eq!(
+            store
+                .get(&acct, CredentialSlot::ImapPass)
+                .expect("get")
+                .expose_secret(),
+            "win-secret-1"
+        );
+        store.delete(&acct, CredentialSlot::ImapPass).expect("delete");
+        store
+            .delete(&acct, CredentialSlot::ImapPass)
+            .expect("second delete is idempotent");
+        assert_eq!(
+            store.get(&acct, CredentialSlot::ImapPass).unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: acct.clone(),
+            }
+        );
+
+        // Underlying store failures propagate with redacted op + static reason.
+        fail_ops.store(true, Ordering::SeqCst);
+        let set_err = store
+            .set(&acct, CredentialSlot::SmtpPass, &SecretString::new("ok-pass"))
+            .unwrap_err();
+        assert_eq!(
+            set_err,
+            CoreError::Credentials {
+                op: "cred_set",
+                reason: "platform_failure",
+            }
+        );
+        assert!(!set_err.to_string().contains("raw-secret-failure"));
+
+        let get_err = store.get(&acct, CredentialSlot::SmtpPass).unwrap_err();
+        assert_eq!(
+            get_err,
+            CoreError::Credentials {
+                op: "cred_get",
+                reason: "no_storage_access",
+            }
+        );
+
+        let del_err = store.delete(&acct, CredentialSlot::SmtpPass).unwrap_err();
+        assert_eq!(
+            del_err,
+            CoreError::Credentials {
+                op: "cred_delete",
+                reason: "platform_failure",
+            }
+        );
     }
 }

@@ -169,6 +169,7 @@ pub struct AppState {
     surface: ActiveSurface,
     sign_in: SignInForm,
     error_banner: Option<String>,
+    snapshot_seq: u64,
     shutting_down: bool,
     window_width: f32,
 }
@@ -181,7 +182,7 @@ pub enum Message {
     ShutdownCompleted(window::Id, Result<(), String>),
     CoreControl(CoreEvent),
     CoreRefresh(RefreshSignal),
-    SnapshotLoaded(Result<AppSnapshot, String>),
+    SnapshotLoaded(u64, Result<AppSnapshot, String>),
     SelectPreset(ProviderKind),
     EmailChanged(String),
     PasswordChanged(SecretString),
@@ -217,6 +218,7 @@ impl AppState {
                 surface,
                 sign_in: SignInForm::new(),
                 error_banner: None,
+                snapshot_seq: 0,
                 shutting_down: false,
                 window_width: tokens::DEFAULT_WINDOW_WIDTH,
             },
@@ -275,8 +277,8 @@ impl AppState {
                 }
                 self.reload_snapshot_task()
             }
-            Message::SnapshotLoaded(Ok(snapshot)) => {
-                if self.shutting_down {
+            Message::SnapshotLoaded(seq, Ok(snapshot)) => {
+                if self.shutting_down || seq < self.snapshot_seq {
                     return Task::none();
                 }
                 let should_clear_banner = !snapshot.accounts.is_empty()
@@ -293,8 +295,8 @@ impl AppState {
                 }
                 Task::none()
             }
-            Message::SnapshotLoaded(Err(err)) => {
-                if self.shutting_down {
+            Message::SnapshotLoaded(seq, Err(err)) => {
+                if self.shutting_down || seq < self.snapshot_seq {
                     return Task::none();
                 }
                 tracing::error!(target: "mail_ui::snapshot", "snapshot_reload_failed={err}");
@@ -447,11 +449,13 @@ impl AppState {
         }
     }
 
-    fn reload_snapshot_task(&self) -> Task<Message> {
+    fn reload_snapshot_task(&mut self) -> Task<Message> {
+        self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
+        let seq = self.snapshot_seq;
         let core = Arc::clone(&self.core);
         Task::perform(
             async move { core.snapshot().await.map_err(|err| err.to_string()) },
-            Message::SnapshotLoaded,
+            move |res| Message::SnapshotLoaded(seq, res),
         )
     }
 
@@ -973,9 +977,11 @@ impl AppState {
         }
 
         let gutter_x = tokens::fluid_gutter_x(self.window_width);
-        let body = column![header, hairline_rule(), accounts_col]
-            .spacing(tokens::SPACE_6)
-            .width(Fill);
+        let mut body = column![header, hairline_rule()].spacing(tokens::SPACE_6);
+        if let Some(banner) = self.view_error_banner() {
+            body = body.push(banner);
+        }
+        let body = body.push(accounts_col).width(Fill);
 
         scrollable(
             container(body).width(Fill).padding(Padding {
@@ -1440,21 +1446,33 @@ mod tests {
         assert_eq!(state.surface, ActiveSurface::SignIn);
         assert!(state.view_error_banner().is_none());
 
-        let _ = state.update(Message::SnapshotLoaded(Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 1,
-            },
-            accounts: vec![dummy_account()],
-        })));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: None,
+                    updated_at_ms: 1,
+                },
+                accounts: vec![dummy_account()],
+            }),
+        ));
         assert_eq!(state.surface, ActiveSurface::MailboxList);
 
         let _ = state.update(Message::WindowResized(iced::Size::new(720.0, 540.0)));
         assert_eq!(state.window_width, 720.0);
 
-        let _ = state.update(Message::SnapshotLoaded(Err(String::from("io error"))));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Err(String::from("io error")),
+        ));
         assert_eq!(state.error_banner.as_deref(), Some("Storage read failed"));
+        assert!(state.view_error_banner().is_some());
+
+        // Preferences also renders the error banner without hiding storage errors.
+        let _ = state.update(Message::OpenPreferences);
+        assert_eq!(state.surface, ActiveSurface::Preferences);
+        drop(state.view());
         assert!(state.view_error_banner().is_some());
 
         std::fs::write(paths.tmp_dir().join("pending.tmp"), b"x").expect("write tmp");
@@ -1476,10 +1494,37 @@ mod tests {
         assert_eq!(state.update(Message::CloseRequested(win_id)).units(), 0);
         assert_eq!(
             state
-                .update(Message::SnapshotLoaded(Err(String::from("ignored"))))
+                .update(Message::SnapshotLoaded(
+                    state.snapshot_seq,
+                    Err(String::from("ignored")),
+                ))
                 .units(),
             0
         );
+
+        // Post-CloseRequested guards suppress ConnectSubmitted and AddAccountCompleted tasks/banner writes.
+        state.sign_in.connecting = false;
+        assert_eq!(state.update(Message::ConnectSubmitted).units(), 0);
+        assert!(!state.sign_in.connecting);
+
+        state.sign_in.connecting = true;
+        assert_eq!(
+            state
+                .update(Message::AddAccountCompleted(Ok(dummy_account())))
+                .units(),
+            0
+        );
+        assert!(!state.sign_in.connecting);
+
+        state.sign_in.connecting = true;
+        assert_eq!(
+            state
+                .update(Message::AddAccountCompleted(Err(String::from("ignored-err"))))
+                .units(),
+            0
+        );
+        assert!(!state.sign_in.connecting);
+        assert_eq!(state.error_banner.as_deref(), Some("Storage read failed"));
 
         let shutdown_msg = match drive_single_task(close_req_task).await {
             Action::Output(msg) => msg,
@@ -1542,6 +1587,13 @@ mod tests {
         assert_eq!(state.sign_in.imap_username, "alice");
         assert_eq!(state.sign_in.smtp_username, "alice@icloud.com");
 
+        // Start an earlier empty snapshot reload before Connect completes to test stale-snapshot rejection.
+        let stale_reload_task = state.update(Message::CoreControl(CoreEvent::SnapshotReady));
+        let stale_snap_msg = match drive_single_task(stale_reload_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded, got {other:?}"),
+        };
+
         // Submit Connect -> enters busy state; duplicate submit is ignored.
         let submit_task = state.update(Message::ConnectSubmitted);
         assert!(state.sign_in.connecting);
@@ -1565,6 +1617,11 @@ mod tests {
             state.active_account().expect("immediate active account").display_name,
             "M41"
         );
+
+        // Stale empty snapshot from before AddAccountCompleted must NOT overwrite accounts or bounce to SignIn.
+        let _ = state.update(stale_snap_msg);
+        assert_eq!(state.surface, ActiveSurface::MailboxList);
+        assert_eq!(state.snapshot.accounts.len(), 1);
 
         let snap_msg = match drive_single_task(reload_task).await {
             Action::Output(msg) => msg,
@@ -1633,30 +1690,39 @@ mod tests {
         assert!(core.snapshot().await.expect("snap").accounts.is_empty());
 
         // An empty SnapshotLoaded(Ok) arriving on SignIn must NOT wipe an active Sign In error banner.
-        let _ = state.update(Message::SnapshotLoaded(Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 2,
-            },
-            accounts: Vec::new(),
-        })));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: None,
+                    updated_at_ms: 2,
+                },
+                accounts: Vec::new(),
+            }),
+        ));
         assert_eq!(
             state.error_banner.as_deref(),
             Some("Auth rejected: imap.mail.me.com:993")
         );
 
         // Storage read failure banner on SignIn IS cleared once SnapshotLoaded(Ok) succeeds.
-        let _ = state.update(Message::SnapshotLoaded(Err(String::from("read fail"))));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Err(String::from("read fail")),
+        ));
         assert_eq!(state.error_banner.as_deref(), Some("Storage read failed"));
-        let _ = state.update(Message::SnapshotLoaded(Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 3,
-            },
-            accounts: Vec::new(),
-        })));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: None,
+                    updated_at_ms: 3,
+                },
+                accounts: Vec::new(),
+            }),
+        ));
         assert_eq!(state.error_banner, None);
 
         core.shutdown().await.expect("shutdown");
@@ -1741,55 +1807,67 @@ mod tests {
         assert_eq!(state.surface, ActiveSurface::Preferences);
 
         // SnapshotLoaded(Ok) with non-empty accounts preserves ActiveSurface::Preferences.
-        let _ = state.update(Message::SnapshotLoaded(Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: Some(acct2.account_id.clone()),
-                updated_at_ms: 10,
-            },
-            accounts: vec![acct1.clone(), acct2.clone()],
-        })));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: Some(acct2.account_id.clone()),
+                    updated_at_ms: 10,
+                },
+                accounts: vec![acct1.clone(), acct2.clone()],
+            }),
+        ));
         assert_eq!(state.surface, ActiveSurface::Preferences);
         assert_eq!(
             state.active_account().expect("2nd account").account_id,
             acct2.account_id
         );
 
-        let _ = state.update(Message::SnapshotLoaded(Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 11,
-            },
-            accounts: vec![acct1.clone(), acct2.clone()],
-        })));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: None,
+                    updated_at_ms: 11,
+                },
+                accounts: vec![acct1.clone(), acct2.clone()],
+            }),
+        ));
         assert_eq!(
             state.active_account().expect("fallback to 1st").account_id,
             acct1.account_id
         );
 
-        let _ = state.update(Message::SnapshotLoaded(Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: Some(AccountId::new_v7()),
-                updated_at_ms: 12,
-            },
-            accounts: vec![acct1.clone(), acct2],
-        })));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: Some(AccountId::new_v7()),
+                    updated_at_ms: 12,
+                },
+                accounts: vec![acct1.clone(), acct2],
+            }),
+        ));
         assert_eq!(
             state.active_account().expect("unknown default falls back to 1st").account_id,
             acct1.account_id
         );
 
         // SnapshotLoaded(Ok) with empty accounts switches from Preferences back to SignIn.
-        let _ = state.update(Message::SnapshotLoaded(Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 13,
-            },
-            accounts: Vec::new(),
-        })));
+        let _ = state.update(Message::SnapshotLoaded(
+            state.snapshot_seq,
+            Ok(AppSnapshot {
+                settings: AppSettings {
+                    global_notifications_enabled: true,
+                    default_account_id: None,
+                    updated_at_ms: 13,
+                },
+                accounts: Vec::new(),
+            }),
+        ));
         assert_eq!(state.surface, ActiveSurface::SignIn);
 
         core.shutdown().await.expect("shutdown");
@@ -1811,7 +1889,7 @@ mod tests {
             Action::Output(msg) => msg,
             other => panic!("expected SnapshotLoaded output, got {other:?}"),
         };
-        assert!(matches!(loaded_msg, Message::SnapshotLoaded(Ok(_))));
+        assert!(matches!(loaded_msg, Message::SnapshotLoaded(_, Ok(_))));
         let _ = state.update(loaded_msg);
 
         core.notify_refresh(RefreshSignal::SnapshotChanged);
@@ -1822,7 +1900,7 @@ mod tests {
             Action::Output(msg) => msg,
             other => panic!("expected SnapshotLoaded output, got {other:?}"),
         };
-        assert!(matches!(refresh_loaded, Message::SnapshotLoaded(Ok(_))));
+        assert!(matches!(refresh_loaded, Message::SnapshotLoaded(_, Ok(_))));
 
         for _ in 0..80 {
             core.notify_refresh(RefreshSignal::SnapshotChanged);
@@ -1834,7 +1912,7 @@ mod tests {
             Action::Output(msg) => msg,
             other => panic!("expected SnapshotLoaded output, got {other:?}"),
         };
-        assert!(matches!(lagged_loaded, Message::SnapshotLoaded(Ok(_))));
+        assert!(matches!(lagged_loaded, Message::SnapshotLoaded(_, Ok(_))));
 
         drop(event_stream);
         core.shutdown().await.expect("shutdown");
