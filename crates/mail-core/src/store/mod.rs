@@ -884,7 +884,7 @@ fn load_account_summary_inner(
     let mut ident_stmt = conn.prepare(
         "SELECT identity_id, account_id, display_name, email_address, is_default \
          FROM sender_identities WHERE account_id = ?1 \
-         ORDER BY is_default DESC, created_at_ms ASC",
+         ORDER BY is_default DESC, created_at_ms ASC, identity_id ASC",
     )?;
     let identities = ident_stmt
         .query_map(rusqlite::params![account_id.as_str()], decode_sender_identity_row)?
@@ -931,7 +931,7 @@ fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
 
     let mut ident_stmt = conn.prepare(
         "SELECT identity_id, account_id, display_name, email_address, is_default \
-         FROM sender_identities ORDER BY account_id ASC, is_default DESC, created_at_ms ASC",
+         FROM sender_identities ORDER BY account_id ASC, is_default DESC, created_at_ms ASC, identity_id ASC",
     )?;
     let identities = ident_stmt
         .query_map([], decode_sender_identity_row)?
@@ -1859,6 +1859,47 @@ mod tests {
                 .expect("seed account");
         }
 
+        // Unknown account_id rejected across all preference mutations before touching sender_identities.
+        let unknown_acct = AccountId::new_v7();
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &unknown_acct,
+                    AccountPreferenceUpdate::AddSenderIdentity {
+                        display_name: String::from("Ghost"),
+                        email_address: String::from("ghost@custom.example"),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &unknown_acct,
+                    AccountPreferenceUpdate::SetDefaultSenderIdentity {
+                        identity_id: ident_a1.clone(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+        assert_eq!(
+            store
+                .apply_account_preference_update(
+                    &unknown_acct,
+                    AccountPreferenceUpdate::DeleteSenderIdentity {
+                        identity_id: ident_a1.clone(),
+                        promote_default_to: None,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            CoreError::Validation("Account not found")
+        );
+
         // Cannot delete sole sender identity.
         assert_eq!(
             store
@@ -2120,7 +2161,52 @@ mod tests {
             )
             .await
             .expect("add fourth");
-        let ident_a4 = with_fourth.sender_identities[2].identity_id.clone();
+        let ident_a4 = with_fourth
+            .sender_identities
+            .iter()
+            .find(|id| id.email_address == "sales@custom.example")
+            .expect("sales identity")
+            .identity_id
+            .clone();
+
+        // Force identical created_at_ms on non-default siblings to verify deterministic identity_id ASC tie-breaking.
+        {
+            let conn = SyncConnection::open(paths.db_path()).expect("open db for tie test");
+            conn.execute(
+                "UPDATE sender_identities SET created_at_ms = 5000 WHERE identity_id IN (?1, ?2)",
+                rusqlite::params![ident_a3.as_str(), ident_a4.as_str()],
+            )
+            .expect("set tied created_at_ms");
+        }
+        let mut expected_siblings = vec![ident_a3.clone(), ident_a4.clone()];
+        expected_siblings.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let expected_order = vec![
+            ident_a1.clone(),
+            expected_siblings[0].clone(),
+            expected_siblings[1].clone(),
+        ];
+        let summary_tied = store
+            .load_account_summary(&acct_a)
+            .await
+            .expect("load tied summary")
+            .expect("acct_a summary");
+        let summary_ids: Vec<_> = summary_tied
+            .sender_identities
+            .iter()
+            .map(|id| id.identity_id.clone())
+            .collect();
+        assert_eq!(summary_ids, expected_order);
+        let snap_tied = store.load_snapshot().await.expect("load tied snapshot");
+        let snap_ids: Vec<_> = snap_tied
+            .accounts
+            .iter()
+            .find(|a| a.account_id == acct_a)
+            .expect("acct_a in snap")
+            .sender_identities
+            .iter()
+            .map(|id| id.identity_id.clone())
+            .collect();
+        assert_eq!(snap_ids, expected_order);
 
         // Non-default delete rejects self-promotion and cross-account promotion.
         assert_eq!(

@@ -2617,6 +2617,118 @@ mod tests {
         assert!(!state.sign_in.connecting);
         assert_eq!(state.error_banner.as_deref(), Some("Storage read failed"));
 
+        // Post-CloseRequested guards suppress Preferences, Edit, Test, and Identity handlers.
+        let existing_acct = state.snapshot.accounts[0].account_id.clone();
+        let existing_ident = mail_core::domain::SenderIdentityId::new_v7();
+        let surface_before = state.surface;
+        assert_eq!(state.update(Message::OpenAddAccount).units(), 0);
+        assert_eq!(
+            state
+                .update(Message::OpenEditAccount(existing_acct.clone()))
+                .units(),
+            0
+        );
+        assert_eq!(state.surface, surface_before);
+
+        assert_eq!(
+            state
+                .update(Message::TestAccountConnection(existing_acct.clone()))
+                .units(),
+            0
+        );
+        assert!(state.testing_accounts.is_empty());
+        assert_eq!(
+            state
+                .update(Message::AddIdentitySubmitted(existing_acct.clone()))
+                .units(),
+            0
+        );
+        assert_eq!(
+            state
+                .update(Message::SetDefaultIdentity(
+                    existing_acct.clone(),
+                    existing_ident.clone(),
+                ))
+                .units(),
+            0
+        );
+        assert_eq!(
+            state
+                .update(Message::DeleteIdentity(
+                    existing_acct.clone(),
+                    existing_ident,
+                ))
+                .units(),
+            0
+        );
+
+        state.sign_in.connecting = true;
+        assert_eq!(
+            state
+                .update(Message::UpdateAccountCompleted(cur_seq, Ok(dummy_account())))
+                .units(),
+            0
+        );
+        assert!(!state.sign_in.connecting);
+
+        state.sign_in.connecting = true;
+        assert_eq!(
+            state
+                .update(Message::UpdateAccountCompleted(
+                    cur_seq,
+                    Err(String::from("ignored-edit-err")),
+                ))
+                .units(),
+            0
+        );
+        assert!(!state.sign_in.connecting);
+        assert_eq!(state.error_banner.as_deref(), Some("Storage read failed"));
+
+        let test_seq = state.next_test_seq(&existing_acct);
+        state
+            .testing_accounts
+            .insert(existing_acct.clone(), test_seq);
+        assert_eq!(
+            state
+                .update(Message::TestAccountConnectionCompleted(
+                    existing_acct.clone(),
+                    test_seq,
+                    Ok(()),
+                ))
+                .units(),
+            0
+        );
+        assert!(!state.testing_accounts.contains_key(&existing_acct));
+        assert!(state.account_statuses.get(&existing_acct).is_none());
+
+        state.identity_drafts.entry(existing_acct.clone()).or_default().busy = true;
+        assert_eq!(
+            state
+                .update(Message::AccountPreferenceUpdated(
+                    existing_acct.clone(),
+                    true,
+                    Ok(dummy_account()),
+                ))
+                .units(),
+            0
+        );
+        assert!(!state.identity_drafts.get(&existing_acct).expect("draft").busy);
+
+        state.identity_drafts.entry(existing_acct.clone()).or_default().busy = true;
+        assert_eq!(
+            state
+                .update(Message::AccountPreferenceUpdated(
+                    existing_acct.clone(),
+                    false,
+                    Err(String::from("ignored-pref-err")),
+                ))
+                .units(),
+            0
+        );
+        let shut_draft = state.identity_drafts.get(&existing_acct).expect("draft");
+        assert!(!shut_draft.busy);
+        assert!(shut_draft.error.is_none());
+
         let shutdown_msg = match drive_single_task(close_req_task).await {
             Action::Output(msg) => msg,
             other => panic!("expected ShutdownCompleted output, got {other:?}"),
@@ -3208,8 +3320,24 @@ mod tests {
         );
         assert_eq!(state.sign_in.display_name, "Personal Edited");
 
-        // Blank-password Save succeeds, returns to Preferences, updates account, preserves sender_identities.
+        // Blank-password Save with missing keyring slot formats Rule 4 "Missing credentials" without UUID.
         smtp_stub.set(Ok(()));
+        creds
+            .delete(&acct1_id, CredentialSlot::SmtpPass)
+            .expect("delete smtp_pass for edit error check");
+        let missing_edit_task = state.update(Message::ConnectSubmitted);
+        let missing_edit_done = match drive_single_task(missing_edit_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected UpdateAccountCompleted, got {other:?}"),
+        };
+        let _ = state.update(missing_edit_done);
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        assert_eq!(state.error_banner.as_deref(), Some("Missing credentials"));
+        creds
+            .set(&acct1_id, CredentialSlot::SmtpPass, &SecretString::new("app-pass-1"))
+            .expect("restore smtp_pass");
+
+        // Blank-password Save succeeds, returns to Preferences, updates account, preserves sender_identities.
         let save_task = state.update(Message::ConnectSubmitted);
         let save_done = match drive_single_task(save_task).await {
             Action::Output(msg) => msg,
@@ -3311,7 +3439,17 @@ mod tests {
         let _ = state.update(Message::WindowResized(iced::Size::new(1040.0, 720.0)));
         drop(state.view());
 
-        // Switch default identity offline -> support becomes default.
+        // Populate unsaved draft inputs; SetDefaultIdentity and DeleteIdentity must preserve them.
+        let _ = state.update(Message::IdentityDraftNameChanged(
+            acct1_id.clone(),
+            String::from("Draft Keep"),
+        ));
+        let _ = state.update(Message::IdentityDraftEmailChanged(
+            acct1_id.clone(),
+            String::from("draft@m41domain.example"),
+        ));
+
+        // Switch default identity offline -> support becomes default while draft stays intact.
         let set_def_task = state.update(Message::SetDefaultIdentity(
             acct1_id.clone(),
             support_ident_id.clone(),
@@ -3326,6 +3464,9 @@ mod tests {
             other => panic!("expected SnapshotLoaded, got {other:?}"),
         };
         let _ = state.update(snap5);
+        let draft_after_default = state.identity_drafts.get(&acct1_id).expect("draft");
+        assert_eq!(draft_after_default.display_name, "Draft Keep");
+        assert_eq!(draft_after_default.email_address, "draft@m41domain.example");
         let acct1_switched = state
             .snapshot
             .accounts
@@ -3335,7 +3476,7 @@ mod tests {
         assert_eq!(acct1_switched.sender_identities[0].identity_id, support_ident_id);
         assert!(acct1_switched.sender_identities[0].is_default);
 
-        // Delete now-non-default original identity offline.
+        // Delete now-non-default original identity offline while draft still stays intact.
         let del_ident_task = state.update(Message::DeleteIdentity(
             acct1_id.clone(),
             orig_ident_id,
@@ -3350,6 +3491,9 @@ mod tests {
             other => panic!("expected SnapshotLoaded, got {other:?}"),
         };
         let _ = state.update(snap6);
+        let draft_after_del = state.identity_drafts.get(&acct1_id).expect("draft");
+        assert_eq!(draft_after_del.display_name, "Draft Keep");
+        assert_eq!(draft_after_del.email_address, "draft@m41domain.example");
         let acct1_final = state
             .snapshot
             .accounts
@@ -3491,9 +3635,25 @@ mod tests {
         );
         assert!(state.account_statuses.get(&acct_id).is_none());
 
-        // 4) Stale UpdateAccountCompleted ignored after form reset (OpenEditAccount -> CancelSignIn).
+        // 4) Stale UpdateAccountCompleted (both Ok and Err) ignored after form reset.
         let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
         let old_edit_seq = state.sign_in_seq;
+        let _ = state.update(Message::CancelSignIn);
+        let _ = state.update(Message::OpenAddAccount);
+        let active_add_seq = state.sign_in_seq;
+        let count_before = state.snapshot.accounts.len();
+        assert_eq!(
+            state
+                .update(Message::UpdateAccountCompleted(
+                    old_edit_seq,
+                    Ok(dummy_account()),
+                ))
+                .units(),
+            0
+        );
+        assert_eq!(state.surface, ActiveSurface::SignIn);
+        assert_eq!(state.sign_in_seq, active_add_seq);
+        assert_eq!(state.snapshot.accounts.len(), count_before);
         let _ = state.update(Message::CancelSignIn);
         assert_eq!(
             state
@@ -3636,6 +3796,48 @@ mod tests {
                 .expose_secret(),
             "replaced-secret-pw"
         );
+
+        // 1b) Non-iCloud Edit prefill (Fastmail) preserves provider/server fields and mirrors
+        //     EmailChanged into both imap_username and smtp_username when usernames start equal.
+        let _ = state.update(Message::OpenEditAccount(acct2_id.clone()));
+        assert_eq!(state.sign_in.provider, ProviderKind::Fastmail);
+        assert_eq!(state.sign_in.imap_host, "imap.fastmail.com");
+        assert_eq!(state.sign_in.imap_port, "993");
+        assert_eq!(state.sign_in.imap_tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(state.sign_in.smtp_host, "smtp.fastmail.com");
+        assert_eq!(state.sign_in.smtp_port, "465");
+        assert_eq!(state.sign_in.smtp_tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(state.sign_in.imap_username, "work@fastmail.fm");
+        assert_eq!(state.sign_in.smtp_username, "work@fastmail.fm");
+        let _ = state.update(Message::EmailChanged(String::from("work2@fastmail.fm")));
+        assert_eq!(state.sign_in.imap_username, "work2@fastmail.fm");
+        assert_eq!(state.sign_in.smtp_username, "work2@fastmail.fm");
+        let save_fast_task = state.update(Message::ConnectSubmitted);
+        let save_fast_msg = match drive_single_task(save_fast_task).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected UpdateAccountCompleted, got {other:?}"),
+        };
+        let reload_fast = state.update(save_fast_msg);
+        let snap_fast = match drive_single_task(reload_fast).await {
+            Action::Output(msg) => msg,
+            other => panic!("expected SnapshotLoaded, got {other:?}"),
+        };
+        let _ = state.update(snap_fast);
+        let fast_edited = state
+            .snapshot
+            .accounts
+            .iter()
+            .find(|a| a.account_id == acct2_id)
+            .expect("edited acct2");
+        assert_eq!(fast_edited.provider_kind, ProviderKind::Fastmail);
+        assert_eq!(fast_edited.imap_host, "imap.fastmail.com");
+        assert_eq!(fast_edited.imap_port, 993);
+        assert_eq!(fast_edited.imap_tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(fast_edited.smtp_host, "smtp.fastmail.com");
+        assert_eq!(fast_edited.smtp_port, 465);
+        assert_eq!(fast_edited.smtp_tls_mode, TlsMode::ImplicitTls);
+        assert_eq!(fast_edited.imap_username, "work2@fastmail.fm");
+        assert_eq!(fast_edited.smtp_username, "work2@fastmail.fm");
 
         // 2) draft.busy dedupe and AccountPreferenceUpdated(_, _, Err(_)) recovery.
         let _ = state.update(Message::ToggleIdentities(acct1_id.clone()));
