@@ -4,7 +4,7 @@
 
 use iced::font::{Family, Weight};
 use iced::theme::Palette;
-use iced::{Color, Font, Shadow, Theme, Vector, color};
+use iced::{Color, Font, Pixels, Shadow, Theme, Vector, color};
 
 /// Embedded `Plus Jakarta Sans` Regular (`400`) font bytes (`SIL OFL-1.1`).
 pub const FONT_PLUS_JAKARTA_REGULAR: &[u8] =
@@ -83,63 +83,63 @@ pub const LAYER_3_SHADOW: Shadow = Shadow {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TypeScale {
     pub size: f32,
-    pub line_height: f32,
+    pub line_height: Pixels,
     pub font: Font,
 }
 
 pub const DISPLAY_LG: TypeScale = TypeScale {
     size: 36.0,
-    line_height: 44.0,
+    line_height: Pixels(44.0),
     font: FONT_SANS_SEMI_BOLD,
 };
 pub const HEADLINE_LG: TypeScale = TypeScale {
     size: 28.0,
-    line_height: 36.0,
+    line_height: Pixels(36.0),
     font: FONT_SANS_SEMI_BOLD,
 };
 pub const HEADLINE_MD: TypeScale = TypeScale {
     size: 22.0,
-    line_height: 30.0,
+    line_height: Pixels(30.0),
     font: FONT_SANS_SEMI_BOLD,
 };
 pub const HEADLINE_SM: TypeScale = TypeScale {
     size: 18.0,
-    line_height: 26.0,
+    line_height: Pixels(26.0),
     font: FONT_SANS_SEMI_BOLD,
 };
 pub const BODY_LG: TypeScale = TypeScale {
     size: 16.0,
-    line_height: 26.0,
+    line_height: Pixels(26.0),
     font: FONT_SANS_REGULAR,
 };
 pub const BODY_MD: TypeScale = TypeScale {
     size: 14.0,
-    line_height: 22.0,
+    line_height: Pixels(22.0),
     font: FONT_SANS_REGULAR,
 };
 pub const BODY_SM: TypeScale = TypeScale {
     size: 13.0,
-    line_height: 19.0,
+    line_height: Pixels(19.0),
     font: FONT_SANS_REGULAR,
 };
 pub const LABEL_LG: TypeScale = TypeScale {
     size: 14.0,
-    line_height: 20.0,
+    line_height: Pixels(20.0),
     font: FONT_SANS_MEDIUM,
 };
 pub const LABEL_MD: TypeScale = TypeScale {
     size: 12.0,
-    line_height: 16.0,
+    line_height: Pixels(16.0),
     font: FONT_SANS_MEDIUM,
 };
 pub const LABEL_SM: TypeScale = TypeScale {
     size: 11.0,
-    line_height: 14.0,
+    line_height: Pixels(14.0),
     font: FONT_SANS_SEMI_BOLD,
 };
 pub const MONO_SM: TypeScale = TypeScale {
     size: 13.0,
-    line_height: 20.0,
+    line_height: Pixels(20.0),
     font: FONT_MONO,
 };
 
@@ -291,5 +291,38 @@ mod tests {
         assert_eq!(icon_button_size(640.0), MIN_TAP_TARGET);
         assert_eq!(icon_button_size(720.0), MIN_TAP_TARGET);
         assert_eq!(icon_button_size(721.0), ICON_BUTTON_SIZE);
+    }
+
+    #[test]
+    fn type_scale_line_heights_are_absolute_pixels() {
+        use iced::widget::text::LineHeight;
+
+        let scales = [
+            ("DISPLAY_LG", DISPLAY_LG, 36.0, 44.0),
+            ("HEADLINE_LG", HEADLINE_LG, 28.0, 36.0),
+            ("HEADLINE_MD", HEADLINE_MD, 22.0, 30.0),
+            ("HEADLINE_SM", HEADLINE_SM, 18.0, 26.0),
+            ("BODY_LG", BODY_LG, 16.0, 26.0),
+            ("BODY_MD", BODY_MD, 14.0, 22.0),
+            ("BODY_SM", BODY_SM, 13.0, 19.0),
+            ("LABEL_LG", LABEL_LG, 14.0, 20.0),
+            ("LABEL_MD", LABEL_MD, 12.0, 16.0),
+            ("LABEL_SM", LABEL_SM, 11.0, 14.0),
+            ("MONO_SM", MONO_SM, 13.0, 20.0),
+        ];
+
+        for (name, scale, expected_size, expected_px) in scales {
+            assert_eq!(scale.size, expected_size, "{name} font size mismatch");
+            assert_eq!(
+                LineHeight::from(scale.line_height),
+                LineHeight::Absolute(Pixels(expected_px)),
+                "{name} must convert to LineHeight::Absolute(Pixels({expected_px}))"
+            );
+            let ratio = expected_px / scale.size;
+            assert!(
+                (1.0..2.0).contains(&ratio),
+                "{name} line-height ratio {ratio} out of sane range [1.0, 2.0)"
+            );
+        }
     }
 }
