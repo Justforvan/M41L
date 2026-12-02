@@ -139,3 +139,41 @@ fn main() -> iced::Result {
     }
     app_res
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use iced::Executor;
+
+    use super::{BOOT_RUNTIME, SharedTokioExecutor};
+
+    #[test]
+    fn shared_tokio_executor_reuses_boot_runtime_and_runs_tasks() {
+        // Before BOOT_RUNTIME is initialized, SharedTokioExecutor::new() creates a working fallback runtime.
+        assert!(BOOT_RUNTIME.get().is_none());
+        let fallback = SharedTokioExecutor::new().expect("fallback executor");
+        assert_eq!(fallback.block_on(async { 7u32 }), 7);
+
+        // Once BOOT_RUNTIME is initialized, SharedTokioExecutor::new() reuses that exact Arc<Runtime>.
+        let boot_rt = Arc::new(tokio::runtime::Runtime::new().expect("boot runtime"));
+        assert!(!Arc::ptr_eq(&fallback.0, &boot_rt));
+        BOOT_RUNTIME
+            .set(Arc::clone(&boot_rt))
+            .expect("initialize BOOT_RUNTIME");
+
+        let reused = SharedTokioExecutor::new().expect("reused executor");
+        assert!(Arc::ptr_eq(&reused.0, &boot_rt));
+
+        assert!(reused.enter(|| tokio::runtime::Handle::try_current().is_ok()));
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        reused.spawn(async move {
+            let _ = tx.send(42u32);
+        });
+        assert_eq!(
+            reused.block_on(async { rx.await.expect("spawned task result") }),
+            42
+        );
+    }
+}

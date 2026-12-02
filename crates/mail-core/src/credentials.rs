@@ -625,4 +625,103 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn windows_credential_store_uuidv7_round_trip_and_multibyte_1000_utf16_limit() {
+        struct CredCleanupGuard<'a> {
+            store: &'a WindowsCredentialStore,
+            account_id: AccountId,
+        }
+
+        impl Drop for CredCleanupGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.store.delete(&self.account_id, CredentialSlot::ImapPass);
+                let _ = self.store.delete(&self.account_id, CredentialSlot::SmtpPass);
+            }
+        }
+
+        let store = WindowsCredentialStore::new().expect("init real windows credential store");
+        let acct = AccountId::new_v7();
+        let _cleanup = CredCleanupGuard {
+            store: &store,
+            account_id: acct.clone(),
+        };
+
+        // Missing slots return MissingCredentials.
+        assert_eq!(
+            store.get(&acct, CredentialSlot::ImapPass).unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: acct.clone(),
+            }
+        );
+        assert_eq!(
+            store.get(&acct, CredentialSlot::SmtpPass).unwrap_err(),
+            CoreError::MissingCredentials {
+                account_id: acct.clone(),
+            }
+        );
+
+        // ASCII round-trip on ImapPass.
+        let ascii_secret = SecretString::new("m41-real-credman-ascii-pass-!@#");
+        store
+            .set(&acct, CredentialSlot::ImapPass, &ascii_secret)
+            .expect("set ascii imap_pass");
+        assert_eq!(
+            store
+                .get(&acct, CredentialSlot::ImapPass)
+                .expect("get ascii imap_pass")
+                .expose_secret(),
+            ascii_secret.expose_secret()
+        );
+
+        // Exact 1,000-UTF-16-unit multi-byte secret (surrogate pairs + BMP CJK) round-trips on SmtpPass.
+        let multibyte_1000_raw = format!("{}{}", "🔐".repeat(250), "한".repeat(500));
+        assert_eq!(
+            multibyte_1000_raw.encode_utf16().count(),
+            MAX_PASSWORD_UTF16_UNITS
+        );
+        let multibyte_1000 = SecretString::new(multibyte_1000_raw.clone());
+        store
+            .set(&acct, CredentialSlot::SmtpPass, &multibyte_1000)
+            .expect("set 1000-utf16 multibyte smtp_pass");
+        assert_eq!(
+            store
+                .get(&acct, CredentialSlot::SmtpPass)
+                .expect("get 1000-utf16 multibyte smtp_pass")
+                .expose_secret(),
+            multibyte_1000_raw
+        );
+
+        // 1,001-UTF-16-unit secret is rejected by validation without overwriting the stored secret.
+        let over_limit = SecretString::new(format!("{multibyte_1000_raw}a"));
+        assert_eq!(
+            over_limit.expose_secret().encode_utf16().count(),
+            MAX_PASSWORD_UTF16_UNITS + 1
+        );
+        assert_eq!(
+            store
+                .set(&acct, CredentialSlot::SmtpPass, &over_limit)
+                .unwrap_err(),
+            CoreError::Validation("Password exceeds 1000 UTF-16 code units")
+        );
+        assert_eq!(
+            store
+                .get(&acct, CredentialSlot::SmtpPass)
+                .expect("existing smtp_pass must remain intact after rejected write")
+                .expose_secret(),
+            multibyte_1000_raw
+        );
+
+        // Delete clears both slots and is idempotent.
+        for slot in [CredentialSlot::ImapPass, CredentialSlot::SmtpPass] {
+            store.delete(&acct, slot).expect("delete slot");
+            store.delete(&acct, slot).expect("idempotent second delete");
+            assert_eq!(
+                store.get(&acct, slot).unwrap_err(),
+                CoreError::MissingCredentials {
+                    account_id: acct.clone(),
+                }
+            );
+        }
+    }
 }

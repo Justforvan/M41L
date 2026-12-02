@@ -634,3 +634,21 @@ fn purge_account_blobs_records_skipped_locked_for_locked_nested_dirs_and_purges_
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resolve_default_returns_absolute_m41_mail_layout() {
+    let paths = AppPaths::resolve_default().expect("resolve default app paths");
+    let root = paths.root();
+    assert!(
+        root.is_absolute(),
+        "resolved root must be absolute: {}",
+        root.display()
+    );
+    assert_eq!(root.file_name().and_then(|n| n.to_str()), Some("m41-mail"));
+    assert_eq!(paths.db_path(), root.join("m41.db"));
+    assert_eq!(paths.blobs_dir(), root.join("blobs"));
+    assert_eq!(paths.draft_blobs_dir(), root.join("draft_blobs"));
+    assert_eq!(paths.outbox_blobs_dir(), root.join("outbox_blobs"));
+    assert_eq!(paths.tmp_dir(), root.join("tmp"));
+    assert_eq!(paths.logs_dir(), root.join("logs"));
+}

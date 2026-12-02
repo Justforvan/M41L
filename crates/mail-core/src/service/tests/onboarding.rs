@@ -11,7 +11,7 @@ use crate::credentials::{
 };
 use crate::domain::{AccountId, AddAccountRequest, EnvelopeFromMode, ProviderKind, TlsMode};
 use crate::error::{CoreError, StorageErrorKind};
-use crate::service::{CoreHandle, RefreshSignal};
+use crate::service::{CoreEvent, CoreHandle, RefreshSignal};
 use crate::storage_paths::AppPaths;
 
 #[tokio::test]
@@ -813,4 +813,36 @@ async fn add_account_shutdown_serialization_and_rollback_before_shutdown_returns
         }
     );
     let _ = std::fs::remove_dir_all(&root_c);
+}
+
+#[tokio::test]
+async fn core_handle_boot_initializes_real_ports_and_shuts_down_cleanly() {
+    struct TempDirCleanup(std::path::PathBuf);
+
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("m41l-real-boot-{}", AccountId::new_v7()));
+    let _cleanup = TempDirCleanup(root.clone());
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+
+    let core = CoreHandle::boot(paths.clone())
+        .await
+        .expect("boot core with real ports");
+    assert_eq!(core.paths(), &paths);
+
+    let mut control_rx = core
+        .take_control_receiver()
+        .await
+        .expect("control receiver available");
+    assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
+
+    let snap = core.snapshot().await.expect("initial snapshot");
+    assert!(snap.accounts.is_empty());
+
+    core.shutdown().await.expect("shutdown real core");
+    drop(core);
 }
