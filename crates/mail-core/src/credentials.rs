@@ -216,12 +216,14 @@ fn map_keyring_error(op: &'static str, err: &keyring_core::Error) -> CoreError {
 }
 
 /// Isolated in-memory `CredentialStore` adapter for unit and integration tests (never touches Windows CredMan).
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct InMemoryCredentialStore {
     entries: Mutex<HashMap<String, SecretString>>,
     fail_on_set: Mutex<Option<CredentialSlot>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryCredentialStore {
     /// Creates an empty in-memory credential store.
     pub fn new() -> Self {
@@ -246,6 +248,7 @@ impl InMemoryCredentialStore {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl CredentialStore for InMemoryCredentialStore {
     fn set(
         &self,
