@@ -384,6 +384,7 @@ impl CoreHandle {
         let creds_for_commit = Arc::clone(&self.credentials);
         let control_tx = self.control_tx.clone();
         let refresh_tx = self.refresh_tx.clone();
+        let sync_supervisor = Arc::clone(&self.sync_supervisor);
         let provider_kind = req.provider_kind;
         let commit_task = tokio::spawn(async move {
             let db_result = match store_guard.as_ref() {
@@ -403,6 +404,7 @@ impl CoreHandle {
                         provider = provider_kind.as_db_str(),
                         "account_updated"
                     );
+                    sync_supervisor.reload_account(&account_id, true).await;
                     let _ = control_tx.send(CoreEvent::AccountUpdated(account_id));
                     let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
                     drop(edit_guard);
@@ -461,6 +463,14 @@ impl CoreHandle {
         let acct_id = account_id.clone();
         let control_tx = self.control_tx.clone();
         let refresh_tx = self.refresh_tx.clone();
+        let sync_supervisor = Arc::clone(&self.sync_supervisor);
+        let reload_behavior = match &update {
+            AccountPreferenceUpdate::SetSyncInterval { sync_interval } => {
+                Some(*sync_interval != crate::domain::SyncInterval::Manual)
+            }
+            AccountPreferenceUpdate::SetFolderMapping { .. } => Some(true),
+            _ => None,
+        };
         let commit_task = tokio::spawn(async move {
             let _edit_guard = edit_guard;
             let db_result = match store_guard.as_ref() {
@@ -478,6 +488,9 @@ impl CoreHandle {
                 account_id = %acct_id,
                 "account_preferences_updated"
             );
+            if let Some(sync_now) = reload_behavior {
+                sync_supervisor.reload_account(&acct_id, sync_now).await;
+            }
             let _ = control_tx.send(CoreEvent::AccountUpdated(acct_id));
             let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
             Ok(summary)
@@ -550,6 +563,7 @@ impl CoreHandle {
         let credentials = Arc::clone(&self.credentials);
         let paths = self.paths.clone();
         let removal_hook = Arc::clone(&self.removal_hook);
+        let sync_supervisor = Arc::clone(&self.sync_supervisor);
         let control_tx = self.control_tx.clone();
         let refresh_tx = self.refresh_tx.clone();
 
@@ -559,6 +573,7 @@ impl CoreHandle {
             let _edit_guard = edit_guard;
 
             // Step 1: Fence is active; cancel/join workers and drop pooled transports.
+            sync_supervisor.stop_and_join_account(&acct_id).await;
             removal_hook.stop_and_drop_account(&acct_id).await;
 
             // Step 2: Atomic SQLite DELETE FROM accounts (`ON DELETE CASCADE`) + default reassignment.
@@ -576,6 +591,7 @@ impl CoreHandle {
             };
             if let Err(db_err) = delete_res {
                 drop(fence_guard);
+                sync_supervisor.ensure_worker(acct_id.clone()).await;
                 removal_hook.resume_account(&acct_id).await;
                 return Err(db_err);
             }

@@ -2,6 +2,7 @@
 
 use iced::widget::{Svg, column, container, row, space, svg, text, tooltip};
 use iced::{Alignment, Element, Fill, Padding};
+use mail_core::domain::SyncConnectivity;
 
 use super::widgets::{IconButtonStyle, account_badge, hairline_rule, tooltip_icon_button};
 use super::{AppState, Message};
@@ -35,6 +36,21 @@ impl AppState {
             header = header.push(account_badge(account));
         }
 
+        let is_syncing = self
+            .sync_statuses
+            .values()
+            .any(|s| s.connectivity == SyncConnectivity::Syncing);
+
+        let sync_btn = tooltip_icon_button(
+            icons::IconKind::Sync,
+            icons::ICON_SIZE,
+            icon_btn_size,
+            "Sync",
+            IconButtonStyle::Normal { active: is_syncing },
+            (!self.shutting_down).then_some(Message::ManualSyncRequested),
+            tooltip::Position::Bottom,
+        );
+
         let prefs_btn = tooltip_icon_button(
             icons::IconKind::Preferences,
             icons::ICON_SIZE,
@@ -45,7 +61,7 @@ impl AppState {
             tooltip::Position::Bottom,
         );
 
-        header = header.push(prefs_btn);
+        header = header.push(sync_btn).push(prefs_btn);
 
         let gutter_x = tokens::fluid_gutter_x(self.window_width);
         let mut body = column![header, hairline_rule()].spacing(tokens::SPACE_6);

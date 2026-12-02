@@ -198,7 +198,7 @@ async fn app_state_selects_sign_in_when_empty_and_mailbox_when_account_present()
         0
     );
     assert!(!state.testing_accounts.contains_key(&existing_acct));
-    assert!(state.account_statuses.get(&existing_acct).is_none());
+    assert!(!state.account_statuses.contains_key(&existing_acct));
 
     state
         .identity_drafts
@@ -300,7 +300,7 @@ async fn app_state_selects_sign_in_when_empty_and_mailbox_when_account_present()
         0
     );
     assert!(state.inspecting_removal.is_none());
-    assert!(state.account_statuses.get(&existing_acct).is_none());
+    assert!(!state.account_statuses.contains_key(&existing_acct));
 
     state.modal = Some(ConfirmationModal::for_remove_account(shut_insp));
     assert_eq!(state.update(Message::ModalConfirmed).units(), 0);

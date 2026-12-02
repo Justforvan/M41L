@@ -216,7 +216,7 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
     let save_done = drive_output(save_task).await;
     let reload3 = state.update(save_done);
     assert_eq!(state.surface, ActiveSurface::Preferences);
-    assert!(state.account_statuses.get(&acct1_id).is_none());
+    assert!(!state.account_statuses.contains_key(&acct1_id));
     let snap3 = drive_output(reload3).await;
     let _ = state.update(snap3);
     let acct1 = state
@@ -468,13 +468,13 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
         !state.testing_accounts.contains_key(&acct_id),
         "UpdateAccountCompleted(Ok) must clear active Testing... state"
     );
-    assert!(state.account_statuses.get(&acct_id).is_none());
+    assert!(!state.account_statuses.contains_key(&acct_id));
     let snap_after_edit = drive_output(reload_after_edit).await;
     let _ = state.update(snap_after_edit);
 
     // Pre-edit TestAccountConnectionCompleted (Ok or Err) must be ignored as stale.
     assert_eq!(state.update(inflight_test_msg).units(), 0);
-    assert!(state.account_statuses.get(&acct_id).is_none());
+    assert!(!state.account_statuses.contains_key(&acct_id));
     assert_eq!(
         state
             .update(Message::TestAccountConnectionCompleted(
@@ -485,7 +485,7 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
             .units(),
         0
     );
-    assert!(state.account_statuses.get(&acct_id).is_none());
+    assert!(!state.account_statuses.contains_key(&acct_id));
 
     // 4) Stale UpdateAccountCompleted (both Ok and Err) ignored after form reset.
     let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
@@ -815,6 +815,110 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
     assert!(state.account_statuses.is_empty());
     assert!(state.expanded_identities.is_empty());
     assert!(state.identity_drafts.is_empty());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+#[tokio::test]
+async fn preferences_folder_mapping_sync_interval_and_manual_sync_transitions() {
+    use mail_core::credentials::SecretString;
+    use mail_core::domain::{AddAccountRequest, ProviderKind, StandardFolder, SyncInterval, TlsMode};
+
+    use super::{boot_test_core, drive_output};
+
+    let make_req = |name: &str, email: &str| AddAccountRequest {
+        provider_kind: ProviderKind::Custom,
+        display_name: String::from(name),
+        from_email: String::from(email),
+        imap_host: String::from("imap.example.com"),
+        imap_port: 993,
+        imap_tls_mode: TlsMode::ImplicitTls,
+        imap_username: String::from(email),
+        imap_password: SecretString::new("secret-imap"),
+        smtp_host: String::from("smtp.example.com"),
+        smtp_port: 587,
+        smtp_tls_mode: TlsMode::RequiredStartTls,
+        smtp_username: String::from(email),
+        smtp_password: SecretString::new("secret-smtp"),
+    };
+
+    let (root, _paths, _creds, core) = boot_test_core("prefs-sync-folders", Ok(()), Ok(())).await;
+    let acct1 = core
+        .add_account(make_req("Alpha", "alpha@m41domain.example"))
+        .await
+        .expect("add acct1");
+    let acct2 = core
+        .add_account(make_req("Beta", "beta@m41domain.example"))
+        .await
+        .expect("add acct2");
+    let snap = core.snapshot().await.expect("snap");
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    let _ = state.update(Message::OpenPreferences);
+
+    // 1. SetFolderMapping (Ok) persists and clears folder_mapping_error.
+    let map_task = state.update(Message::SetFolderMapping(
+        acct1.account_id.clone(),
+        StandardFolder::Archive,
+        String::from("MyArchive"),
+    ));
+    let map_msg = drive_output(map_task).await;
+    let reload_task = state.update(map_msg);
+    let reload_msg = drive_output(reload_task).await;
+    let _ = state.update(reload_msg);
+    assert!(state.folder_mapping_error.is_none());
+    assert!(
+        state.snapshot.accounts[0]
+            .folder_mappings
+            .iter()
+            .any(|m| m.standard_folder == StandardFolder::Archive
+                && m.remote_folder_name == "MyArchive")
+    );
+
+    // 2. Colliding SetFolderMapping surfaces folder_mapping_error for the selected account.
+    let col_task = state.update(Message::SetFolderMapping(
+        acct1.account_id.clone(),
+        StandardFolder::Sent,
+        String::from("MyArchive"),
+    ));
+    let col_msg = drive_output(col_task).await;
+    let _ = state.update(col_msg);
+    assert_eq!(
+        state.folder_mapping_error.as_deref(),
+        Some("Folder already mapped")
+    );
+
+    // 3. Stale FolderMappingUpdated error for acct1 after switching to acct2 is ignored.
+    let _ = state.update(Message::SelectFoldersAccount(acct2.account_id.clone()));
+    assert!(state.folder_mapping_error.is_none());
+    let _ = state.update(Message::FolderMappingUpdated(
+        acct1.account_id.clone(),
+        Err(String::from("Stale collision")),
+    ));
+    assert!(
+        state.folder_mapping_error.is_none(),
+        "stale error for non-selected account must not pollute selected account"
+    );
+
+    // 4. SetSyncInterval updates account sync_interval cleanly.
+    let sync_task = state.update(Message::SetSyncInterval(
+        acct1.account_id.clone(),
+        SyncInterval::Manual,
+    ));
+    let sync_msg = drive_output(sync_task).await;
+    let reload_task = state.update(sync_msg);
+    let reload_msg = drive_output(reload_task).await;
+    let _ = state.update(reload_msg);
+    assert_eq!(state.snapshot.accounts[0].sync_interval, SyncInterval::Manual);
+
+    // 5. ManualSyncRequested -> ManualSyncCompleted (Ok & Err).
+    let manual_task = state.update(Message::ManualSyncRequested);
+    let manual_msg = drive_output(manual_task).await;
+    let _ = state.update(manual_msg);
+    assert!(state.error_banner.is_none());
+    let _ = state.update(Message::ManualSyncCompleted(Err(String::from("Sync failed"))));
+    assert_eq!(state.error_banner.as_deref(), Some("Sync failed"));
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

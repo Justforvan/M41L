@@ -11,3 +11,4 @@ pub mod presets;
 pub mod service;
 pub mod storage_paths;
 pub mod store;
+pub mod sync;

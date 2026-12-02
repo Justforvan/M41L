@@ -15,7 +15,7 @@ use self::guards::{KeyringRollbackGuard, KeyringWriteSync, SlotRestore};
 use crate::credentials::{CredentialSlot, CredentialStore, WindowsCredentialStore};
 use crate::domain::{
     AccountId, AccountSummary, AddAccountRequest, AppSnapshot, SenderIdentityId, SyncInterval,
-    validate_account_request,
+    SyncStatus, ThreadId, validate_account_request,
 };
 use crate::error::CoreError;
 use crate::net::{
@@ -24,6 +24,7 @@ use crate::net::{
 use crate::presets::preset_for;
 use crate::storage_paths::AppPaths;
 use crate::store::{NewAccountRecord, ReadPool, SqliteStore};
+use crate::sync::{SyncSupervisor, SyncTimingConfig};
 
 /// Lossless control events delivered from `mail-core` to `mail-ui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +32,20 @@ pub enum CoreEvent {
     SnapshotReady,
     AccountUpdated(AccountId),
     AccountRemoved(AccountId),
+    ThreadMerged {
+        account_id: AccountId,
+        surviving_thread_id: ThreadId,
+        merged_thread_ids: Vec<ThreadId>,
+    },
+    InitialSyncCompleted(AccountId),
 }
 
 /// Coalesced refresh signals delivered from `mail-core` to `mail-ui`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshSignal {
     SnapshotChanged,
+    MailboxUpdated(AccountId),
+    SyncStatusChanged(SyncStatus),
 }
 
 /// Lifecycle hook invoked during Step 1 of `AD-3` account removal to cancel/join per-account
@@ -68,6 +77,7 @@ pub struct CoreHandle {
     keyring_edit_lock: Arc<Mutex<()>>,
     fenced_accounts: Arc<StdMutex<HashSet<AccountId>>>,
     removal_hook: Arc<dyn AccountRemovalHook>,
+    sync_supervisor: Arc<SyncSupervisor>,
     shut_down: AtomicBool,
     credentials: Arc<dyn CredentialStore>,
     imap: Arc<dyn ImapBackend>,
@@ -111,20 +121,66 @@ impl CoreHandle {
         smtp: Arc<dyn SmtpBackend>,
         removal_hook: Arc<dyn AccountRemovalHook>,
     ) -> Result<Self, CoreError> {
+        Self::boot_with_ports_hook_and_timing(
+            paths,
+            credentials,
+            imap,
+            smtp,
+            removal_hook,
+            SyncTimingConfig::default(),
+        )
+        .await
+    }
+
+    /// Boots `CoreHandle` with caller-supplied ports, removal hook, and custom sync timing (for tests).
+    pub async fn boot_with_ports_hook_and_timing(
+        paths: AppPaths,
+        credentials: Arc<dyn CredentialStore>,
+        imap: Arc<dyn ImapBackend>,
+        smtp: Arc<dyn SmtpBackend>,
+        removal_hook: Arc<dyn AccountRemovalHook>,
+        timing: SyncTimingConfig,
+    ) -> Result<Self, CoreError> {
         let store = SqliteStore::open(paths.clone()).await?;
         let _ = paths.purge_tmp_dir()?;
+
+        // Startup orphan-blob GC against live SQLite `attachments` references.
+        let referenced_blobs = store.list_referenced_blobs().await?;
+        let gc_paths = paths.clone();
+        let _ = tokio::task::spawn_blocking(move || gc_paths.gc_orphan_blobs(&referenced_blobs))
+            .await;
+
+        let initial_snapshot = store.load_snapshot().await?;
         let read_pool = store.read_pool().clone();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
-        let (refresh_tx, _) = broadcast::channel(64);
+        let (refresh_tx, _) = broadcast::channel(128);
         let _ = control_tx.send(CoreEvent::SnapshotReady);
+
+        let store_arc = Arc::new(Mutex::new(Some(store)));
+        let keyring_edit_lock = Arc::new(Mutex::new(()));
+        let sync_supervisor = Arc::new(SyncSupervisor::new(
+            paths.clone(),
+            Arc::clone(&store_arc),
+            Arc::clone(&keyring_edit_lock),
+            Arc::clone(&credentials),
+            Arc::clone(&imap),
+            control_tx.clone(),
+            refresh_tx.clone(),
+            timing,
+        ));
+
+        for acct in &initial_snapshot.accounts {
+            sync_supervisor.ensure_worker(acct.account_id.clone()).await;
+        }
 
         Ok(Self {
             paths,
             read_pool,
-            store: Arc::new(Mutex::new(Some(store))),
-            keyring_edit_lock: Arc::new(Mutex::new(())),
+            store: store_arc,
+            keyring_edit_lock,
             fenced_accounts: Arc::new(StdMutex::new(HashSet::new())),
             removal_hook,
+            sync_supervisor,
             shut_down: AtomicBool::new(false),
             credentials,
             imap,
@@ -304,6 +360,7 @@ impl CoreHandle {
         let edit_guard = keyring_guard.disarm();
         let creds_for_commit = Arc::clone(&self.credentials);
         let refresh_tx = self.refresh_tx.clone();
+        let sync_supervisor = Arc::clone(&self.sync_supervisor);
         let provider_kind = req.provider_kind;
         let commit_task = tokio::spawn(async move {
             let db_result = match store_guard.as_ref() {
@@ -323,6 +380,7 @@ impl CoreHandle {
                         provider = provider_kind.as_db_str(),
                         "account_added"
                     );
+                    sync_supervisor.ensure_worker(summary.account_id.clone()).await;
                     let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
                     drop(edit_guard);
                     Ok(summary)
@@ -361,11 +419,35 @@ impl CoreHandle {
         let _ = self.refresh_tx.send(signal);
     }
 
-    /// Gracefully checkpoints SQLite WAL (`TRUNCATE`), closes handles, and cleans `tmp/`.
+    /// Triggers an immediate manual sync for one account or all active accounts (`None`),
+    /// resetting backoff and coalescing cleanly with any in-flight sync.
+    pub async fn manual_sync(&self, account_id: Option<AccountId>) -> Result<(), CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "manual_sync",
+                reason: "core_shut_down",
+            });
+        }
+        if let Some(id) = account_id.as_ref() {
+            self.ensure_not_fenced(id)?;
+        }
+        self.sync_supervisor
+            .trigger_manual_sync(account_id.as_ref())
+            .await;
+        Ok(())
+    }
+
+    /// Returns a reference to the `SyncSupervisor` (for interactive priority slot coordination).
+    pub fn sync_supervisor(&self) -> &Arc<SyncSupervisor> {
+        &self.sync_supervisor
+    }
+
+    /// Gracefully stops sync workers, checkpoints SQLite WAL (`TRUNCATE`), closes handles, and cleans `tmp/`.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         let _edit_lock = self.keyring_edit_lock.lock().await;
-        let mut guard = self.store.lock().await;
         self.shut_down.store(true, Ordering::SeqCst);
+        self.sync_supervisor.shutdown_all().await;
+        let mut guard = self.store.lock().await;
         let _ = self.control_tx.is_closed();
         match guard.take() {
             Some(store) => store.shutdown().await,

@@ -135,5 +135,92 @@ fn dummy_account() -> AccountSummary {
         sync_interval: SyncInterval::Minutes5,
         notifications_enabled: true,
         sender_identities: Vec::new(),
+        folder_mappings: Vec::new(),
+        remote_folders: Vec::new(),
     }
+}
+
+#[test]
+fn preferences_sync_and_folder_mapping_state_transitions_and_views_work() {
+    use super::{ActiveSurface, AppState};
+    use mail_core::service::RefreshSignal;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, core, snap) = rt.block_on(async {
+        let root = std::env::temp_dir().join(format!(
+            "m41l-ui-sync-test-{}",
+            AccountId::new_v7().as_str()
+        ));
+        let paths = AppPaths::from_root(root.clone());
+        let core = Arc::new(
+            CoreHandle::boot_with_ports(
+                paths,
+                Arc::new(InMemoryCredentialStore::default()),
+                Arc::new(MockImap::new(Ok(()))),
+                Arc::new(MockSmtp::new(Ok(()))),
+            )
+            .await
+            .expect("boot core"),
+        );
+        let snap = core.snapshot().await.expect("snap");
+        (root, core, snap)
+    });
+
+    let mut acct1 = dummy_account();
+    acct1.display_name = String::from("Alpha");
+    acct1.remote_folders = vec![String::from("Sent"), String::from("Archive"), String::from("Trash"), String::from("Junk")];
+    let mut acct2 = dummy_account();
+    acct2.display_name = String::from("Beta");
+    let acct1_id = acct1.account_id.clone();
+    let acct2_id = acct2.account_id.clone();
+
+    let mut snap_one = snap.clone();
+    snap_one.accounts = vec![acct1.clone()];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap_one);
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+    let _ = state.view(); // Renders MailboxList with Sync button cleanly.
+
+    // Open Preferences with 1 account (Folders Account selector hidden) and render.
+    let _ = state.update(Message::OpenPreferences);
+    assert_eq!(state.surface, ActiveSurface::Preferences);
+    let _ = state.view();
+
+    // SyncStatusChanged with missing_credentials updates UI status without panicking.
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::SyncStatusChanged(
+        mail_core::domain::SyncStatus {
+            account_id: acct1_id.clone(),
+            connectivity: mail_core::domain::SyncConnectivity::Offline,
+            pending_ops_count: 0,
+            initial_sync_completed: false,
+            missing_credentials: true,
+        },
+    )));
+    assert!(
+        state
+            .sync_statuses
+            .get(&acct1_id)
+            .is_some_and(|s| s.missing_credentials)
+    );
+    let _ = state.view();
+
+    // Add 2nd account -> Folders Account selector disclosed and switchable.
+    state.snapshot.accounts.push(acct2);
+    let _ = state.update(Message::SelectFoldersAccount(acct2_id.clone()));
+    assert_eq!(
+        state
+            .selected_folders_account_summary()
+            .map(|a| &a.account_id),
+        Some(&acct2_id)
+    );
+    let _ = state.view();
+
+    // Compact window width (<= 720px) renders 2x2 Folders grid cleanly.
+    let _ = state.update(Message::WindowResized(iced::Size::new(640.0, 480.0)));
+    let _ = state.view();
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(&root);
 }

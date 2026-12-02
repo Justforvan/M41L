@@ -21,7 +21,7 @@ use iced::{Background, Element, Fill, Size, Subscription, Task, Theme, stream, w
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AppSnapshot, ProviderKind,
-    SenderIdentityId, TlsMode,
+    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, TlsMode,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -63,6 +63,9 @@ pub struct AppState {
     test_seq: HashMap<AccountId, u64>,
     testing_accounts: HashMap<AccountId, u64>,
     account_statuses: HashMap<AccountId, AccountRowStatus>,
+    sync_statuses: HashMap<AccountId, SyncStatus>,
+    selected_folders_account: Option<AccountId>,
+    folder_mapping_error: Option<String>,
     expanded_identities: HashSet<AccountId>,
     identity_drafts: HashMap<AccountId, IdentityDraft>,
     modal: Option<ConfirmationModal>,
@@ -121,6 +124,13 @@ pub enum Message {
     RemoveAccountCompleted(AccountId, Result<(), String>),
     ActivateRestoredFocus,
     ClearRestoredFocus,
+    ManualSyncRequested,
+    ManualSyncCompleted(Result<(), String>),
+    SelectFoldersAccount(AccountId),
+    SetFolderMapping(AccountId, StandardFolder, String),
+    FolderMappingUpdated(AccountId, Result<AccountSummary, String>),
+    SetSyncInterval(AccountId, SyncInterval),
+    SyncIntervalUpdated(AccountId, Result<AccountSummary, String>),
 }
 
 impl AppState {
@@ -145,6 +155,9 @@ impl AppState {
                 test_seq: HashMap::new(),
                 testing_accounts: HashMap::new(),
                 account_statuses: HashMap::new(),
+                sync_statuses: HashMap::new(),
+                selected_folders_account: None,
+                folder_mapping_error: None,
                 expanded_identities: HashSet::new(),
                 identity_drafts: HashMap::new(),
                 modal: None,
@@ -171,6 +184,11 @@ impl AppState {
         self.test_seq.remove(account_id);
         self.testing_accounts.remove(account_id);
         self.account_statuses.remove(account_id);
+        self.sync_statuses.remove(account_id);
+        if self.selected_folders_account.as_ref() == Some(account_id) {
+            self.selected_folders_account = None;
+            self.folder_mapping_error = None;
+        }
         self.expanded_identities.remove(account_id);
         self.identity_drafts.remove(account_id);
 
@@ -290,11 +308,20 @@ impl AppState {
                 self.reload_snapshot_task()
             }
             Message::CoreControl(CoreEvent::SnapshotReady)
-            | Message::CoreRefresh(RefreshSignal::SnapshotChanged) => {
+            | Message::CoreControl(CoreEvent::InitialSyncCompleted(_))
+            | Message::CoreControl(CoreEvent::ThreadMerged { .. })
+            | Message::CoreRefresh(RefreshSignal::SnapshotChanged)
+            | Message::CoreRefresh(RefreshSignal::MailboxUpdated(_)) => {
                 if self.shutting_down {
                     return Task::none();
                 }
                 self.reload_snapshot_task()
+            }
+            Message::CoreRefresh(RefreshSignal::SyncStatusChanged(status)) => {
+                if !self.shutting_down {
+                    self.sync_statuses.insert(status.account_id.clone(), status);
+                }
+                Task::none()
             }
             Message::SnapshotLoaded(seq, Ok(snapshot)) => {
                 if self.shutting_down || seq < self.snapshot_seq {
@@ -351,6 +378,15 @@ impl AppState {
                 self.testing_accounts.retain(|id, _| live_ids.contains(id));
                 self.test_seq.retain(|id, _| live_ids.contains(id));
                 self.account_statuses.retain(|id, _| live_ids.contains(id));
+                self.sync_statuses.retain(|id, _| live_ids.contains(id));
+                if self
+                    .selected_folders_account
+                    .as_ref()
+                    .is_some_and(|id| !live_ids.contains(id))
+                {
+                    self.selected_folders_account = None;
+                    self.folder_mapping_error = None;
+                }
                 self.expanded_identities.retain(|id| live_ids.contains(id));
                 self.identity_drafts.retain(|id, _| live_ids.contains(id));
                 if self
@@ -584,6 +620,45 @@ impl AppState {
             Message::ClearRestoredFocus => {
                 self.restored_focus = None;
                 Task::none()
+            }
+            Message::ManualSyncRequested => {
+                if self.shutting_down || self.modal.is_some() {
+                    return Task::none();
+                }
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    async move {
+                        core.manual_sync(None)
+                            .await
+                            .map_err(|err| format_user_error(&err))
+                    },
+                    Message::ManualSyncCompleted,
+                )
+            }
+            Message::ManualSyncCompleted(res) => {
+                if let Err(err) = res {
+                    self.error_banner = Some(err);
+                }
+                Task::none()
+            }
+            Message::SelectFoldersAccount(account_id) => {
+                if self.modal.is_none() {
+                    self.selected_folders_account = Some(account_id);
+                    self.folder_mapping_error = None;
+                }
+                Task::none()
+            }
+            Message::SetFolderMapping(account_id, standard_folder, remote_folder_name) => {
+                self.handle_set_folder_mapping(account_id, standard_folder, remote_folder_name)
+            }
+            Message::FolderMappingUpdated(account_id, result) => {
+                self.handle_folder_mapping_updated(account_id, result)
+            }
+            Message::SetSyncInterval(account_id, sync_interval) => {
+                self.handle_set_sync_interval(account_id, sync_interval)
+            }
+            Message::SyncIntervalUpdated(account_id, result) => {
+                self.handle_sync_interval_updated(account_id, result)
             }
         }
     }

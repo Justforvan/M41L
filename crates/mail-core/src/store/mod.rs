@@ -14,6 +14,7 @@ use crate::error::{CoreError, StorageErrorKind};
 use crate::storage_paths::AppPaths;
 
 mod queries;
+pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 
@@ -23,9 +24,10 @@ pub(crate) use queries::{
 };
 
 /// Current local SQLite schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 2;
 
-const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
+pub(crate) const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
+const MIGRATION_0002_MAILBOX_SYNC: &str = include_str!("migrations/0002_mailbox_sync.sql");
 const READ_POOL_MAX_CONNECTIONS: usize = 4;
 
 /// Bounded pool of read-only `rusqlite` connections (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
@@ -183,10 +185,10 @@ impl SqliteStore {
         writer
             .call(move |conn| -> rusqlite::Result<()> {
                 configure_writer_pragmas(conn)?;
-                apply_migrations(conn, now_ms, MIGRATION_0001_INIT)
+                apply_migrations(conn, now_ms, MIGRATION_0001_INIT, MIGRATION_0002_MAILBOX_SYNC)
             })
             .await
-            .map_err(map_tokio_rusqlite_err("migrate_v1"))?;
+            .map_err(map_tokio_rusqlite_err("migrate"))?;
 
         let read_pool = ReadPool::new(db_path, READ_POOL_MAX_CONNECTIONS)?;
         Ok(Self {
@@ -351,8 +353,9 @@ fn apply_migrations(
     conn: &mut SyncConnection,
     now_ms: i64,
     v1_sql: &str,
+    v2_sql: &str,
 ) -> rusqlite::Result<()> {
-    let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    let mut version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version >= LATEST_SCHEMA_VERSION {
         return Ok(());
     }
@@ -366,6 +369,11 @@ fn apply_migrations(
                 rusqlite::params![now_ms],
             )?;
             conn.execute_batch("PRAGMA user_version = 1;")?;
+            version = 1;
+        }
+        if version == 1 {
+            conn.execute_batch(v2_sql)?;
+            conn.execute_batch("PRAGMA user_version = 2;")?;
         }
         Ok(())
     })();

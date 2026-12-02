@@ -279,7 +279,7 @@ mod tests {
     fn layout_tokens_match_design_spine() {
         assert_eq!(CANVAS_MAX_AUTH, 440.0);
         assert_eq!(MODAL_MAX_WIDTH, 420.0);
-        assert!(LAYER_3_SHADOW.blur_radius > 0.0);
+        const { assert!(LAYER_3_SHADOW.blur_radius > 0.0) };
         assert_eq!(LOGO_AUTH_WIDTH, 40.0);
         assert_eq!(LOGO_AUTH_HEIGHT, 43.0);
         assert_eq!(MIN_WINDOW_WIDTH, 640.0);

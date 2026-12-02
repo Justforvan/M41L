@@ -493,7 +493,7 @@ async fn apply_account_preference_update_enforces_identity_invariants_atomically
         )
         .expect("set tied created_at_ms");
     }
-    let mut expected_siblings = vec![ident_a3.clone(), ident_a4.clone()];
+    let mut expected_siblings = [ident_a3.clone(), ident_a4.clone()];
     expected_siblings.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     let expected_order = vec![
         ident_a1.clone(),

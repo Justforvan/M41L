@@ -1,6 +1,7 @@
 //! Reusable Light Calm UI widgets and Iced component style functions.
 
-use iced::widget::{button, column, container, row, rule, text, text_input, tooltip};
+use iced::overlay::menu;
+use iced::widget::{button, column, container, pick_list, row, rule, text, text_input, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
 use mail_core::domain::{AccountSummary, TlsMode};
 
@@ -508,5 +509,50 @@ pub(super) fn input_style(status: text_input::Status) -> text_input::Style {
         placeholder: tokens::INK_MUTED,
         value: tokens::INK_PRIMARY,
         selection: tokens::PRIMARY_SOFT,
+    }
+}
+
+pub(super) fn pick_list_style(status: pick_list::Status) -> pick_list::Style {
+    let (bg, border_color, border_width) = match status {
+        pick_list::Status::Opened { .. } => {
+            (tokens::SURFACE_PURE, tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+        }
+        pick_list::Status::Hovered => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+        ),
+        pick_list::Status::Active => (
+            tokens::CANVAS,
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+        ),
+    };
+
+    pick_list::Style {
+        text_color: tokens::INK_PRIMARY,
+        placeholder_color: tokens::INK_MUTED,
+        handle_color: tokens::INK_SECONDARY,
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+    }
+}
+
+pub(super) fn pick_list_menu_style() -> menu::Style {
+    menu::Style {
+        background: Background::Color(tokens::SURFACE_PURE),
+        border: Border {
+            color: tokens::BORDER_HAIRLINE,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_POPOVER.into(),
+        },
+        text_color: tokens::INK_PRIMARY,
+        selected_text_color: tokens::PRIMARY_STRONG,
+        selected_background: Background::Color(tokens::PRIMARY_SOFT),
+        shadow: tokens::LAYER_3_SHADOW,
     }
 }

@@ -1,7 +1,9 @@
 //! Local storage path management, user-only NTFS DACLs, and safe temp cleanup.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use windows::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARS
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
 
-use crate::domain::AccountId;
+use crate::domain::{AccountId, MessageId};
 use crate::error::CoreError;
 
 const APP_DIR_NAME: &str = "m41-mail";
@@ -140,6 +142,225 @@ impl AppPaths {
         Ok(report)
     }
 
+    /// Returns the canonical path for an inline or cached blob:
+    /// `blobs/<account_id>/<message_id>/<blob_uuid>.bin`.
+    pub fn blob_path(
+        &self,
+        account_id: &AccountId,
+        message_id: &MessageId,
+        blob_uuid: &str,
+    ) -> PathBuf {
+        self.blobs_dir()
+            .join(account_id.as_str())
+            .join(message_id.as_str())
+            .join(format!("{blob_uuid}.bin"))
+    }
+
+    /// Copy-Commit-Sweep atomic blob write:
+    /// writes `<blob_uuid>.part`, flushes, calls `sync_all`, and atomically renames to
+    /// `blobs/<account_id>/<message_id>/<blob_uuid>.bin` while rejecting NTFS reparse points.
+    pub fn write_blob_atomic(
+        &self,
+        account_id: &AccountId,
+        message_id: &MessageId,
+        blob_uuid: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, CoreError> {
+        if blob_uuid.is_empty()
+            || blob_uuid.contains(['/', '\\', '.', '\0'])
+            || blob_uuid.chars().any(char::is_control)
+        {
+            return Err(CoreError::PathRejected {
+                op: "write_blob_atomic",
+                reason: "invalid_blob_uuid",
+            });
+        }
+
+        let blobs_root = self.blobs_dir();
+        let account_dir = blobs_root.join(account_id.as_str());
+        let message_dir = account_dir.join(message_id.as_str());
+
+        for dir in [self.root.as_path(), blobs_root.as_path(), account_dir.as_path(), message_dir.as_path()] {
+            if check_non_reparse_dir(dir, "write_blob_atomic")?.is_none() {
+                fs::create_dir_all(dir)
+                    .map_err(|err| CoreError::from_io("write_blob_atomic_mkdir", &err))?;
+                check_non_reparse_dir(dir, "write_blob_atomic")?;
+            }
+        }
+
+        let part_path = message_dir.join(format!("{blob_uuid}.part"));
+        let final_path = message_dir.join(format!("{blob_uuid}.bin"));
+
+        let write_outcome = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&part_path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_outcome {
+            let _ = fs::remove_file(&part_path);
+            return Err(CoreError::from_io("write_blob_atomic", &err));
+        }
+
+        if let Err(err) = fs::rename(&part_path, &final_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(CoreError::from_io("write_blob_atomic_rename", &err));
+        }
+
+        Ok(final_path)
+    }
+
+    /// Startup orphan-blob garbage collector for `blobs/<account_id>/<message_id>/<blob_uuid>.bin`.
+    ///
+    /// Removes unreferenced `.bin` files, leftover `.part` files, and empty directories without
+    /// following NTFS reparse points.
+    pub fn gc_orphan_blobs(
+        &self,
+        referenced_blobs: &HashSet<(String, String, String)>,
+    ) -> Result<PurgeReport, CoreError> {
+        let mut report = PurgeReport::default();
+        if check_non_reparse_dir(&self.root, "gc_orphan_blobs")?.is_none() {
+            return Ok(report);
+        }
+        let blobs_root = self.blobs_dir();
+        if check_non_reparse_dir(&blobs_root, "gc_orphan_blobs")?.is_none() {
+            return Ok(report);
+        }
+
+        let account_entries = match fs::read_dir(&blobs_root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(err) => return Err(CoreError::from_io("gc_orphan_blobs_read_dir", &err)),
+        };
+
+        for acct_res in account_entries {
+            let acct_entry =
+                acct_res.map_err(|err| CoreError::from_io("gc_orphan_blobs_entry", &err))?;
+            let acct_path = acct_entry.path();
+            let acct_meta = match fs::symlink_metadata(&acct_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(CoreError::from_io("gc_orphan_blobs_meta", &err)),
+            };
+            if (acct_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                report.skipped_reparse_points += 1;
+                continue;
+            }
+            if !acct_meta.is_dir() {
+                if remove_file_clearing_readonly(&acct_path, &acct_meta).is_ok() {
+                    report.removed_files += 1;
+                }
+                continue;
+            }
+            let acct_name = acct_entry.file_name().to_string_lossy().into_owned();
+
+            let msg_entries = match fs::read_dir(&acct_path) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if is_locked_or_access_err(&err) => {
+                    report.skipped_locked += 1;
+                    continue;
+                }
+                Err(err) => return Err(CoreError::from_io("gc_orphan_blobs_read_acct", &err)),
+            };
+
+            for msg_res in msg_entries {
+                let msg_entry =
+                    msg_res.map_err(|err| CoreError::from_io("gc_orphan_blobs_msg_entry", &err))?;
+                let msg_path = msg_entry.path();
+                let msg_meta = match fs::symlink_metadata(&msg_path) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(CoreError::from_io("gc_orphan_blobs_msg_meta", &err)),
+                };
+                if (msg_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                    report.skipped_reparse_points += 1;
+                    continue;
+                }
+                if !msg_meta.is_dir() {
+                    if remove_file_clearing_readonly(&msg_path, &msg_meta).is_ok() {
+                        report.removed_files += 1;
+                    }
+                    continue;
+                }
+                let msg_name = msg_entry.file_name().to_string_lossy().into_owned();
+
+                let file_entries = match fs::read_dir(&msg_path) {
+                    Ok(entries) => entries,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) if is_locked_or_access_err(&err) => {
+                        report.skipped_locked += 1;
+                        continue;
+                    }
+                    Err(err) => return Err(CoreError::from_io("gc_orphan_blobs_read_msg", &err)),
+                };
+
+                for file_res in file_entries {
+                    let file_entry = file_res
+                        .map_err(|err| CoreError::from_io("gc_orphan_blobs_file_entry", &err))?;
+                    let file_path = file_entry.path();
+                    let file_meta = match fs::symlink_metadata(&file_path) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(CoreError::from_io("gc_orphan_blobs_file_meta", &err));
+                        }
+                    };
+                    if (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                        report.skipped_reparse_points += 1;
+                        continue;
+                    }
+                    if file_meta.is_dir() {
+                        purge_dir_contents(&file_path, &mut report)?;
+                        if remove_dir_clearing_readonly(&file_path, &file_meta).is_ok() {
+                            report.removed_dirs += 1;
+                        }
+                        continue;
+                    }
+
+                    let file_name = file_entry.file_name().to_string_lossy().into_owned();
+                    let keep = file_name.strip_suffix(".bin").is_some_and(|uuid| {
+                        referenced_blobs.contains(&(
+                            acct_name.clone(),
+                            msg_name.clone(),
+                            uuid.to_owned(),
+                        ))
+                    });
+                    if !keep {
+                        match remove_file_clearing_readonly(&file_path, &file_meta) {
+                            Ok(()) => report.removed_files += 1,
+                            Err(err) if is_locked_or_access_err(&err) => report.skipped_locked += 1,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                return Err(CoreError::from_io("gc_orphan_blobs_remove", &err));
+                            }
+                        }
+                    }
+                }
+
+                match remove_dir_clearing_readonly(&msg_path, &msg_meta) {
+                    Ok(()) => report.removed_dirs += 1,
+                    Err(err) if is_benign_tmp_cleanup_err(&err) => {}
+                    Err(err) => return Err(CoreError::from_io("gc_orphan_blobs_rmdir_msg", &err)),
+                }
+            }
+
+            match remove_dir_clearing_readonly(&acct_path, &acct_meta) {
+                Ok(()) => report.removed_dirs += 1,
+                Err(err) if is_benign_tmp_cleanup_err(&err) => {}
+                Err(err) => return Err(CoreError::from_io("gc_orphan_blobs_rmdir_acct", &err)),
+            }
+        }
+
+        Ok(report)
+    }
+
     /// Purges `{blobs,draft_blobs,outbox_blobs}/<account_id>/` without following NTFS reparse points.
     ///
     /// Missing directories succeed as clean no-ops, locked files are skipped without aborting,
@@ -249,6 +470,7 @@ pub fn is_reparse_point(path: &Path) -> Result<bool, CoreError> {
     }
 }
 
+#[allow(clippy::permissions_set_readonly_false)]
 fn remove_file_clearing_readonly(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Err(err) if is_locked_or_access_err(&err) && meta.permissions().readonly() => {
@@ -261,6 +483,7 @@ fn remove_file_clearing_readonly(path: &Path, meta: &fs::Metadata) -> std::io::R
     }
 }
 
+#[allow(clippy::permissions_set_readonly_false)]
 fn remove_dir_clearing_readonly(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
     match fs::remove_dir(path) {
         Err(err) if is_locked_or_access_err(&err) && meta.permissions().readonly() => {

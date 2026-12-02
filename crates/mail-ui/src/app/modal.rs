@@ -445,11 +445,11 @@ impl AppState {
 }
 
 fn is_activate_key(key: &keyboard::Key) -> bool {
-    match key.as_ref() {
-        keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space) => true,
-        keyboard::Key::Character(" ") => true,
-        _ => false,
-    }
+    matches!(
+        key.as_ref(),
+        keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space)
+            | keyboard::Key::Character(" ")
+    )
 }
 
 pub(crate) fn map_modal_event(

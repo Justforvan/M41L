@@ -103,6 +103,7 @@ fn purge_tmp_dir_handles_locked_files_and_skips_junctions() {
     let locked_path = paths.tmp_dir().join("locked.pdf");
     let locked_handle = OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .read(true)
         .share_mode(0)
@@ -247,6 +248,7 @@ fn purge_tmp_dir_handles_nested_subdirectories() {
     let locked_nested = busy_sub.join("open.pdf");
     let locked_handle = OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .read(true)
         .share_mode(0)
@@ -287,6 +289,7 @@ fn purge_tmp_dir_rejects_regular_file_and_skips_access_denied_entries() {
     let delete_pending = paths.tmp_dir().join("delete-pending.html");
     let held_delete_handle = OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .read(true)
         .access_mode(0xC001_0000) // GENERIC_READ | GENERIC_WRITE | DELETE
@@ -298,9 +301,7 @@ fn purge_tmp_dir_rejects_regular_file_and_skips_access_denied_entries() {
         use windows::Win32::Storage::FileSystem::{
             FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
         };
-        let info = FILE_DISPOSITION_INFO {
-            DeleteFile: true.into(),
-        };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
         // SAFETY: `held_delete_handle` is valid and `info` matches `FileDispositionInfo`.
         unsafe {
             SetFileInformationByHandle(
@@ -353,6 +354,7 @@ fn purge_account_blobs_handles_missing_dirs_normal_files_locked_files_and_siblin
     let locked_file = paths.draft_blobs_dir().join(target.as_str()).join("open.bin");
     let locked_handle = OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .read(true)
         .share_mode(0)
@@ -651,4 +653,50 @@ fn resolve_default_returns_absolute_m41_mail_layout() {
     assert_eq!(paths.outbox_blobs_dir(), root.join("outbox_blobs"));
     assert_eq!(paths.tmp_dir(), root.join("tmp"));
     assert_eq!(paths.logs_dir(), root.join("logs"));
+}
+
+#[test]
+fn gc_orphan_blobs_preserves_referenced_bin_and_sweeps_orphans_and_part_files() {
+    use std::collections::HashSet;
+
+    use crate::domain::MessageId;
+
+    let root = unique_temp_dir("gc-blobs-preserve");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let acct = AccountId::new_v7();
+    let msg_keep = MessageId::new_v7();
+    let msg_drop = MessageId::new_v7();
+
+    let kept_path = paths
+        .write_blob_atomic(&acct, &msg_keep, "keep-uuid", b"valid-png")
+        .expect("write kept blob");
+    let orphan_bin = paths
+        .write_blob_atomic(&acct, &msg_keep, "orphan-uuid", b"orphan-data")
+        .expect("write orphan blob");
+    let orphan_other_msg = paths
+        .write_blob_atomic(&acct, &msg_drop, "other-uuid", b"other-orphan")
+        .expect("write other orphan");
+    let leftover_part = kept_path.with_extension("part");
+    std::fs::write(&leftover_part, b"partial-write").expect("write part");
+
+    let mut referenced = HashSet::new();
+    referenced.insert((
+        acct.as_str().to_owned(),
+        msg_keep.as_str().to_owned(),
+        String::from("keep-uuid"),
+    ));
+
+    let report = paths
+        .gc_orphan_blobs(&referenced)
+        .expect("gc_orphan_blobs succeeds");
+    assert_eq!(report.removed_files, 3);
+    assert!(kept_path.exists(), "referenced .bin blob must be preserved");
+    assert_eq!(std::fs::read(&kept_path).expect("read kept"), b"valid-png");
+    assert!(!orphan_bin.exists(), "unreferenced .bin must be removed");
+    assert!(!orphan_other_msg.exists(), "orphan dir .bin must be removed");
+    assert!(!leftover_part.exists(), "leftover .part file must be removed");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

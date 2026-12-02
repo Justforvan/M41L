@@ -8,7 +8,10 @@ use crate::domain::{
     AccountId, EnvelopeFromMode, ProviderKind, SenderIdentityId, SyncInterval, TlsMode,
 };
 use crate::error::{CoreError, StorageErrorKind};
-use crate::store::{SqliteStore, apply_migrations, load_snapshot_sync};
+use crate::store::{
+    LATEST_SCHEMA_VERSION, MIGRATION_0002_MAILBOX_SYNC, SqliteStore, apply_migrations,
+    load_snapshot_sync,
+};
 
 #[tokio::test]
 async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
@@ -35,11 +38,21 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
 
     assert_eq!(pragmas.0.to_ascii_lowercase(), "wal");
     assert_eq!(pragmas.1, 1);
-    assert_eq!(pragmas.2, 1);
+    assert_eq!(pragmas.2, LATEST_SCHEMA_VERSION);
     assert_eq!(pragmas.3, 1);
     assert_eq!(
         pragmas.4,
-        vec!["accounts", "app_settings", "sender_identities"]
+        vec![
+            "accounts",
+            "app_settings",
+            "attachments",
+            "folder_mappings",
+            "message_bodies",
+            "messages",
+            "remote_folders",
+            "sender_identities",
+            "threads",
+        ]
     );
 
     let writer_pragmas = store
@@ -88,6 +101,7 @@ async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
             &mut conn,
             42,
             "CREATE TABLE invalid_ok (id INT); THIS IS INVALID SQL;",
+            MIGRATION_0002_MAILBOX_SYNC,
         )
         .expect_err("broken SQL must fail");
         let _ = err;
@@ -273,6 +287,7 @@ async fn shutdown_checkpoints_wal_truncate_and_purges_tmp() {
     let locked = paths.tmp_dir().join("held.bin");
     let locked_handle = OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .read(true)
         .share_mode(0)
@@ -510,12 +525,13 @@ async fn open_rejects_future_schema_version_and_reopens_v1_without_overwriting_b
 
     {
         let conn = SyncConnection::open(paths.db_path()).expect("open raw db");
-        conn.execute_batch("PRAGMA user_version = 2;")
+        let future = LATEST_SCHEMA_VERSION + 1;
+        conn.execute_batch(&format!("PRAGMA user_version = {future};"))
             .expect("set future version");
     }
 
     let err = match SqliteStore::open(paths.clone()).await {
-        Ok(_) => panic!("future schema version 2 must be rejected"),
+        Ok(_) => panic!("future schema version must be rejected"),
         Err(err) => err,
     };
     assert_eq!(

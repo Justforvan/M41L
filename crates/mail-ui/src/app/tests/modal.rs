@@ -214,7 +214,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         acct_id.clone(),
         String::from("blocked@m41domain.example"),
     ));
-    assert!(state.identity_drafts.get(&acct_id).is_none());
+    assert!(!state.identity_drafts.contains_key(&acct_id));
     assert_eq!(
         state
             .update(Message::AddIdentitySubmitted(acct_id.clone()))
@@ -237,7 +237,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
             .units(),
         0
     );
-    assert!(state.identity_drafts.get(&acct_id).is_none());
+    assert!(!state.identity_drafts.contains_key(&acct_id));
     state.restored_focus = Some(FocusTarget::RemoveAccountButton(acct_id.clone()));
     let (both_sub_count, both_sub_msgs) = drive_listener_recipe(
         state.subscription(),
@@ -605,6 +605,67 @@ async fn modal_ignores_tab_auto_repeat_and_handles_scroll_ignored_cleanly() {
     drop(state.view());
     assert_eq!(state.update(Message::ModalScrollIgnored).units(), 0);
     assert!(state.modal.as_ref().expect("modal").busy);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+#[tokio::test]
+async fn modal_open_blocks_folder_sync_and_manual_sync_and_renders_multi_account_selector_inert() {
+    use mail_core::domain::{StandardFolder, SyncInterval};
+
+    use super::dummy_account;
+
+    let (root, _paths, _creds, core) = boot_test_core("modal-sync-guard", Ok(()), Ok(())).await;
+    let mut snapshot = core.snapshot().await.expect("snap");
+    let mut acct1 = dummy_account();
+    acct1.display_name = String::from("Alpha");
+    let mut acct2 = dummy_account();
+    acct2.display_name = String::from("Beta");
+    let acct1_id = acct1.account_id.clone();
+    let acct2_id = acct2.account_id.clone();
+    snapshot.accounts = vec![acct1, acct2];
+
+    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+    let _ = state.update(Message::OpenPreferences);
+    state.modal = Some(ConfirmationModal::for_remove_account(
+        AccountRemovalInspection {
+            account_id: acct1_id.clone(),
+            display_name: String::from("Alpha"),
+            unsent_drafts_count: 0,
+            pending_outbox_count: 0,
+        },
+    ));
+
+    // Renders >= 2 accounts with inert static text instead of interactive pick_lists while modal is open.
+    drop(state.view());
+
+    // All folder/sync/manual-sync actions are blocked while modal is open.
+    assert_eq!(
+        state
+            .update(Message::SelectFoldersAccount(acct2_id.clone()))
+            .units(),
+        0
+    );
+    assert!(state.selected_folders_account.is_none());
+    assert_eq!(
+        state
+            .update(Message::SetFolderMapping(
+                acct1_id.clone(),
+                StandardFolder::Archive,
+                String::from("Archive"),
+            ))
+            .units(),
+        0
+    );
+    assert_eq!(
+        state
+            .update(Message::SetSyncInterval(acct1_id, SyncInterval::Manual))
+            .units(),
+        0
+    );
+    assert_eq!(state.update(Message::ManualSyncRequested).units(), 0);
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

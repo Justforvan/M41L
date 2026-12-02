@@ -4,10 +4,15 @@ use jiff::Timestamp;
 use rusqlite::{Connection as SyncConnection, OptionalExtension};
 
 use super::SqliteStore;
+use super::sync::{
+    clear_non_pending_folder_messages_sync, load_all_folder_mappings_inner,
+    load_all_remote_folders_inner, load_folder_mappings_inner, load_remote_folders_inner,
+};
 use crate::domain::{
     AccountId, AccountPreferenceUpdate, AccountRemovalInspection, AccountSummary, AppSettings,
-    AppSnapshot, EnvelopeFromMode, ProviderKind, SenderIdentity, SenderIdentityId, SyncInterval,
-    TlsMode, validate_sender_identity_input,
+    AppSnapshot, EnvelopeFromMode, FolderMapping, FolderMappingSource, ProviderKind,
+    SenderIdentity, SenderIdentityId, StandardFolder, SyncInterval, TlsMode,
+    canonical_remote_folder_name, validate_sender_identity_input,
 };
 use crate::error::CoreError;
 use crate::presets::preset_for;
@@ -119,6 +124,8 @@ impl SqliteStore {
                 email_address: record.from_email.clone(),
                 is_default: true,
             }],
+            folder_mappings: Vec::new(),
+            remote_folders: Vec::new(),
         };
 
         self.write_immediate("insert_account_with_default_identity", move |conn| {
@@ -459,6 +466,135 @@ impl SqliteStore {
                         })?;
                     }
                 }
+                AccountPreferenceUpdate::SetSyncInterval { sync_interval } => {
+                    conn.execute(
+                        "UPDATE accounts SET sync_interval = ?1, updated_at = ?2, updated_at_ms = ?3 \
+                         WHERE account_id = ?4",
+                        rusqlite::params![
+                            sync_interval.as_db_str(),
+                            now_iso,
+                            now_ms,
+                            acct_id.as_str(),
+                        ],
+                    )
+                    .map_err(|err| {
+                        CoreError::from_rusqlite("apply_account_preference_update", &err)
+                    })?;
+                }
+                AccountPreferenceUpdate::SetFolderMapping {
+                    standard_folder,
+                    remote_folder_name,
+                } => {
+                    if standard_folder == StandardFolder::Inbox {
+                        return Err(CoreError::Validation("Inbox mapping cannot be changed"));
+                    }
+                    if standard_folder == StandardFolder::Drafts {
+                        return Err(CoreError::Validation("Drafts is local-only"));
+                    }
+
+                    let previous_remote: Option<String> = conn
+                        .query_row(
+                            "SELECT remote_folder_name FROM folder_mappings \
+                             WHERE account_id = ?1 AND standard_folder = ?2",
+                            rusqlite::params![acct_id.as_str(), standard_folder.as_db_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            CoreError::from_rusqlite("apply_account_preference_update", &err)
+                        })?;
+
+                    match remote_folder_name {
+                        Some(raw_remote) => {
+                            let trimmed = raw_remote.trim();
+                            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                                return Err(CoreError::Validation("Invalid folder name"));
+                            }
+                            let canonical = canonical_remote_folder_name(trimmed);
+                            if canonical == "INBOX" {
+                                return Err(CoreError::Validation("Cannot map folder to INBOX"));
+                            }
+
+                            let collision: Option<String> = conn
+                                .query_row(
+                                    "SELECT standard_folder FROM folder_mappings \
+                                     WHERE account_id = ?1 AND remote_folder_name = ?2 \
+                                       AND standard_folder != ?3",
+                                    rusqlite::params![
+                                        acct_id.as_str(),
+                                        canonical,
+                                        standard_folder.as_db_str(),
+                                    ],
+                                    |row| row.get(0),
+                                )
+                                .optional()
+                                .map_err(|err| {
+                                    CoreError::from_rusqlite(
+                                        "apply_account_preference_update",
+                                        &err,
+                                    )
+                                })?;
+                            if collision.is_some() {
+                                return Err(CoreError::Validation("Folder already mapped"));
+                            }
+
+                            let changed = previous_remote.as_deref() != Some(canonical.as_str());
+                            if changed && let Some(old_remote) = previous_remote.as_deref() {
+                                clear_non_pending_folder_messages_sync(conn, &acct_id, old_remote)
+                                    .map_err(|err| {
+                                        CoreError::from_rusqlite(
+                                            "apply_account_preference_update",
+                                            &err,
+                                        )
+                                    })?;
+                            }
+
+                            conn.execute(
+                                "INSERT INTO folder_mappings ( \
+                                    account_id, standard_folder, remote_folder_name, source, \
+                                    uidvalidity, last_synced_uid, updated_at_ms \
+                                 ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5) \
+                                 ON CONFLICT(account_id, standard_folder) DO UPDATE SET \
+                                    remote_folder_name = excluded.remote_folder_name, \
+                                    source = excluded.source, \
+                                    uidvalidity = CASE WHEN folder_mappings.remote_folder_name = excluded.remote_folder_name \
+                                                       THEN folder_mappings.uidvalidity ELSE NULL END, \
+                                    last_synced_uid = CASE WHEN folder_mappings.remote_folder_name = excluded.remote_folder_name \
+                                                           THEN folder_mappings.last_synced_uid ELSE NULL END, \
+                                    updated_at_ms = excluded.updated_at_ms",
+                                rusqlite::params![
+                                    acct_id.as_str(),
+                                    standard_folder.as_db_str(),
+                                    canonical,
+                                    FolderMappingSource::ManualOverride.as_db_str(),
+                                    now_ms,
+                                ],
+                            )
+                            .map_err(|err| {
+                                CoreError::from_rusqlite("apply_account_preference_update", &err)
+                            })?;
+                        }
+                        None => {
+                            if let Some(old_remote) = previous_remote.as_deref() {
+                                clear_non_pending_folder_messages_sync(conn, &acct_id, old_remote)
+                                    .map_err(|err| {
+                                        CoreError::from_rusqlite(
+                                            "apply_account_preference_update",
+                                            &err,
+                                        )
+                                    })?;
+                            }
+                            conn.execute(
+                                "DELETE FROM folder_mappings \
+                                 WHERE account_id = ?1 AND standard_folder = ?2",
+                                rusqlite::params![acct_id.as_str(), standard_folder.as_db_str()],
+                            )
+                            .map_err(|err| {
+                                CoreError::from_rusqlite("apply_account_preference_update", &err)
+                            })?;
+                        }
+                    }
+                }
             }
 
             load_account_summary_inner(conn, &acct_id)
@@ -589,6 +725,8 @@ fn decode_sender_identity_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sende
 fn decode_account_row(
     row: &rusqlite::Row<'_>,
     sender_identities: Vec<SenderIdentity>,
+    folder_mappings: Vec<FolderMapping>,
+    remote_folders: Vec<String>,
 ) -> rusqlite::Result<AccountSummary> {
     let acct_raw: String = row.get(0)?;
     let account_id = AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -620,6 +758,8 @@ fn decode_account_row(
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
         notifications_enabled: row.get::<_, i64>(14)? != 0,
         sender_identities,
+        folder_mappings,
+        remote_folders,
     })
 }
 
@@ -695,13 +835,23 @@ fn load_account_summary_inner(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let folder_mappings = load_folder_mappings_inner(conn, account_id)?;
+    let remote_folders = load_remote_folders_inner(conn, account_id)?;
+
     conn.query_row(
         "SELECT account_id, display_name, provider_kind, imap_host, imap_port, imap_tls_mode, \
          imap_username, smtp_host, smtp_port, smtp_tls_mode, smtp_username, auto_saves_sent, \
          envelope_from_mode, sync_interval, notifications_enabled \
          FROM accounts WHERE account_id = ?1",
         rusqlite::params![account_id.as_str()],
-        |row| decode_account_row(row, identities.clone()),
+        |row| {
+            decode_account_row(
+                row,
+                identities.clone(),
+                folder_mappings.clone(),
+                remote_folders.clone(),
+            )
+        },
     )
     .optional()
 }
@@ -736,6 +886,9 @@ fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
         .query_map([], decode_sender_identity_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let all_mappings = load_all_folder_mappings_inner(conn)?;
+    let all_remote_folders = load_all_remote_folders_inner(conn)?;
+
     let mut acct_stmt = conn.prepare(
         "SELECT account_id, display_name, provider_kind, imap_host, imap_port, imap_tls_mode, \
          imap_username, smtp_host, smtp_port, smtp_tls_mode, smtp_username, auto_saves_sent, \
@@ -753,7 +906,16 @@ fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
                 .filter(|id| id.account_id == account_id)
                 .cloned()
                 .collect();
-            decode_account_row(row, account_identities)
+            let account_mappings = all_mappings
+                .iter()
+                .filter(|m| m.account_id == account_id)
+                .cloned()
+                .collect();
+            let account_remotes = all_remote_folders
+                .get(&account_id)
+                .cloned()
+                .unwrap_or_default();
+            decode_account_row(row, account_identities, account_mappings, account_remotes)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 

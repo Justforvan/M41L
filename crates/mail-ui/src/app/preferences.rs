@@ -1,12 +1,16 @@
 //! Mailbox Preferences and decoupled Sender Identities state, handlers, and views.
 
+use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, tooltip};
+use iced::widget::{
+    button, column, container, pick_list, row, scrollable, space, text, text_input, tooltip,
+};
 use iced::{Alignment, Element, Fill, Padding, Task};
 use mail_core::domain::{
-    AccountId, AccountPreferenceUpdate, AccountSummary, SenderIdentityId,
-    validate_sender_identity_input,
+    AccountId, AccountPreferenceUpdate, AccountSummary, SenderIdentityId, StandardFolder,
+    SyncConnectivity, SyncInterval, validate_sender_identity_input,
 };
 use mail_core::presets::preset_for;
 
@@ -14,7 +18,8 @@ use super::modal::FocusTarget;
 use super::sign_in::SignInForm;
 use super::widgets::{
     IconButtonStyle, default_identity_badge, field_label, hairline_rule, inline_status_strip,
-    input_style, secondary_button_style, tooltip_icon_button,
+    input_style, pick_list_menu_style, pick_list_style, preset_button_style,
+    secondary_button_style, tooltip_icon_button,
 };
 use super::{ActiveSurface, AppState, Message, format_user_error};
 use crate::theme::{icons, tokens};
@@ -35,7 +40,137 @@ pub struct IdentityDraft {
     pub busy: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountPickerOption {
+    account_id: AccountId,
+    label: String,
+}
+
+impl fmt::Display for AccountPickerOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 impl AppState {
+    pub(super) fn handle_set_folder_mapping(
+        &mut self,
+        account_id: AccountId,
+        standard_folder: StandardFolder,
+        remote_folder_name: String,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        self.folder_mapping_error = None;
+        let update = AccountPreferenceUpdate::SetFolderMapping {
+            standard_folder,
+            remote_folder_name: Some(remote_folder_name),
+        };
+        let core = Arc::clone(&self.core);
+        let acct_for_task = account_id.clone();
+        Task::perform(
+            async move {
+                core.update_account_preferences(&acct_for_task, update)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::FolderMappingUpdated(account_id, res),
+        )
+    }
+
+    pub(super) fn handle_folder_mapping_updated(
+        &mut self,
+        account_id: AccountId,
+        result: Result<AccountSummary, String>,
+    ) -> Task<Message> {
+        if self.shutting_down {
+            return Task::none();
+        }
+        match result {
+            Ok(summary) => {
+                if let Some(slot) = self
+                    .snapshot
+                    .accounts
+                    .iter_mut()
+                    .find(|acct| acct.account_id == summary.account_id)
+                {
+                    *slot = summary;
+                }
+                self.folder_mapping_error = None;
+                self.reload_snapshot_task()
+            }
+            Err(err_msg) => {
+                if self
+                    .selected_folders_account_summary()
+                    .is_some_and(|a| a.account_id == account_id)
+                {
+                    self.folder_mapping_error = Some(err_msg);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn handle_set_sync_interval(
+        &mut self,
+        account_id: AccountId,
+        sync_interval: SyncInterval,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        let update = AccountPreferenceUpdate::SetSyncInterval { sync_interval };
+        let core = Arc::clone(&self.core);
+        let acct_for_task = account_id.clone();
+        Task::perform(
+            async move {
+                core.update_account_preferences(&acct_for_task, update)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::SyncIntervalUpdated(account_id, res),
+        )
+    }
+
+    pub(super) fn handle_sync_interval_updated(
+        &mut self,
+        _account_id: AccountId,
+        result: Result<AccountSummary, String>,
+    ) -> Task<Message> {
+        if self.shutting_down {
+            return Task::none();
+        }
+        match result {
+            Ok(summary) => {
+                if let Some(slot) = self
+                    .snapshot
+                    .accounts
+                    .iter_mut()
+                    .find(|acct| acct.account_id == summary.account_id)
+                {
+                    *slot = summary;
+                }
+                self.reload_snapshot_task()
+            }
+            Err(err_msg) => {
+                self.error_banner = Some(err_msg);
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn selected_folders_account_summary(&self) -> Option<&AccountSummary> {
+        if let Some(sel) = &self.selected_folders_account
+            && let Some(acct) = self.snapshot.accounts.iter().find(|a| &a.account_id == sel)
+        {
+            return Some(acct);
+        }
+        self.active_account()
+    }
+
     pub(super) fn handle_open_add_account(&mut self) -> Task<Message> {
         if self.shutting_down
             || self.modal.is_some()
@@ -445,6 +580,17 @@ impl AppState {
                     ),
                 };
                 row_block = row_block.push(status_view);
+            } else if self
+                .sync_statuses
+                .get(&acct.account_id)
+                .is_some_and(|s| s.missing_credentials)
+            {
+                row_block = row_block.push(inline_status_strip(
+                    icons::IconKind::Alert,
+                    "Missing credentials",
+                    tokens::DANGER,
+                    tokens::DANGER_SOFT,
+                ));
             }
 
             if is_expanded {
@@ -459,7 +605,14 @@ impl AppState {
         if let Some(banner) = self.view_error_banner() {
             body = body.push(banner);
         }
-        let body = body.push(accounts_col).width(Fill);
+        body = body.push(accounts_col);
+        if let Some(folders_section) = self.view_folders_section(modal_open) {
+            body = body.push(folders_section);
+        }
+        if !self.snapshot.accounts.is_empty() {
+            body = body.push(self.view_sync_section(modal_open));
+        }
+        let body = body.width(Fill);
 
         scrollable(
             container(body).width(Fill).padding(Padding {
@@ -658,5 +811,274 @@ impl AppState {
                 right: 0.0,
             })
             .into()
+    }
+
+    fn view_folders_section(&self, modal_open: bool) -> Option<Element<'_, Message>> {
+        let acct = self.selected_folders_account_summary()?;
+        let mut header = row![
+            text("Folders")
+                .size(tokens::HEADLINE_SM.size)
+                .line_height(tokens::HEADLINE_SM.line_height)
+                .font(tokens::HEADLINE_SM.font)
+                .color(tokens::INK_PRIMARY),
+            space().width(Fill),
+        ]
+        .align_y(Alignment::Center)
+        .width(Fill);
+
+        // Disclose Account selector only when >= 2 Accounts exist.
+        if self.snapshot.accounts.len() >= 2 {
+            if modal_open {
+                header = header.push(
+                    container(
+                        text(acct.display_name.as_str())
+                            .size(tokens::LABEL_MD.size)
+                            .font(tokens::LABEL_MD.font)
+                            .color(tokens::INK_MUTED),
+                    )
+                    .padding(Padding {
+                        top: tokens::SPACE_2,
+                        bottom: tokens::SPACE_2,
+                        left: tokens::SPACE_3,
+                        right: tokens::SPACE_3,
+                    }),
+                );
+            } else {
+                let options: Vec<AccountPickerOption> = self
+                    .snapshot
+                    .accounts
+                    .iter()
+                    .map(|a| AccountPickerOption {
+                        account_id: a.account_id.clone(),
+                        label: a.display_name.clone(),
+                    })
+                    .collect();
+                let selected = Some(AccountPickerOption {
+                    account_id: acct.account_id.clone(),
+                    label: acct.display_name.clone(),
+                });
+                let picker = pick_list(options, selected, |opt| {
+                    Message::SelectFoldersAccount(opt.account_id)
+                })
+                .text_size(tokens::LABEL_MD.size)
+                .font(tokens::LABEL_MD.font)
+                .padding(Padding {
+                    top: tokens::SPACE_2,
+                    bottom: tokens::SPACE_2,
+                    left: tokens::SPACE_3,
+                    right: tokens::SPACE_3,
+                })
+                .style(|_theme, status| pick_list_style(status))
+                .menu_style(|_theme| pick_list_menu_style());
+                header = header.push(picker);
+            }
+        }
+
+        let preset = preset_for(acct.provider_kind).folder_fallbacks;
+        let mut base_options: BTreeSet<String> = acct
+            .remote_folders
+            .iter()
+            .filter(|name| !name.eq_ignore_ascii_case("INBOX"))
+            .cloned()
+            .collect();
+        for fallback in [preset.sent, preset.archive, preset.trash, preset.junk] {
+            if !fallback.is_empty() && !fallback.eq_ignore_ascii_case("INBOX") {
+                base_options.insert(fallback.to_owned());
+            }
+        }
+        for mapping in &acct.folder_mappings {
+            if mapping.standard_folder != StandardFolder::Inbox
+                && !mapping.remote_folder_name.eq_ignore_ascii_case("INBOX")
+            {
+                base_options.insert(mapping.remote_folder_name.clone());
+            }
+        }
+        let all_options: Vec<String> = base_options.into_iter().collect();
+
+        let make_dropdown = |folder: StandardFolder| -> Element<'_, Message> {
+            let current = acct
+                .folder_mappings
+                .iter()
+                .find(|m| m.standard_folder == folder)
+                .map(|m| m.remote_folder_name.clone())
+                .or_else(|| {
+                    let fb = match folder {
+                        StandardFolder::Sent => preset.sent,
+                        StandardFolder::Archive => preset.archive,
+                        StandardFolder::Trash => preset.trash,
+                        StandardFolder::Junk => preset.junk,
+                        StandardFolder::Inbox | StandardFolder::Drafts => "",
+                    };
+                    (!fb.is_empty()).then(|| fb.to_owned())
+                });
+            let acct_id = acct.account_id.clone();
+            let picker = pick_list(all_options.clone(), current, move |selected_remote| {
+                Message::SetFolderMapping(acct_id.clone(), folder, selected_remote)
+            })
+            .placeholder("Select folder")
+            .width(Fill)
+            .text_size(tokens::BODY_SM.size)
+            .font(tokens::BODY_SM.font)
+            .padding(Padding {
+                top: tokens::SPACE_2,
+                bottom: tokens::SPACE_2,
+                left: tokens::SPACE_3,
+                right: tokens::SPACE_3,
+            })
+            .style(|_theme, status| pick_list_style(status))
+            .menu_style(|_theme| pick_list_menu_style());
+
+            let control: Element<'_, Message> = if modal_open {
+                container(
+                    text(
+                        acct.folder_mappings
+                            .iter()
+                            .find(|m| m.standard_folder == folder)
+                            .map(|m| m.remote_folder_name.as_str())
+                            .unwrap_or("Unmapped"),
+                    )
+                    .size(tokens::BODY_SM.size)
+                    .font(tokens::BODY_SM.font)
+                    .color(tokens::INK_MUTED),
+                )
+                .padding(tokens::SPACE_2)
+                .width(Fill)
+                .into()
+            } else {
+                picker.into()
+            };
+
+            column![field_label(folder.label()), control]
+                .spacing(tokens::SPACE_1)
+                .width(Fill)
+                .into()
+        };
+
+        let grid: Element<'_, Message> = if self.window_width <= tokens::NARROW_SNAP_BREAKPOINT {
+            column![
+                row![
+                    make_dropdown(StandardFolder::Sent),
+                    make_dropdown(StandardFolder::Archive),
+                ]
+                .spacing(tokens::SPACE_3)
+                .width(Fill),
+                row![
+                    make_dropdown(StandardFolder::Trash),
+                    make_dropdown(StandardFolder::Junk),
+                ]
+                .spacing(tokens::SPACE_3)
+                .width(Fill),
+            ]
+            .spacing(tokens::SPACE_3)
+            .width(Fill)
+            .into()
+        } else {
+            row![
+                make_dropdown(StandardFolder::Sent),
+                make_dropdown(StandardFolder::Archive),
+                make_dropdown(StandardFolder::Trash),
+                make_dropdown(StandardFolder::Junk),
+            ]
+            .spacing(tokens::SPACE_3)
+            .width(Fill)
+            .into()
+        };
+
+        let mut section = column![header, hairline_rule(), grid]
+            .spacing(tokens::SPACE_3)
+            .width(Fill);
+
+        if let Some(err_msg) = self.folder_mapping_error.as_deref() {
+            section = section.push(inline_status_strip(
+                icons::IconKind::Alert,
+                err_msg,
+                tokens::DANGER,
+                tokens::DANGER_SOFT,
+            ));
+        }
+
+        Some(section.into())
+    }
+
+    fn view_sync_section(&self, modal_open: bool) -> Element<'_, Message> {
+        let mut section = column![
+            text("Sync")
+                .size(tokens::HEADLINE_SM.size)
+                .line_height(tokens::HEADLINE_SM.line_height)
+                .font(tokens::HEADLINE_SM.font)
+                .color(tokens::INK_PRIMARY),
+            hairline_rule(),
+        ]
+        .spacing(tokens::SPACE_3)
+        .width(Fill);
+
+        for acct in &self.snapshot.accounts {
+            let status_note = self.sync_statuses.get(&acct.account_id).and_then(|s| {
+                if s.missing_credentials {
+                    Some(("Missing credentials", tokens::DANGER))
+                } else {
+                    match s.connectivity {
+                        SyncConnectivity::Syncing => Some(("Syncing", tokens::PRIMARY_STRONG)),
+                        SyncConnectivity::Offline => Some(("Offline", tokens::WARNING)),
+                        SyncConnectivity::ManualPaused => Some(("Paused", tokens::INK_MUTED)),
+                        SyncConnectivity::Online => None,
+                    }
+                }
+            });
+
+            let mut left = row![
+                text(acct.display_name.as_str())
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(tokens::LABEL_LG.font)
+                    .color(tokens::INK_PRIMARY),
+            ]
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center)
+            .width(Fill);
+
+            if let Some((note, color)) = status_note {
+                left = left.push(
+                    text(note)
+                        .size(tokens::LABEL_MD.size)
+                        .line_height(tokens::LABEL_MD.line_height)
+                        .font(tokens::LABEL_MD.font)
+                        .color(color),
+                );
+            }
+
+            let mut cadence_row = row![].spacing(tokens::SPACE_1).align_y(Alignment::Center);
+            for interval in SyncInterval::ALL {
+                let active = acct.sync_interval == interval;
+                let acct_id = acct.account_id.clone();
+                let btn = button(
+                    text(interval.label())
+                        .size(tokens::LABEL_MD.size)
+                        .line_height(tokens::LABEL_MD.line_height)
+                        .font(tokens::LABEL_MD.font),
+                )
+                .padding(Padding {
+                    top: tokens::SPACE_2,
+                    bottom: tokens::SPACE_2,
+                    left: tokens::SPACE_3,
+                    right: tokens::SPACE_3,
+                })
+                .style(move |_theme, status| preset_button_style(active, status))
+                .on_press_maybe(
+                    (!modal_open && !self.shutting_down)
+                        .then(|| Message::SetSyncInterval(acct_id, interval)),
+                );
+                cadence_row = cadence_row.push(btn);
+            }
+
+            let sync_row = row![left, cadence_row]
+                .spacing(tokens::SPACE_3)
+                .align_y(Alignment::Center)
+                .width(Fill);
+
+            section = section.push(sync_row).push(hairline_rule());
+        }
+
+        section.into()
     }
 }
