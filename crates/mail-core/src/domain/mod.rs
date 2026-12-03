@@ -560,3 +560,57 @@ pub struct AccountRemovalInspection {
     pub unsent_drafts_count: u64,
     pub pending_outbox_count: u64,
 }
+
+/// Scoped optimistic thread triage actions executed locally and queued for remote replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreadTriageAction {
+    ArchiveThreadInboxOnly,
+    MoveToTrash,
+    MarkNotJunk,
+    SetRead(bool),
+    SetStarred(bool),
+    ExpungeFromTrash,
+}
+
+/// Durable remote IMAP replay operation type persisted in `pending_ops`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PendingOpType {
+    Archive,
+    MoveToTrash,
+    MarkNotJunk,
+    SetRead,
+    SetStarred,
+    Expunge,
+}
+
+impl PendingOpType {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::MoveToTrash => "move_to_trash",
+            Self::MarkNotJunk => "mark_not_junk",
+            Self::SetRead => "set_read",
+            Self::SetStarred => "set_starred",
+            Self::Expunge => "expunge",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "archive" => Ok(Self::Archive),
+            "move_to_trash" => Ok(Self::MoveToTrash),
+            "mark_not_junk" => Ok(Self::MarkNotJunk),
+            "set_read" => Ok(Self::SetRead),
+            "set_starred" => Ok(Self::SetStarred),
+            "expunge" => Ok(Self::Expunge),
+            _ => Err("unknown pending_op_type"),
+        }
+    }
+}
+
+/// Summary returned by `CoreHandle::triage_thread`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageOutcome {
+    pub affected_messages: u64,
+    pub enqueued_ops: u64,
+}

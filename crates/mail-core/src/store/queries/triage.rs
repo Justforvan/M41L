@@ -1,0 +1,333 @@
+//! Transactional scoped thread triage updates and durable FIFO `pending_ops` persistence.
+
+use jiff::Timestamp;
+use rusqlite::{Connection as SyncConnection, params};
+
+use crate::domain::{
+    AccountId, MessageId, PendingOpType, StandardFolder, ThreadId, ThreadTriageAction,
+    TriageOutcome,
+};
+use crate::error::CoreError;
+use crate::store::SqliteStore;
+use crate::store::sync::recompute_thread_aggregates_sync;
+
+struct TriageCandidate {
+    message_id: String,
+    remote_folder_name: Option<String>,
+    uidvalidity: Option<i64>,
+    uid: Option<i64>,
+    rfc_message_id: Option<String>,
+    is_unread: bool,
+    is_starred: bool,
+}
+
+impl SqliteStore {
+    /// Atomically applies a scoped `ThreadTriageAction` to local `messages`, appends FIFO
+    /// `pending_ops` rows, and recomputes/prunes `threads` aggregates in one `BEGIN IMMEDIATE`
+    /// transaction.
+    ///
+    /// Returns `(TriageOutcome, expunged_message_ids)` so callers can safely clean up deleted
+    /// message blob directories after commit.
+    pub async fn apply_thread_triage(
+        &self,
+        account_id: &AccountId,
+        thread_id: &ThreadId,
+        active_folder: StandardFolder,
+        action: ThreadTriageAction,
+    ) -> Result<(TriageOutcome, Vec<MessageId>), CoreError> {
+        validate_triage_request(active_folder, action)?;
+
+        let acct_id = account_id.clone();
+        let tid = thread_id.clone();
+        let now_ms = Timestamp::now().as_millisecond();
+
+        self.write_immediate_core("apply_thread_triage", move |conn| {
+            let candidates = load_triage_candidates(conn, &acct_id, &tid, active_folder, action)
+                .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+
+            let mut affected_messages: u64 = 0;
+            let mut enqueued_ops: u64 = 0;
+            let mut expunged_ids: Vec<MessageId> = Vec::new();
+
+            match action {
+                ThreadTriageAction::ArchiveThreadInboxOnly => {
+                    for msg in &candidates {
+                        conn.execute(
+                            "UPDATE messages SET standard_folder = 'archive', updated_at_ms = ?1 \
+                             WHERE message_id = ?2",
+                            params![now_ms, msg.message_id],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        insert_pending_op(
+                            conn,
+                            &acct_id,
+                            msg,
+                            PendingOpType::Archive,
+                            "",
+                            now_ms,
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        affected_messages += 1;
+                        enqueued_ops += 1;
+                    }
+                }
+                ThreadTriageAction::MoveToTrash => {
+                    for msg in &candidates {
+                        conn.execute(
+                            "UPDATE messages SET standard_folder = 'trash', updated_at_ms = ?1 \
+                             WHERE message_id = ?2",
+                            params![now_ms, msg.message_id],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        insert_pending_op(
+                            conn,
+                            &acct_id,
+                            msg,
+                            PendingOpType::MoveToTrash,
+                            "",
+                            now_ms,
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        affected_messages += 1;
+                        enqueued_ops += 1;
+                    }
+                }
+                ThreadTriageAction::MarkNotJunk => {
+                    for msg in &candidates {
+                        conn.execute(
+                            "UPDATE messages SET standard_folder = 'inbox', updated_at_ms = ?1 \
+                             WHERE message_id = ?2",
+                            params![now_ms, msg.message_id],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        insert_pending_op(
+                            conn,
+                            &acct_id,
+                            msg,
+                            PendingOpType::MarkNotJunk,
+                            "",
+                            now_ms,
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        affected_messages += 1;
+                        enqueued_ops += 1;
+                    }
+                }
+                ThreadTriageAction::SetRead(read) => {
+                    let target_is_unread = !read;
+                    let payload = if read { "true" } else { "false" };
+                    for msg in &candidates {
+                        if msg.is_unread == target_is_unread {
+                            continue;
+                        }
+                        conn.execute(
+                            "UPDATE messages SET is_unread = ?1, updated_at_ms = ?2 \
+                             WHERE message_id = ?3",
+                            params![i64::from(target_is_unread), now_ms, msg.message_id],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        insert_pending_op(
+                            conn,
+                            &acct_id,
+                            msg,
+                            PendingOpType::SetRead,
+                            payload,
+                            now_ms,
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        affected_messages += 1;
+                        enqueued_ops += 1;
+                    }
+                }
+                ThreadTriageAction::SetStarred(starred) => {
+                    let payload = if starred { "true" } else { "false" };
+                    for msg in &candidates {
+                        if msg.is_starred == starred {
+                            continue;
+                        }
+                        conn.execute(
+                            "UPDATE messages SET is_starred = ?1, updated_at_ms = ?2 \
+                             WHERE message_id = ?3",
+                            params![i64::from(starred), now_ms, msg.message_id],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        insert_pending_op(
+                            conn,
+                            &acct_id,
+                            msg,
+                            PendingOpType::SetStarred,
+                            payload,
+                            now_ms,
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        affected_messages += 1;
+                        enqueued_ops += 1;
+                    }
+                }
+                ThreadTriageAction::ExpungeFromTrash => {
+                    for msg in &candidates {
+                        // Insert durable pending_op first; DELETE FROM messages triggers ON DELETE SET NULL
+                        // on pending_ops.message_id while preserving all remote coordinates for replay.
+                        insert_pending_op(
+                            conn,
+                            &acct_id,
+                            msg,
+                            PendingOpType::Expunge,
+                            "",
+                            now_ms,
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        conn.execute(
+                            "DELETE FROM messages WHERE message_id = ?1",
+                            params![msg.message_id],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        if let Ok(parsed_id) = MessageId::parse(&msg.message_id) {
+                            expunged_ids.push(parsed_id);
+                        }
+                        affected_messages += 1;
+                        enqueued_ops += 1;
+                    }
+                }
+            }
+
+            if affected_messages > 0 {
+                recompute_thread_aggregates_sync(conn, tid.as_str(), now_ms)
+                    .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+            }
+
+            Ok((
+                TriageOutcome {
+                    affected_messages,
+                    enqueued_ops,
+                },
+                expunged_ids,
+            ))
+        })
+        .await
+    }
+}
+
+fn validate_triage_request(
+    active_folder: StandardFolder,
+    action: ThreadTriageAction,
+) -> Result<(), CoreError> {
+    if active_folder == StandardFolder::Drafts {
+        return Err(CoreError::Validation(
+            "Triage actions are not supported in Drafts",
+        ));
+    }
+    match action {
+        ThreadTriageAction::ArchiveThreadInboxOnly if active_folder != StandardFolder::Inbox => {
+            Err(CoreError::Validation("Archive is only available in Inbox"))
+        }
+        ThreadTriageAction::MoveToTrash if active_folder == StandardFolder::Trash => Err(
+            CoreError::Validation("Use ExpungeFromTrash to delete messages in Trash"),
+        ),
+        ThreadTriageAction::MarkNotJunk if active_folder != StandardFolder::Junk => Err(
+            CoreError::Validation("Mark Not Junk is only available in Junk"),
+        ),
+        ThreadTriageAction::ExpungeFromTrash if active_folder != StandardFolder::Trash => Err(
+            CoreError::Validation("Permanent delete is only available in Trash"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn load_triage_candidates(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    thread_id: &ThreadId,
+    active_folder: StandardFolder,
+    action: ThreadTriageAction,
+) -> rusqlite::Result<Vec<TriageCandidate>> {
+    let base_select = "SELECT message_id, remote_folder_name, uidvalidity, uid, \
+                              rfc_message_id, is_unread, is_starred \
+                       FROM messages \
+                       WHERE account_id = ?1 AND thread_id = ?2 AND ";
+
+    let (sql, folder_param): (String, Option<&'static str>) = match action {
+        ThreadTriageAction::ArchiveThreadInboxOnly => (
+            format!("{base_select}standard_folder = 'inbox' ORDER BY received_at_ms ASC, message_id ASC"),
+            None,
+        ),
+        ThreadTriageAction::MoveToTrash => (
+            format!("{base_select}standard_folder = ?3 ORDER BY received_at_ms ASC, message_id ASC"),
+            Some(active_folder.as_db_str()),
+        ),
+        ThreadTriageAction::MarkNotJunk => (
+            format!("{base_select}standard_folder = 'junk' ORDER BY received_at_ms ASC, message_id ASC"),
+            None,
+        ),
+        ThreadTriageAction::ExpungeFromTrash => (
+            format!("{base_select}standard_folder = 'trash' ORDER BY received_at_ms ASC, message_id ASC"),
+            None,
+        ),
+        ThreadTriageAction::SetRead(_) | ThreadTriageAction::SetStarred(_) => {
+            if active_folder.is_disposal() {
+                (
+                    format!("{base_select}standard_folder = ?3 ORDER BY received_at_ms ASC, message_id ASC"),
+                    Some(active_folder.as_db_str()),
+                )
+            } else {
+                (
+                    format!(
+                        "{base_select}standard_folder NOT IN ('trash', 'junk', 'drafts') \
+                         ORDER BY received_at_ms ASC, message_id ASC"
+                    ),
+                    None,
+                )
+            }
+        }
+    };
+
+    let mut stmt = conn.prepare(&sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(TriageCandidate {
+            message_id: row.get(0)?,
+            remote_folder_name: row.get(1)?,
+            uidvalidity: row.get(2)?,
+            uid: row.get(3)?,
+            rfc_message_id: row.get(4)?,
+            is_unread: row.get::<_, i64>(5)? != 0,
+            is_starred: row.get::<_, i64>(6)? != 0,
+        })
+    };
+
+    match folder_param {
+        Some(folder_db) => stmt
+            .query_map(params![account_id.as_str(), thread_id.as_str(), folder_db], map_row)?
+            .collect(),
+        None => stmt
+            .query_map(params![account_id.as_str(), thread_id.as_str()], map_row)?
+            .collect(),
+    }
+}
+
+fn insert_pending_op(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    msg: &TriageCandidate,
+    op_type: PendingOpType,
+    payload: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO pending_ops ( \
+            account_id, message_id, source_remote_folder, expected_uidvalidity, \
+            source_uid, rfc_message_id, op_type, payload, created_at_ms \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            account_id.as_str(),
+            msg.message_id,
+            msg.remote_folder_name,
+            msg.uidvalidity,
+            msg.uid,
+            msg.rfc_message_id,
+            op_type.as_db_str(),
+            payload,
+            now_ms,
+        ],
+    )?;
+    Ok(())
+}

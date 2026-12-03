@@ -7,8 +7,12 @@ use iced::keyboard;
 use iced::mouse;
 use iced::widget::{button, center, column, container, mouse_area, opaque, row, space, text};
 use iced::{Alignment, Background, Border, Element, Fill, Padding, Task, window};
-use mail_core::domain::{AccountId, AccountRemovalInspection};
+use mail_core::domain::{
+    AccountId, AccountRemovalInspection, StandardFolder, ThreadId, ThreadTriageAction,
+    TriageOutcome,
+};
 
+use super::mailbox_list::RowTriageControl;
 use super::preferences::AccountRowStatus;
 use super::widgets::{danger_pill_style, inline_status_strip, modal_cancel_button_style};
 use super::{ActiveSurface, AppState, Message, format_user_error};
@@ -44,6 +48,7 @@ pub enum FocusTarget {
     RemoveAccountButton(AccountId),
     FolderTrigger,
     AccountTrigger,
+    ThreadDeleteButton(ThreadId),
 }
 
 /// Typed action guarded by the single-level `ConfirmationModal`.
@@ -54,6 +59,11 @@ pub enum ConfirmationAction {
         display_name: String,
         unsent_drafts_count: u64,
         pending_outbox_count: u64,
+    },
+    ExpungeFromTrash {
+        account_id: AccountId,
+        thread_id: ThreadId,
+        subject: String,
     },
 }
 
@@ -85,6 +95,26 @@ impl ConfirmationModal {
         }
     }
 
+    /// Creates a guarded permanent-delete modal for a `Trash` thread focused safely on `Cancel`.
+    pub fn for_expunge_from_trash(
+        account_id: AccountId,
+        thread_id: ThreadId,
+        subject: String,
+    ) -> Self {
+        let return_focus = FocusTarget::ThreadDeleteButton(thread_id.clone());
+        Self {
+            action: ConfirmationAction::ExpungeFromTrash {
+                account_id,
+                thread_id,
+                subject,
+            },
+            return_focus,
+            focused: ModalFocus::Cancel,
+            busy: false,
+            error: None,
+        }
+    }
+
     pub fn title(&self) -> String {
         match &self.action {
             ConfirmationAction::RemoveAccount { display_name, .. } => {
@@ -95,6 +125,7 @@ impl ConfirmationModal {
                     format!("Remove {name}?")
                 }
             }
+            ConfirmationAction::ExpungeFromTrash { .. } => String::from("Delete permanently?"),
         }
     }
 
@@ -106,6 +137,9 @@ impl ConfirmationModal {
                 pending_outbox_count,
                 ..
             } => format_remove_account_body(*unsent_drafts_count, *pending_outbox_count),
+            ConfirmationAction::ExpungeFromTrash { .. } => String::from(
+                "Permanently deletes Trash messages in this thread and cannot be undone.",
+            ),
         }
     }
 
@@ -116,19 +150,29 @@ impl ConfirmationModal {
     pub fn confirm_label(&self) -> &'static str {
         match &self.action {
             ConfirmationAction::RemoveAccount { .. } => "Remove",
+            ConfirmationAction::ExpungeFromTrash { .. } => "Delete",
         }
     }
 
     pub fn tone(&self) -> ConfirmationTone {
         match &self.action {
-            ConfirmationAction::RemoveAccount { .. } => ConfirmationTone::Danger,
+            ConfirmationAction::RemoveAccount { .. }
+            | ConfirmationAction::ExpungeFromTrash { .. } => ConfirmationTone::Danger,
         }
     }
 
     pub fn targets_account(&self, account_id: &AccountId) -> bool {
         match &self.action {
-            ConfirmationAction::RemoveAccount { account_id: id, .. } => id == account_id,
+            ConfirmationAction::RemoveAccount { account_id: id, .. }
+            | ConfirmationAction::ExpungeFromTrash { account_id: id, .. } => id == account_id,
         }
+    }
+
+    pub fn targets_thread(&self, thread_id: &ThreadId) -> bool {
+        matches!(
+            &self.action,
+            ConfirmationAction::ExpungeFromTrash { thread_id: id, .. } if id == thread_id
+        )
     }
 }
 
@@ -233,6 +277,10 @@ impl AppState {
         }
         let return_focus = modal.return_focus.clone();
         self.modal = None;
+        if let FocusTarget::ThreadDeleteButton(thread_id) = &return_focus {
+            self.mailbox.focused_thread_row = Some(thread_id.clone());
+            self.mailbox.focused_triage_control = Some(RowTriageControl::Delete);
+        }
         self.restored_focus = Some(return_focus);
         Task::none()
     }
@@ -275,6 +323,75 @@ impl AppState {
                     },
                     move |res| Message::RemoveAccountCompleted(acct_id, res),
                 )
+            }
+            ConfirmationAction::ExpungeFromTrash {
+                account_id,
+                thread_id,
+                ..
+            } => {
+                let acct_id = account_id.clone();
+                let tid = thread_id.clone();
+                let tid_for_msg = tid.clone();
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    async move {
+                        core.triage_thread(
+                            &acct_id,
+                            &tid,
+                            StandardFolder::Trash,
+                            ThreadTriageAction::ExpungeFromTrash,
+                        )
+                        .await
+                        .map_err(|err| format_user_error(&err))
+                    },
+                    move |res| Message::ExpungeFromTrashCompleted(tid_for_msg, res),
+                )
+            }
+        }
+    }
+
+    pub(super) fn handle_expunge_from_trash_completed(
+        &mut self,
+        thread_id: ThreadId,
+        result: Result<TriageOutcome, String>,
+    ) -> Task<Message> {
+        match result {
+            Ok(_) => {
+                if self
+                    .modal
+                    .as_ref()
+                    .is_some_and(|m| m.targets_thread(&thread_id))
+                {
+                    self.modal = None;
+                }
+                if self.mailbox.hovered_thread.as_ref() == Some(&thread_id) {
+                    self.mailbox.hovered_thread = None;
+                }
+                if self.mailbox.focused_thread_row.as_ref() == Some(&thread_id) {
+                    self.mailbox.focused_thread_row = None;
+                    self.mailbox.focused_triage_control = None;
+                }
+                if matches!(
+                    &self.restored_focus,
+                    Some(FocusTarget::ThreadDeleteButton(id)) if id == &thread_id
+                ) {
+                    self.restored_focus = None;
+                }
+                if self.shutting_down {
+                    return Task::none();
+                }
+                self.reload_mailbox_data_task()
+            }
+            Err(err_msg) => {
+                if let Some(modal) = self.modal.as_mut()
+                    && modal.targets_thread(&thread_id)
+                {
+                    modal.busy = false;
+                    if !self.shutting_down {
+                        modal.error = Some(err_msg);
+                    }
+                }
+                Task::none()
             }
         }
     }
@@ -326,6 +443,25 @@ impl AppState {
             }
             Some(FocusTarget::AccountTrigger) if self.surface == ActiveSurface::MailboxList => {
                 self.handle_toggle_account_popover()
+            }
+            Some(FocusTarget::ThreadDeleteButton(thread_id))
+                if self.surface == ActiveSurface::MailboxList
+                    && self.mailbox.folder == StandardFolder::Trash =>
+            {
+                if let Some(row) = self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter()
+                    .find(|r| r.thread_id == thread_id)
+                {
+                    let account_id = row.account_id.clone();
+                    let subject = row.subject.clone();
+                    self.handle_request_expunge_from_trash(account_id, thread_id, subject)
+                } else {
+                    self.restored_focus = None;
+                    Task::none()
+                }
             }
             _ => Task::none(),
         }

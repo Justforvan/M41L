@@ -6,18 +6,20 @@ mod thread_row;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use iced::event::{self, Event};
+use iced::keyboard;
 use iced::widget::scrollable::{AbsoluteOffset, Viewport};
 use iced::widget::{
     Id, Svg, button, column, container, operation, row, scrollable, space, stack, svg, text,
     tooltip,
 };
-use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow, Task};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow, Task, window};
 use mail_core::domain::{
     AccountId, AccountUnreadCount, FolderCounts, MailboxScope, StandardFolder, SyncConnectivity,
-    ThreadListPage, ThreadListQuery,
+    ThreadId, ThreadListPage, ThreadListQuery, ThreadTriageAction, TriageOutcome,
 };
 
-use super::modal::FocusTarget;
+use super::modal::{ConfirmationModal, FocusTarget};
 use super::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, inline_status_strip, primary_pill_style,
     quiet_scrollbar_style, tooltip_icon_button,
@@ -27,9 +29,10 @@ use crate::theme::{icons, tokens};
 
 pub use self::popovers::FloatingMenu;
 pub(crate) use self::popovers::map_floating_menu_event;
+pub use self::thread_row::{RowTriageControl, triage_controls_for_folder};
 #[cfg(test)]
 pub(crate) use self::thread_row::format_row_timestamp;
-use self::thread_row::{view_skeleton_rows, view_thread_row};
+use self::thread_row::{ThreadRowViewState, view_skeleton_rows, view_thread_row};
 
 /// Extra rows rendered above and below the visible viewport for smooth scrolling.
 pub const VIRTUAL_OVERSCAN_ROWS: u64 = 8;
@@ -124,6 +127,9 @@ pub struct MailboxListState {
     pub viewport_height: f32,
     pub scrollable_id: Id,
     pub compose_notice: Option<String>,
+    pub hovered_thread: Option<ThreadId>,
+    pub focused_thread_row: Option<ThreadId>,
+    pub focused_triage_control: Option<RowTriageControl>,
 }
 
 impl Default for MailboxListState {
@@ -148,6 +154,34 @@ impl MailboxListState {
             viewport_height: tokens::DEFAULT_WINDOW_HEIGHT,
             scrollable_id: Id::unique(),
             compose_notice: None,
+            hovered_thread: None,
+            focused_thread_row: None,
+            focused_triage_control: None,
+        }
+    }
+
+    pub fn clear_row_interactions(&mut self) {
+        self.hovered_thread = None;
+        self.focused_thread_row = None;
+        self.focused_triage_control = None;
+    }
+
+    pub fn reconcile_row_interactions(&mut self) {
+        if let Some(id) = &self.hovered_thread
+            && !self.page.rows.iter().any(|r| &r.thread_id == id)
+        {
+            self.hovered_thread = None;
+        }
+        if let Some(id) = &self.focused_thread_row
+            && !self.page.rows.iter().any(|r| &r.thread_id == id)
+        {
+            self.focused_thread_row = None;
+            self.focused_triage_control = None;
+        }
+        if let Some(ctrl) = self.focused_triage_control
+            && !triage_controls_for_folder(self.folder).contains(&ctrl)
+        {
+            self.focused_triage_control = None;
         }
     }
 
@@ -163,6 +197,7 @@ impl MailboxListState {
         self.counts_seq = self.counts_seq.wrapping_add(1);
         self.scroll_offset_y = 0.0;
         self.compose_notice = None;
+        self.clear_row_interactions();
     }
 
     /// Computes the current query window `(offset, limit)` for the active scroll offset.
@@ -318,6 +353,7 @@ impl AppState {
             Ok(page) => {
                 self.mailbox.page = page;
                 self.mailbox.page_loaded = true;
+                self.mailbox.reconcile_row_interactions();
             }
             Err(err) => {
                 tracing::error!(target: "mail_ui::mailbox", "thread_page_load_failed={err}");
@@ -363,6 +399,7 @@ impl AppState {
             self.mailbox.floating_menu = None;
             self.restored_focus = Some(FocusTarget::FolderTrigger);
         } else {
+            self.mailbox.hovered_thread = None;
             let active_idx = StandardFolder::ALL
                 .iter()
                 .position(|&f| f == self.mailbox.folder)
@@ -386,6 +423,7 @@ impl AppState {
             self.mailbox.floating_menu = None;
             self.restored_focus = Some(FocusTarget::AccountTrigger);
         } else {
+            self.mailbox.hovered_thread = None;
             let active_idx = match &self.mailbox.scope {
                 MailboxScope::AllMailboxes => 0,
                 MailboxScope::Account(id) => self
@@ -468,6 +506,7 @@ impl AppState {
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.page = ThreadListPage::default();
         self.mailbox.page_loaded = false;
+        self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(
             self.mailbox.scrollable_id.clone(),
             AbsoluteOffset { x: 0.0, y: 0.0 },
@@ -494,6 +533,7 @@ impl AppState {
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.page = ThreadListPage::default();
         self.mailbox.page_loaded = false;
+        self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(
             self.mailbox.scrollable_id.clone(),
             AbsoluteOffset { x: 0.0, y: 0.0 },
@@ -551,6 +591,268 @@ impl AppState {
         self.mailbox.compose_notice =
             Some(String::from("Composer is coming in an upcoming update."));
         Task::none()
+    }
+
+    pub(super) fn handle_thread_row_hovered(&mut self, thread_id: ThreadId) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        self.mailbox.hovered_thread = Some(thread_id);
+        Task::none()
+    }
+
+    pub(super) fn handle_thread_row_hover_exited(&mut self, thread_id: ThreadId) -> Task<Message> {
+        if self.mailbox.hovered_thread.as_ref() == Some(&thread_id) {
+            self.mailbox.hovered_thread = None;
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_mailbox_focus_row_move(&mut self, delta: isize) -> Task<Message> {
+        if self.shutting_down
+            || self.modal.is_some()
+            || self.mailbox.floating_menu.is_some()
+            || self.mailbox.page.rows.is_empty()
+        {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        let len = self.mailbox.page.rows.len();
+        let next_idx = match self
+            .mailbox
+            .focused_thread_row
+            .as_ref()
+            .and_then(|id| self.mailbox.page.rows.iter().position(|r| &r.thread_id == id))
+        {
+            Some(cur) => ((cur as isize) + delta).rem_euclid(len as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        self.mailbox.focused_thread_row = Some(self.mailbox.page.rows[next_idx].thread_id.clone());
+        self.mailbox.focused_triage_control = None;
+        Task::none()
+    }
+
+    pub(super) fn handle_mailbox_focus_triage_move(&mut self, delta: isize) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        if self.mailbox.focused_thread_row.is_none() {
+            return Task::none();
+        }
+        let controls = triage_controls_for_folder(self.mailbox.folder);
+        if controls.is_empty() {
+            self.mailbox.focused_triage_control = None;
+            return Task::none();
+        }
+        self.restored_focus = None;
+        let next_idx = match self
+            .mailbox
+            .focused_triage_control
+            .and_then(|cur| controls.iter().position(|&c| c == cur))
+        {
+            Some(cur) => ((cur as isize) + delta).rem_euclid(controls.len() as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    controls.len() - 1
+                }
+            }
+        };
+        self.mailbox.focused_triage_control = Some(controls[next_idx]);
+        Task::none()
+    }
+
+    pub(super) fn handle_mailbox_activate_focused_triage(&mut self) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        let Some(thread_id) = self.mailbox.focused_thread_row.clone() else {
+            return Task::none();
+        };
+        let Some(ctrl) = self.mailbox.focused_triage_control else {
+            return Task::none();
+        };
+        let Some(row) = self
+            .mailbox
+            .page
+            .rows
+            .iter()
+            .find(|r| r.thread_id == thread_id)
+            .cloned()
+        else {
+            return Task::none();
+        };
+        match ctrl {
+            RowTriageControl::ToggleRead => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::SetRead(row.is_unread),
+            ),
+            RowTriageControl::ToggleStar => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::SetStarred(!row.is_starred),
+            ),
+            RowTriageControl::Archive => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::ArchiveThreadInboxOnly,
+            ),
+            RowTriageControl::MarkNotJunk => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::MarkNotJunk,
+            ),
+            RowTriageControl::Delete => {
+                if self.mailbox.folder == StandardFolder::Trash {
+                    self.handle_request_expunge_from_trash(row.account_id, row.thread_id, row.subject)
+                } else {
+                    self.handle_thread_triage_requested(
+                        row.account_id,
+                        row.thread_id,
+                        ThreadTriageAction::MoveToTrash,
+                    )
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_mailbox_clear_row_focus(&mut self) -> Task<Message> {
+        self.mailbox.focused_thread_row = None;
+        self.mailbox.focused_triage_control = None;
+        if matches!(self.restored_focus, Some(FocusTarget::ThreadDeleteButton(_))) {
+            self.restored_focus = None;
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_request_expunge_from_trash(
+        &mut self,
+        account_id: AccountId,
+        thread_id: ThreadId,
+        subject: String,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.modal.is_some()
+            || self.mailbox.floating_menu.is_some()
+            || self.mailbox.folder != StandardFolder::Trash
+        {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        self.mailbox.hovered_thread = None;
+        self.modal = Some(ConfirmationModal::for_expunge_from_trash(
+            account_id, thread_id, subject,
+        ));
+        Task::none()
+    }
+
+    pub(super) fn handle_thread_triage_requested(
+        &mut self,
+        account_id: AccountId,
+        thread_id: ThreadId,
+        action: ThreadTriageAction,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        let active_folder = self.mailbox.folder;
+        if active_folder == StandardFolder::Drafts
+            || (action == ThreadTriageAction::ArchiveThreadInboxOnly
+                && active_folder != StandardFolder::Inbox)
+            || (action == ThreadTriageAction::MarkNotJunk && active_folder != StandardFolder::Junk)
+        {
+            return Task::none();
+        }
+        if action == ThreadTriageAction::ExpungeFromTrash
+            || (action == ThreadTriageAction::MoveToTrash && active_folder == StandardFolder::Trash)
+        {
+            let subject = self
+                .mailbox
+                .page
+                .rows
+                .iter()
+                .find(|r| r.thread_id == thread_id)
+                .map(|r| r.subject.clone())
+                .unwrap_or_default();
+            return self.handle_request_expunge_from_trash(account_id, thread_id, subject);
+        }
+
+        // Invalidate any in-flight page load so it cannot overwrite the optimistic mutation.
+        self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+
+        // Optimistically update the visible slice immediately before async SQLite commit returns.
+        match action {
+            ThreadTriageAction::SetRead(read) => {
+                if let Some(row) = self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.thread_id == thread_id)
+                {
+                    row.is_unread = !read;
+                }
+            }
+            ThreadTriageAction::SetStarred(starred) => {
+                if let Some(row) = self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.thread_id == thread_id)
+                {
+                    row.is_starred = starred;
+                }
+            }
+            ThreadTriageAction::ArchiveThreadInboxOnly
+            | ThreadTriageAction::MoveToTrash
+            | ThreadTriageAction::MarkNotJunk => {
+                let before = self.mailbox.page.rows.len();
+                self.mailbox.page.rows.retain(|r| r.thread_id != thread_id);
+                if self.mailbox.page.rows.len() < before {
+                    self.mailbox.page.total_count = self.mailbox.page.total_count.saturating_sub(1);
+                }
+                if self.mailbox.hovered_thread.as_ref() == Some(&thread_id) {
+                    self.mailbox.hovered_thread = None;
+                }
+                if self.mailbox.focused_thread_row.as_ref() == Some(&thread_id) {
+                    self.mailbox.focused_thread_row = None;
+                    self.mailbox.focused_triage_control = None;
+                }
+            }
+            ThreadTriageAction::ExpungeFromTrash => unreachable!(),
+        }
+
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.triage_thread(&account_id, &thread_id, active_folder, action)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            Message::ThreadTriageCompleted,
+        )
+    }
+
+    pub(super) fn handle_thread_triage_completed(
+        &mut self,
+        result: Result<TriageOutcome, String>,
+    ) -> Task<Message> {
+        if self.shutting_down {
+            return Task::none();
+        }
+        if let Err(err) = result {
+            self.error_banner = Some(err);
+        }
+        self.reload_mailbox_data_task()
     }
 
     pub(super) fn view_mailbox_list(&self) -> Element<'_, Message> {
@@ -830,6 +1132,9 @@ impl AppState {
         }
 
         let show_account_tag = self.mailbox.scope == MailboxScope::AllMailboxes;
+        let interactions_enabled =
+            self.modal.is_none() && self.mailbox.floating_menu.is_none() && !self.shutting_down;
+        let triage_btn_size = icon_btn_size.min(tokens::THREAD_ROW_HEIGHT - tokens::SPACE_2);
         let stride = tokens::THREAD_ROW_STRIDE;
         let top_spacer_px = (self.mailbox.page.offset as f32) * stride;
         let rendered_end = self
@@ -847,7 +1152,23 @@ impl AppState {
         }
 
         for row_item in &self.mailbox.page.rows {
-            list_col = list_col.push(view_thread_row(row_item, show_account_tag));
+            let is_hovered = self.mailbox.hovered_thread.as_ref() == Some(&row_item.thread_id);
+            let is_focused = self.mailbox.focused_thread_row.as_ref() == Some(&row_item.thread_id);
+            let focused_control = if is_focused {
+                self.mailbox.focused_triage_control
+            } else {
+                None
+            };
+            list_col = list_col.push(view_thread_row(ThreadRowViewState {
+                item: row_item,
+                active_folder: self.mailbox.folder,
+                show_account_tag,
+                show_triage_actions: is_hovered || is_focused,
+                row_focused: is_focused,
+                focused_control,
+                interactions_enabled,
+                button_size: triage_btn_size,
+            }));
         }
 
         if bottom_spacer_px > 0.0 {
@@ -926,5 +1247,59 @@ fn header_trigger_style(focused: bool, status: button::Status) -> button::Style 
         },
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+pub(crate) fn map_mailbox_row_key_event(
+    event: Event,
+    status: event::Status,
+    _window_id: window::Id,
+) -> Option<Message> {
+    if status != event::Status::Ignored {
+        return None;
+    }
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        repeat,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    let no_cmd_mods = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
+    if !no_cmd_mods {
+        return None;
+    }
+    match key.as_ref() {
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+            Some(Message::MailboxFocusRowMove(1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+            Some(Message::MailboxFocusRowMove(-1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+            Some(Message::MailboxFocusTriageMove(1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+            Some(Message::MailboxFocusTriageMove(-1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::Tab) => {
+            if modifiers.shift() {
+                Some(Message::MailboxFocusTriageMove(-1))
+            } else {
+                Some(Message::MailboxFocusTriageMove(1))
+            }
+        }
+        keyboard::Key::Named(keyboard::key::Named::Escape) if !repeat => {
+            Some(Message::MailboxClearRowFocus)
+        }
+        keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space)
+        | keyboard::Key::Character(" ")
+            if !repeat =>
+        {
+            Some(Message::MailboxActivateFocusedTriage)
+        }
+        _ => None,
     }
 }

@@ -25,6 +25,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
         }
         // Drain queued commands and coalesce multiple ManualSyncs into one immediate sync.
         let mut should_shutdown = false;
+        let mut wake_pending = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 WorkerCommand::Shutdown => {
@@ -36,6 +37,9 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                     missing_credentials_paused = false;
                     initial_boot = false;
                     run_sync_immediately = true;
+                }
+                WorkerCommand::WakePendingOps => {
+                    wake_pending = true;
                 }
                 WorkerCommand::ReloadConfig { sync_now } => {
                     backoff = ctx.timing.initial_backoff;
@@ -81,6 +85,11 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
             if summary.sync_interval != SyncInterval::Manual {
                 run_sync_immediately = true;
             }
+        } else if wake_pending
+            && !missing_credentials_paused
+            && summary.sync_interval != SyncInterval::Manual
+        {
+            run_sync_immediately = true;
         }
 
         // If paused on missing credentials, wait indefinitely for ReloadConfig / ManualSync / Shutdown.
@@ -92,6 +101,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                     missing_credentials_paused = false;
                     run_sync_immediately = true;
                 }
+                Some(WorkerCommand::WakePendingOps) => {}
                 Some(WorkerCommand::ReloadConfig { sync_now }) => {
                     backoff = ctx.timing.initial_backoff;
                     missing_credentials_paused = false;
@@ -116,6 +126,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                     backoff = ctx.timing.initial_backoff;
                     run_sync_immediately = true;
                 }
+                Some(WorkerCommand::WakePendingOps) => {}
                 Some(WorkerCommand::ReloadConfig { sync_now }) => {
                     backoff = ctx.timing.initial_backoff;
                     run_sync_immediately = sync_now;
@@ -150,6 +161,11 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                             WorkerCommand::ManualSync => {
                                 backoff = ctx.timing.initial_backoff;
                                 // Fresh sync just finished; preserve any pending `coalesced_resync` from ReloadConfig.
+                            }
+                            WorkerCommand::WakePendingOps => {
+                                if summary.sync_interval != SyncInterval::Manual {
+                                    coalesced_resync = true;
+                                }
                             }
                             WorkerCommand::ReloadConfig { sync_now } => {
                                 backoff = ctx.timing.initial_backoff;
@@ -227,6 +243,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                             Some(WorkerCommand::ManualSync) => {
                                 run_sync_immediately = true;
                             }
+                            Some(WorkerCommand::WakePendingOps) => {}
                             Some(WorkerCommand::ReloadConfig { sync_now }) => {
                                 run_sync_immediately = sync_now;
                             }
@@ -322,6 +339,9 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                             backoff = ctx.timing.initial_backoff;
                             run_sync_immediately = true;
                         }
+                        Some(WorkerCommand::WakePendingOps) => {
+                            run_sync_immediately = true;
+                        }
                         Some(WorkerCommand::ReloadConfig { sync_now }) => {
                             backoff = ctx.timing.initial_backoff;
                             run_sync_immediately = sync_now;
@@ -353,13 +373,18 @@ async fn wait_for_backoff_or_command(
     cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
     backoff: Duration,
 ) -> BackoffWake {
-    tokio::select! {
-        _ = tokio::time::sleep(backoff) => BackoffWake::Elapsed,
-        cmd = cmd_rx.recv() => match cmd {
-            Some(WorkerCommand::Shutdown) | None => BackoffWake::Shutdown,
-            Some(WorkerCommand::ManualSync) => BackoffWake::SyncNow,
-            Some(WorkerCommand::ReloadConfig { sync_now: true }) => BackoffWake::SyncNow,
-            Some(WorkerCommand::ReloadConfig { sync_now: false }) => BackoffWake::ReloadOnly,
+    let sleep = tokio::time::sleep(backoff);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return BackoffWake::Elapsed,
+            cmd = cmd_rx.recv() => match cmd {
+                Some(WorkerCommand::Shutdown) | None => return BackoffWake::Shutdown,
+                Some(WorkerCommand::ManualSync) => return BackoffWake::SyncNow,
+                Some(WorkerCommand::WakePendingOps) => {}
+                Some(WorkerCommand::ReloadConfig { sync_now: true }) => return BackoffWake::SyncNow,
+                Some(WorkerCommand::ReloadConfig { sync_now: false }) => return BackoffWake::ReloadOnly,
+            }
         }
     }
 }

@@ -1367,3 +1367,233 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+#[tokio::test]
+async fn triage_thread_wakes_online_worker_and_ignores_manual_paused_and_backoff() {
+    use crate::domain::{AccountPreferenceUpdate, ThreadTriageAction};
+
+    let (root, paths) = temp_paths("triage-wake-worker");
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+
+    // 1. Online IDLE worker wakes on CoreHandle::triage_thread.
+    let mut state = MockImapState {
+        supports_idle: true,
+        ..Default::default()
+    };
+    state.folders.insert(
+        String::from("INBOX"),
+        MockFolder {
+            uidvalidity: 11,
+            special_use: None,
+            messages: vec![MockMessage {
+                uid: 101,
+                internal_date_ms: now_ms - 10_000,
+                size_bytes: 120,
+                is_unread: true,
+                is_starred: false,
+                bodystructure: String::from("(\"TEXT\" \"PLAIN\")"),
+                header_bytes: b"From: a@example.com\r\nSubject: Wake\r\nMessage-ID: <w1@example.com>\r\n\r\n".to_vec(),
+                rfc822_bytes: b"From: a@example.com\r\nSubject: Wake\r\nMessage-ID: <w1@example.com>\r\n\r\nHi".to_vec(),
+            }],
+        },
+    );
+    let imap = Arc::new(MockImapBackend::new(state));
+    let smtp = Arc::new(OkSmtpBackend);
+    let creds = Arc::new(InMemoryCredentialStore::default());
+    let timing = SyncTimingConfig {
+        initial_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(60),
+        max_idle_cycle: Duration::from_secs(60),
+        poll_override: Some(Duration::from_secs(60)),
+    };
+
+    let core = CoreHandle::boot_with_ports_hook_and_timing(
+        paths.clone(),
+        creds,
+        Arc::clone(&imap) as Arc<dyn ImapBackend>,
+        smtp,
+        Arc::new(crate::service::NoopAccountRemovalHook),
+        timing,
+    )
+    .await
+    .expect("boot core");
+
+    let mut refresh_rx = core.subscribe_refresh();
+    let acct = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::Custom,
+            display_name: String::from("WakeAcct"),
+            from_email: String::from("u@example.com"),
+            imap_host: String::from("imap.example.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("u"),
+            imap_password: SecretString::new("pw"),
+            smtp_host: String::from("smtp.example.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("u"),
+            smtp_password: SecretString::new("pw"),
+        })
+        .await
+        .expect("add account");
+
+    // Wait for initial sync to finish and enter Online IDLE.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct.account_id
+                && st.connectivity == SyncConnectivity::Online
+                && st.initial_sync_completed
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("wait for online idle");
+
+    let page = core
+        .list_threads_page(crate::domain::ThreadListQuery {
+            scope: crate::domain::MailboxScope::Account(acct.account_id.clone()),
+            folder: StandardFolder::Inbox,
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .expect("list threads");
+    assert_eq!(page.rows.len(), 1);
+    let tid = page.rows[0].thread_id.clone();
+
+    // Triage while online -> wakes IDLE worker and triggers a Syncing cycle.
+    let opens_before = imap.state.lock().unwrap().session_opens;
+    core.triage_thread(
+        &acct.account_id,
+        &tid,
+        StandardFolder::Inbox,
+        ThreadTriageAction::SetRead(true),
+    )
+    .await
+    .expect("triage set read");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct.account_id
+                && st.connectivity == SyncConnectivity::Syncing
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("online worker must wake on triage");
+
+    // Wait for cycle to return to Online.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct.account_id
+                && st.connectivity == SyncConnectivity::Online
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("wait for online after wake");
+    assert!(imap.state.lock().unwrap().session_opens >= opens_before);
+
+    // 2. Switch to ManualPaused -> back-to-back WakePendingOps must NOT wake into IMAP sync.
+    core.update_account_preferences(
+        &acct.account_id,
+        AccountPreferenceUpdate::SetSyncInterval {
+            sync_interval: SyncInterval::Manual,
+        },
+    )
+    .await
+    .expect("set manual");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct.account_id
+                && st.connectivity == SyncConnectivity::ManualPaused
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("wait for ManualPaused");
+
+    let opens_manual = imap.state.lock().unwrap().session_opens;
+    // Back-to-back triage actions while ManualPaused.
+    core.triage_thread(
+        &acct.account_id,
+        &tid,
+        StandardFolder::Inbox,
+        ThreadTriageAction::SetStarred(true),
+    )
+    .await
+    .expect("triage 1 while manual");
+    core.triage_thread(
+        &acct.account_id,
+        &tid,
+        StandardFolder::Inbox,
+        ThreadTriageAction::SetStarred(false),
+    )
+    .await
+    .expect("triage 2 while manual");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        imap.state.lock().unwrap().session_opens,
+        opens_manual,
+        "back-to-back WakePendingOps must NOT wake ManualPaused account"
+    );
+
+    // 3. Switch back to 5m with failing opens -> worker enters Offline backoff (30s);
+    //    WakePendingOps during backoff must be ignored (no extra session opens).
+    imap.state.lock().unwrap().fail_next_opens = 10;
+    core.update_account_preferences(
+        &acct.account_id,
+        AccountPreferenceUpdate::SetSyncInterval {
+            sync_interval: SyncInterval::Minutes5,
+        },
+    )
+    .await
+    .expect("set 5m");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct.account_id
+                && st.connectivity == SyncConnectivity::Offline
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("wait for offline backoff");
+
+    let opens_backoff = imap.state.lock().unwrap().session_opens;
+    core.triage_thread(
+        &acct.account_id,
+        &tid,
+        StandardFolder::Inbox,
+        ThreadTriageAction::SetRead(false),
+    )
+    .await
+    .expect("triage while offline backoff");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        imap.state.lock().unwrap().session_opens,
+        opens_backoff,
+        "WakePendingOps must be ignored during offline backoff"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

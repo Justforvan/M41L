@@ -424,6 +424,47 @@ impl AppPaths {
         }
         Ok(report)
     }
+
+    /// Purges `blobs/<account_id>/<message_id>/` without following NTFS reparse points.
+    ///
+    /// Missing directories succeed as clean no-ops, and locked files are skipped without aborting.
+    pub fn purge_message_blobs(
+        &self,
+        account_id: &AccountId,
+        message_id: &MessageId,
+    ) -> Result<PurgeReport, CoreError> {
+        if check_non_reparse_dir(&self.root, "purge_message_blobs")?.is_none() {
+            return Ok(PurgeReport::default());
+        }
+        let blobs_root = self.blobs_dir();
+        if check_non_reparse_dir(&blobs_root, "purge_message_blobs")?.is_none() {
+            return Ok(PurgeReport::default());
+        }
+        let account_dir = blobs_root.join(account_id.as_str());
+        if check_non_reparse_dir(&account_dir, "purge_message_blobs")?.is_none() {
+            return Ok(PurgeReport::default());
+        }
+        let message_dir = account_dir.join(message_id.as_str());
+        let Some(message_meta) = check_non_reparse_dir(&message_dir, "purge_message_blobs")? else {
+            return Ok(PurgeReport::default());
+        };
+
+        let mut report = PurgeReport::default();
+        purge_dir_contents(&message_dir, &mut report)?;
+
+        match remove_dir_clearing_readonly(&message_dir, &message_meta) {
+            Ok(()) => report.removed_dirs += 1,
+            Err(err) if is_benign_tmp_cleanup_err(&err) => {
+                if is_locked_or_access_err(&err) {
+                    report.skipped_locked += 1;
+                }
+            }
+            Err(err) => {
+                return Err(CoreError::from_io("remove_message_blob_dir", &err));
+            }
+        }
+        Ok(report)
+    }
 }
 
 /// Ensures `dir` exists, is a real directory (not a file or reparse point), and enforces a user-only NTFS DACL.

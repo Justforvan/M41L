@@ -15,8 +15,8 @@ use self::guards::{KeyringRollbackGuard, KeyringWriteSync, SlotRestore};
 use crate::credentials::{CredentialSlot, CredentialStore, WindowsCredentialStore};
 use crate::domain::{
     AccountId, AccountSummary, AccountUnreadCount, AddAccountRequest, AppSnapshot, FolderCounts,
-    MailboxScope, SenderIdentityId, SyncInterval, SyncStatus, ThreadId, ThreadListPage,
-    ThreadListQuery, validate_account_request,
+    MailboxScope, SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadId,
+    ThreadListPage, ThreadListQuery, ThreadTriageAction, TriageOutcome, validate_account_request,
 };
 use crate::error::CoreError;
 use crate::net::{
@@ -244,6 +244,68 @@ impl CoreHandle {
                 crate::store::query_account_unread_counts_sync,
             )
             .await
+    }
+
+    /// Applies an optimistic scoped thread triage action atomically in local SQLite, persists
+    /// durable FIFO `pending_ops` rows, cleans expunged message blobs best-effort after commit,
+    /// emits `RefreshSignal::MailboxUpdated`, and wakes `AccountWorker` if online.
+    pub async fn triage_thread(
+        &self,
+        account_id: &AccountId,
+        thread_id: &ThreadId,
+        active_folder: StandardFolder,
+        action: ThreadTriageAction,
+    ) -> Result<TriageOutcome, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "triage_thread",
+                reason: "core_shut_down",
+            });
+        }
+        self.ensure_not_fenced(account_id)?;
+
+        let (outcome, expunged_message_ids) = {
+            let guard = self.store.lock().await;
+            let Some(store) = guard.as_ref() else {
+                return Err(CoreError::Runtime {
+                    op: "triage_thread",
+                    reason: "core_shut_down",
+                });
+            };
+            store
+                .apply_thread_triage(account_id, thread_id, active_folder, action)
+                .await?
+        };
+
+        if !expunged_message_ids.is_empty() {
+            let paths = self.paths.clone();
+            let acct_id = account_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for message_id in expunged_message_ids {
+                    if let Err(err) = paths.purge_message_blobs(&acct_id, &message_id) {
+                        tracing::warn!(
+                            target: "mail_core::triage",
+                            account_id = %acct_id,
+                            message_id = %message_id,
+                            error = %err,
+                            "expunge_blob_cleanup_failed"
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+
+        if outcome.affected_messages > 0 {
+            let _ = self
+                .refresh_tx
+                .send(RefreshSignal::MailboxUpdated(account_id.clone()));
+        }
+        if outcome.enqueued_ops > 0 {
+            self.sync_supervisor.wake_account(account_id).await;
+        }
+
+        Ok(outcome)
     }
 
     /// Validates input, verifies live encrypted IMAP + SMTP connections, stores secrets in the

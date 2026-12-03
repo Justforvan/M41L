@@ -14,6 +14,11 @@ use crate::theme::{icons, tokens};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IconButtonStyle {
     Normal { active: bool },
+    Triage {
+        active: bool,
+        focused: bool,
+        warning_tint: bool,
+    },
     Danger { focused: bool },
 }
 
@@ -33,6 +38,13 @@ pub(super) fn tooltip_icon_button<'a>(
         match style {
             IconButtonStyle::Normal { active: true } => tokens::PRIMARY_STRONG,
             IconButtonStyle::Normal { active: false } => tokens::INK_PRIMARY,
+            IconButtonStyle::Triage {
+                active: true,
+                warning_tint: true,
+                ..
+            } => tokens::WARNING,
+            IconButtonStyle::Triage { active: true, .. } => tokens::PRIMARY_STRONG,
+            IconButtonStyle::Triage { active: false, .. } => tokens::INK_PRIMARY,
             IconButtonStyle::Danger { .. } => tokens::DANGER,
         }
     };
@@ -48,6 +60,9 @@ pub(super) fn tooltip_icon_button<'a>(
     .height(button_size)
     .style(move |_theme, status| match style {
         IconButtonStyle::Normal { active } => icon_button_style(active, status),
+        IconButtonStyle::Triage {
+            active, focused, ..
+        } => triage_icon_button_style(active, focused, status),
         IconButtonStyle::Danger { focused } => danger_icon_button_style(focused, status),
     })
     .on_press_maybe(on_press);
@@ -349,6 +364,49 @@ pub(super) fn icon_button_style(active: bool, status: button::Status) -> button:
             button::Status::Active => (None, Color::TRANSPARENT, 0.0, tokens::INK_PRIMARY),
             button::Status::Disabled => (None, Color::TRANSPARENT, 0.0, tokens::INK_MUTED),
         }
+    };
+
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub(super) fn triage_icon_button_style(
+    active: bool,
+    focused: bool,
+    status: button::Status,
+) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => (
+            Some(Background::Color(tokens::SURFACE_PURE)),
+            if active {
+                tokens::PRIMARY_STRONG
+            } else {
+                tokens::INK_PRIMARY
+            },
+        ),
+        button::Status::Active => (
+            None,
+            if active {
+                tokens::PRIMARY_STRONG
+            } else {
+                tokens::INK_PRIMARY
+            },
+        ),
+        button::Status::Disabled => (None, tokens::INK_MUTED),
+    };
+    let (border_color, border_width) = if focused && status != button::Status::Disabled {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+    } else {
+        (Color::TRANSPARENT, 0.0)
     };
 
     button::Style {

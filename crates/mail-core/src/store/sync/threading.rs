@@ -91,7 +91,7 @@ pub(super) fn find_jwz_candidate_threads_sync(
     Ok(candidate_set.into_iter().collect())
 }
 
-pub(super) fn recompute_thread_aggregates_sync(
+pub(crate) fn recompute_thread_aggregates_sync(
     conn: &SyncConnection,
     thread_id: &str,
     now_ms: i64,

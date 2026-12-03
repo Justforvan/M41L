@@ -22,12 +22,12 @@ use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
     FolderCounts, MailboxScope, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval,
-    SyncStatus, ThreadListPage, TlsMode,
+    SyncStatus, ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
-use self::mailbox_list::{MailboxListState, map_floating_menu_event};
+use self::mailbox_list::{MailboxListState, map_floating_menu_event, map_mailbox_row_key_event};
 use self::modal::{
     ConfirmationAction, ConfirmationModal, FocusTarget, map_modal_event, map_restored_focus_event,
 };
@@ -148,6 +148,20 @@ pub enum Message {
     DismissComposeNotice,
     ThreadPageLoaded(u64, Result<ThreadListPage, String>),
     MailboxCountsLoaded(u64, Result<(FolderCounts, Vec<AccountUnreadCount>), String>),
+    ThreadRowHovered(ThreadId),
+    ThreadRowHoverExited(ThreadId),
+    MailboxFocusRowMove(isize),
+    MailboxFocusTriageMove(isize),
+    MailboxActivateFocusedTriage,
+    MailboxClearRowFocus,
+    ThreadTriageRequested(AccountId, ThreadId, ThreadTriageAction),
+    ThreadTriageCompleted(Result<TriageOutcome, String>),
+    RequestExpungeFromTrash {
+        account_id: AccountId,
+        thread_id: ThreadId,
+        subject: String,
+    },
+    ExpungeFromTrashCompleted(ThreadId, Result<TriageOutcome, String>),
 }
 
 impl AppState {
@@ -235,6 +249,7 @@ impl AppState {
         }
 
         self.mailbox.floating_menu = None;
+        self.mailbox.clear_row_interactions();
         self.mailbox.account_unread_counts.remove(account_id);
         if matches!(&self.mailbox.scope, MailboxScope::Account(id) if id == account_id) {
             self.mailbox.scope = MailboxScope::AllMailboxes;
@@ -481,7 +496,8 @@ impl AppState {
                 }
                 if let Some(modal) = &self.modal
                     && match &modal.action {
-                        ConfirmationAction::RemoveAccount { account_id, .. } => {
+                        ConfirmationAction::RemoveAccount { account_id, .. }
+                        | ConfirmationAction::ExpungeFromTrash { account_id, .. } => {
                             !live_ids.contains(account_id)
                         }
                     }
@@ -794,6 +810,26 @@ impl AppState {
             Message::MailboxCountsLoaded(seq, result) => {
                 self.handle_mailbox_counts_loaded(seq, result)
             }
+            Message::ThreadRowHovered(thread_id) => self.handle_thread_row_hovered(thread_id),
+            Message::ThreadRowHoverExited(thread_id) => {
+                self.handle_thread_row_hover_exited(thread_id)
+            }
+            Message::MailboxFocusRowMove(delta) => self.handle_mailbox_focus_row_move(delta),
+            Message::MailboxFocusTriageMove(delta) => self.handle_mailbox_focus_triage_move(delta),
+            Message::MailboxActivateFocusedTriage => self.handle_mailbox_activate_focused_triage(),
+            Message::MailboxClearRowFocus => self.handle_mailbox_clear_row_focus(),
+            Message::ThreadTriageRequested(account_id, thread_id, action) => {
+                self.handle_thread_triage_requested(account_id, thread_id, action)
+            }
+            Message::ThreadTriageCompleted(result) => self.handle_thread_triage_completed(result),
+            Message::RequestExpungeFromTrash {
+                account_id,
+                thread_id,
+                subject,
+            } => self.handle_request_expunge_from_trash(account_id, thread_id, subject),
+            Message::ExpungeFromTrashCompleted(thread_id, result) => {
+                self.handle_expunge_from_trash_completed(thread_id, result)
+            }
         }
     }
 
@@ -818,6 +854,14 @@ impl AppState {
             subs.push(event::listen_with(map_modal_event));
         } else if self.mailbox.floating_menu.is_some() {
             subs.push(event::listen_with(map_floating_menu_event));
+        } else if self.surface == ActiveSurface::MailboxList
+            && !self.mailbox.page.rows.is_empty()
+            && matches!(
+                self.restored_focus,
+                None | Some(FocusTarget::ThreadDeleteButton(_))
+            )
+        {
+            subs.push(event::listen_with(map_mailbox_row_key_event));
         } else if self.restored_focus.is_some() {
             subs.push(event::listen_with(map_restored_focus_event));
         }

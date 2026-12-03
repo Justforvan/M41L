@@ -5,6 +5,7 @@ use crate::storage_paths::AppPaths;
 mod accounts_and_removal;
 mod mailbox_queries;
 mod storage_and_migrations;
+mod triage;
 
 fn temp_paths(label: &str) -> (std::path::PathBuf, AppPaths) {
     let root = std::env::temp_dir().join(format!(

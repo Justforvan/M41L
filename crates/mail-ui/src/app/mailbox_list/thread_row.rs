@@ -1,20 +1,65 @@
-//! Flat 2-line hairline-divided Thread Row and quiet static initial-sync skeleton rows.
+//! Flat 2-line hairline-divided Thread Row with sibling hover/focus triage controls and static skeletons.
 
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
-use mail_core::domain::ThreadListRow;
+use mail_core::domain::{StandardFolder, ThreadListRow, ThreadTriageAction};
 
 use super::super::Message;
-use super::super::widgets::{account_monogram, hairline_rule};
+use super::super::widgets::{IconButtonStyle, account_monogram, hairline_rule, tooltip_icon_button};
 use crate::theme::{icons, tokens};
 
 const SKELETON_ROW_COUNT: usize = 6;
+
+/// Sibling icon-only triage button slots on a `ThreadRow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowTriageControl {
+    ToggleRead,
+    ToggleStar,
+    Archive,
+    MarkNotJunk,
+    Delete,
+}
+
+/// Returns the folder-appropriate triage controls for a `ThreadRow` (zero dead buttons).
+pub const fn triage_controls_for_folder(folder: StandardFolder) -> &'static [RowTriageControl] {
+    match folder {
+        StandardFolder::Inbox => &[
+            RowTriageControl::ToggleRead,
+            RowTriageControl::ToggleStar,
+            RowTriageControl::Archive,
+            RowTriageControl::Delete,
+        ],
+        StandardFolder::Junk => &[
+            RowTriageControl::ToggleRead,
+            RowTriageControl::ToggleStar,
+            RowTriageControl::MarkNotJunk,
+            RowTriageControl::Delete,
+        ],
+        StandardFolder::Sent | StandardFolder::Archive | StandardFolder::Trash => &[
+            RowTriageControl::ToggleRead,
+            RowTriageControl::ToggleStar,
+            RowTriageControl::Delete,
+        ],
+        StandardFolder::Drafts => &[],
+    }
+}
+
+/// View parameters for rendering one `ThreadRow`.
+pub(super) struct ThreadRowViewState<'a> {
+    pub item: &'a ThreadListRow,
+    pub active_folder: StandardFolder,
+    pub show_account_tag: bool,
+    pub show_triage_actions: bool,
+    pub row_focused: bool,
+    pub focused_control: Option<RowTriageControl>,
+    pub interactions_enabled: bool,
+    pub button_size: f32,
+}
 
 /// Formats a compact, human-readable timestamp from an ISO-8601 `received_at` string.
 pub(crate) fn format_row_timestamp(iso_str: &str) -> String {
     let trimmed = iso_str.trim();
     if trimmed.is_ascii() && trimmed.len() >= 16 && trimmed.as_bytes().get(10) == Some(&b'T') {
-        // Show `YYYY-MM-DD HH:MM` -> compact `MM-DD` or `HH:MM`? Use `MMM DD` style without locale deps.
         let month = &trimmed[5..7];
         let day = trimmed[8..10].trim_start_matches('0');
         let month_name = match month {
@@ -38,11 +83,14 @@ pub(crate) fn format_row_timestamp(iso_str: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Renders one flat 2-line hairline-divided Thread Row (`THREAD_ROW_HEIGHT` + `1px` hairline).
-pub(super) fn view_thread_row<'a>(
-    item: &'a ThreadListRow,
-    show_account_tag: bool,
-) -> Element<'a, Message> {
+/// Renders one flat 2-line hairline-divided Thread Row (`THREAD_ROW_HEIGHT` + `1px` hairline)
+/// with sibling (non-nested) flush-right triage buttons on pointer hover or keyboard focus.
+pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, Message> {
+    let item = state.item;
+    let controls = triage_controls_for_folder(state.active_folder);
+    let reveal_triage =
+        state.show_triage_actions && state.interactions_enabled && !controls.is_empty();
+
     let sender_label = if item.sender_name.trim().is_empty() {
         if item.sender_address.trim().is_empty() {
             "Unknown sender"
@@ -120,7 +168,7 @@ pub(super) fn view_thread_row<'a>(
         );
     }
 
-    if show_account_tag && !item.account_display_name.trim().is_empty() {
+    if state.show_account_tag && !item.account_display_name.trim().is_empty() {
         let tag = container(
             text(item.account_display_name.as_str())
                 .size(tokens::LABEL_SM.size)
@@ -145,32 +193,6 @@ pub(super) fn view_thread_row<'a>(
         });
         line_1 = line_1.push(tag);
     }
-
-    line_1 = line_1.push(space().width(Fill));
-
-    if item.is_starred {
-        line_1 = line_1.push(icons::icon(
-            icons::IconKind::Star,
-            icons::ICON_SIZE_SM,
-            tokens::WARNING,
-        ));
-    }
-
-    if item.has_attachments {
-        line_1 = line_1.push(icons::icon(
-            icons::IconKind::Attach,
-            icons::ICON_SIZE_SM,
-            tokens::INK_MUTED,
-        ));
-    }
-
-    line_1 = line_1.push(
-        text(format_row_timestamp(&item.latest_message_at))
-            .size(tokens::LABEL_MD.size)
-            .line_height(tokens::LABEL_MD.line_height)
-            .font(tokens::LABEL_MD.font)
-            .color(tokens::INK_MUTED),
-    );
 
     let subject_text = if item.subject.trim().is_empty() {
         "(No subject)"
@@ -203,8 +225,71 @@ pub(super) fn view_thread_row<'a>(
         .spacing(tokens::SPACE_1)
         .width(Fill);
 
+    let right_sibling: Element<'a, Message> = if reveal_triage {
+        let mut strip = row![]
+            .spacing(tokens::SPACE_1)
+            .align_y(Alignment::Center);
+        for &ctrl in controls {
+            let focused = state.focused_control == Some(ctrl);
+            strip = strip.push(build_triage_button(
+                item,
+                state.active_folder,
+                ctrl,
+                focused,
+                state.button_size,
+            ));
+        }
+        container(strip)
+            .padding(Padding {
+                top: 2.0,
+                bottom: 2.0,
+                left: tokens::SPACE_1,
+                right: tokens::SPACE_1,
+            })
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(tokens::SURFACE_WELL)),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: tokens::RADIUS_SM.into(),
+                },
+                ..container::Style::default()
+            })
+            .into()
+    } else {
+        let mut passive = row![]
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center);
+        if item.is_starred {
+            passive = passive.push(icons::icon(
+                icons::IconKind::Star,
+                icons::ICON_SIZE_SM,
+                tokens::WARNING,
+            ));
+        }
+        if item.has_attachments {
+            passive = passive.push(icons::icon(
+                icons::IconKind::Attach,
+                icons::ICON_SIZE_SM,
+                tokens::INK_MUTED,
+            ));
+        }
+        passive = passive.push(
+            text(format_row_timestamp(&item.latest_message_at))
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::INK_MUTED),
+        );
+        passive.into()
+    };
+
+    let row_highlight = reveal_triage || (state.row_focused && state.interactions_enabled);
+    let show_row_focus_ring =
+        state.row_focused && state.focused_control.is_none() && state.interactions_enabled;
+
     let band = container(
-        row![unread_dot, avatar, text_col]
+        row![unread_dot, avatar, text_col, right_sibling]
             .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)
             .width(Fill),
@@ -217,9 +302,160 @@ pub(super) fn view_thread_row<'a>(
         bottom: 0.0,
         left: tokens::SPACE_1,
         right: tokens::SPACE_1,
+    })
+    .style(move |_theme| container::Style {
+        background: row_highlight.then_some(Background::Color(tokens::SURFACE_WELL)),
+        border: Border {
+            color: if show_row_focus_ring {
+                tokens::PRIMARY
+            } else {
+                Color::TRANSPARENT
+            },
+            width: if show_row_focus_ring {
+                tokens::FOCUS_RING_WIDTH
+            } else {
+                0.0
+            },
+            radius: tokens::RADIUS_SM.into(),
+        },
+        ..container::Style::default()
     });
 
-    column![band, hairline_rule()].width(Fill).into()
+    let interactive_band: Element<'a, Message> = if state.interactions_enabled {
+        mouse_area(band)
+            .on_enter(Message::ThreadRowHovered(item.thread_id.clone()))
+            .on_exit(Message::ThreadRowHoverExited(item.thread_id.clone()))
+            .into()
+    } else {
+        band.into()
+    };
+
+    column![interactive_band, hairline_rule()]
+        .width(Fill)
+        .into()
+}
+
+fn build_triage_button<'a>(
+    item: &'a ThreadListRow,
+    active_folder: StandardFolder,
+    control: RowTriageControl,
+    focused: bool,
+    button_size: f32,
+) -> Element<'a, Message> {
+    match control {
+        RowTriageControl::ToggleRead => {
+            let label = if item.is_unread {
+                "Mark read"
+            } else {
+                "Mark unread"
+            };
+            tooltip_icon_button(
+                icons::IconKind::MarkRead,
+                icons::ICON_SIZE_SM,
+                button_size,
+                label,
+                IconButtonStyle::Triage {
+                    active: false,
+                    focused,
+                    warning_tint: false,
+                },
+                Some(Message::ThreadTriageRequested(
+                    item.account_id.clone(),
+                    item.thread_id.clone(),
+                    ThreadTriageAction::SetRead(item.is_unread),
+                )),
+                tooltip::Position::Top,
+            )
+        }
+        RowTriageControl::ToggleStar => {
+            let label = if item.is_starred {
+                "Remove star"
+            } else {
+                "Star"
+            };
+            tooltip_icon_button(
+                icons::IconKind::Star,
+                icons::ICON_SIZE_SM,
+                button_size,
+                label,
+                IconButtonStyle::Triage {
+                    active: item.is_starred,
+                    focused,
+                    warning_tint: true,
+                },
+                Some(Message::ThreadTriageRequested(
+                    item.account_id.clone(),
+                    item.thread_id.clone(),
+                    ThreadTriageAction::SetStarred(!item.is_starred),
+                )),
+                tooltip::Position::Top,
+            )
+        }
+        RowTriageControl::Archive => tooltip_icon_button(
+            icons::IconKind::Archive,
+            icons::ICON_SIZE_SM,
+            button_size,
+            "Archive",
+            IconButtonStyle::Triage {
+                active: false,
+                focused,
+                warning_tint: false,
+            },
+            Some(Message::ThreadTriageRequested(
+                item.account_id.clone(),
+                item.thread_id.clone(),
+                ThreadTriageAction::ArchiveThreadInboxOnly,
+            )),
+            tooltip::Position::Top,
+        ),
+        RowTriageControl::MarkNotJunk => tooltip_icon_button(
+            icons::IconKind::NotJunk,
+            icons::ICON_SIZE_SM,
+            button_size,
+            "Not Junk",
+            IconButtonStyle::Triage {
+                active: false,
+                focused,
+                warning_tint: false,
+            },
+            Some(Message::ThreadTriageRequested(
+                item.account_id.clone(),
+                item.thread_id.clone(),
+                ThreadTriageAction::MarkNotJunk,
+            )),
+            tooltip::Position::Top,
+        ),
+        RowTriageControl::Delete => {
+            let (label, msg) = if active_folder == StandardFolder::Trash {
+                (
+                    "Delete permanently",
+                    Message::RequestExpungeFromTrash {
+                        account_id: item.account_id.clone(),
+                        thread_id: item.thread_id.clone(),
+                        subject: item.subject.clone(),
+                    },
+                )
+            } else {
+                (
+                    "Delete",
+                    Message::ThreadTriageRequested(
+                        item.account_id.clone(),
+                        item.thread_id.clone(),
+                        ThreadTriageAction::MoveToTrash,
+                    ),
+                )
+            };
+            tooltip_icon_button(
+                icons::IconKind::Delete,
+                icons::ICON_SIZE_SM,
+                button_size,
+                label,
+                IconButtonStyle::Danger { focused },
+                Some(msg),
+                tooltip::Position::Top,
+            )
+        }
+    }
 }
 
 /// Renders quiet static initial-sync skeleton rows (zero loading text, zero pulsing animations).

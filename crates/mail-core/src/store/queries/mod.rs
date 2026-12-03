@@ -3,6 +3,7 @@
 mod accounts;
 mod mailbox;
 mod preferences;
+mod triage;
 
 pub(crate) use mailbox::{
     query_account_unread_counts_sync, query_folder_counts_sync, query_thread_list_page_sync,

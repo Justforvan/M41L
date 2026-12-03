@@ -18,6 +18,7 @@ use crate::sync::folders::{RemoteMailbox, resolve_folder_mappings};
 use crate::sync::ingest::BodyState;
 
 pub(crate) use ingest::clear_non_pending_folder_messages_sync;
+pub(crate) use threading::recompute_thread_aggregates_sync;
 
 /// Per-folder sync cursor loaded from `folder_mappings`.
 #[derive(Debug, Clone, PartialEq, Eq)]

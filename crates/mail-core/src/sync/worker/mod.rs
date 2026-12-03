@@ -60,6 +60,7 @@ impl Default for SyncTimingConfig {
 #[derive(Debug, Clone, Copy)]
 enum WorkerCommand {
     ManualSync,
+    WakePendingOps,
     ReloadConfig { sync_now: bool },
     Shutdown,
 }
@@ -183,6 +184,16 @@ impl SyncSupervisor {
         let guard = self.workers.lock().await;
         if let Some(entry) = guard.get(account_id) {
             let _ = entry.cmd_tx.send(WorkerCommand::ReloadConfig { sync_now });
+            entry.interrupt.notify_one();
+        }
+    }
+
+    /// Wakes an online `AccountWorker` after optimistic triage enqueues `pending_ops`.
+    /// Workers that are offline (in backoff), manual-paused, or missing credentials ignore this wake.
+    pub async fn wake_account(&self, account_id: &AccountId) {
+        let guard = self.workers.lock().await;
+        if let Some(entry) = guard.get(account_id) {
+            let _ = entry.cmd_tx.send(WorkerCommand::WakePendingOps);
             entry.interrupt.notify_one();
         }
     }
