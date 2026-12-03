@@ -1,0 +1,480 @@
+//! Transactional SQLite queries for folder mappings, 90-day message ingestion, JWZ-lite merges, and blob GC.
+
+mod ingest;
+mod threading;
+
+use std::collections::{HashMap, HashSet};
+
+use jiff::Timestamp;
+use rusqlite::{Connection as SyncConnection, OptionalExtension};
+
+use super::SqliteStore;
+use crate::domain::{
+    AccountId, FolderMapping, FolderMappingSource, MessageId, ProviderKind, StandardFolder,
+    ThreadId, canonical_remote_folder_name,
+};
+use crate::error::CoreError;
+use crate::sync::folders::{RemoteMailbox, resolve_folder_mappings};
+use crate::sync::ingest::BodyState;
+
+pub(crate) use ingest::clear_non_pending_folder_messages_sync;
+
+/// Per-folder sync cursor loaded from `folder_mappings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSyncCursor {
+    pub standard_folder: StandardFolder,
+    pub remote_folder_name: String,
+    pub uidvalidity: Option<u32>,
+    pub last_synced_uid: Option<u32>,
+}
+
+/// Lossless merge notification returned from `ingest_parsed_messages`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMergeRecord {
+    pub account_id: AccountId,
+    pub surviving_thread_id: ThreadId,
+    pub merged_thread_ids: Vec<ThreadId>,
+}
+
+/// Outcome of a transactional message ingestion batch.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IngestOutcome {
+    pub inserted: usize,
+    pub updated: usize,
+    pub merges: Vec<ThreadMergeRecord>,
+}
+
+impl SqliteStore {
+    /// Lists all `(account_id, message_id, blob_uuid)` tuples currently referenced by `attachments`.
+    pub async fn list_referenced_blobs(
+        &self,
+    ) -> Result<HashSet<(String, String, String)>, CoreError> {
+        self.read_pool
+            .read("list_referenced_blobs", |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT account_id, message_id, blob_uuid \
+                     FROM attachments WHERE blob_uuid IS NOT NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Loads current manual folder overrides for `account_id`.
+    pub async fn load_manual_folder_overrides(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<HashMap<StandardFolder, String>, CoreError> {
+        let acct_id = account_id.clone();
+        self.read_pool
+            .read("load_manual_folder_overrides", move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT standard_folder, remote_folder_name \
+                     FROM folder_mappings \
+                     WHERE account_id = ?1 AND source = 'manual_override'",
+                )?;
+                let mut map = HashMap::new();
+                let mut rows = stmt.query(rusqlite::params![acct_id.as_str()])?;
+                while let Some(row) = rows.next()? {
+                    let sf_raw: String = row.get(0)?;
+                    let remote: String = row.get(1)?;
+                    if let Ok(sf) = StandardFolder::from_db_str(&sf_raw) {
+                        map.insert(sf, remote);
+                    }
+                }
+                Ok(map)
+            })
+            .await
+    }
+
+    /// Persists discovered remote mailboxes and atomically resolves + persists `folder_mappings`
+    /// from the live `manual_override` rows inside one `BEGIN IMMEDIATE` transaction, preserving
+    /// sync cursors for unchanged folder names and clearing stale non-pending rows on remap.
+    pub async fn persist_folder_discovery(
+        &self,
+        account_id: &AccountId,
+        provider_kind: ProviderKind,
+        discovered: Vec<RemoteMailbox>,
+    ) -> Result<Vec<FolderSyncCursor>, CoreError> {
+        let acct_id = account_id.clone();
+        let now_ms = Timestamp::now().as_millisecond();
+
+        self.write_immediate_core("persist_folder_discovery", move |conn| {
+            // 1. Replace discovered remote_folders for this account.
+            conn.execute(
+                "DELETE FROM remote_folders WHERE account_id = ?1",
+                rusqlite::params![acct_id.as_str()],
+            )
+            .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+
+            let mut seen_remote = HashSet::new();
+            for mb in &discovered {
+                if !mb.selectable || mb.name.is_empty() {
+                    continue;
+                }
+                let canonical = canonical_remote_folder_name(&mb.name);
+                if !seen_remote.insert(canonical.clone()) {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO remote_folders (account_id, remote_folder_name, special_use, updated_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        acct_id.as_str(),
+                        canonical,
+                        mb.special_use.map(|s| s.as_db_str()),
+                        now_ms,
+                    ],
+                )
+                .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+            }
+
+            // 2. Snapshot existing folder_mappings cursors and live manual overrides inside this txn.
+            let mut existing_cursors: HashMap<String, (String, Option<u32>, Option<u32>)> =
+                HashMap::new();
+            let mut manual_overrides: HashMap<StandardFolder, String> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT standard_folder, remote_folder_name, source, uidvalidity, last_synced_uid \
+                         FROM folder_mappings WHERE account_id = ?1",
+                    )
+                    .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                let mut rows = stmt
+                    .query(rusqlite::params![acct_id.as_str()])
+                    .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?
+                {
+                    let sf: String = row
+                        .get(0)
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    let remote: String = row
+                        .get(1)
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    let source: String = row
+                        .get(2)
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    let uv: Option<u32> = row
+                        .get(3)
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    let last_uid: Option<u32> = row
+                        .get(4)
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    if source == FolderMappingSource::ManualOverride.as_db_str()
+                        && let Ok(parsed_sf) = StandardFolder::from_db_str(&sf)
+                    {
+                        manual_overrides.insert(parsed_sf, remote.clone());
+                    }
+                    existing_cursors.insert(sf, (remote, uv, last_uid));
+                }
+            }
+
+            let resolved =
+                resolve_folder_mappings(&acct_id, provider_kind, &discovered, &manual_overrides);
+
+            // Clear old rows for any previously mapped standard_folder that is now absent from
+            // `resolved` or mapped to a different remote folder.
+            let resolved_by_sf: HashMap<&str, &str> = resolved
+                .iter()
+                .map(|m| (m.standard_folder.as_db_str(), m.remote_folder_name.as_str()))
+                .collect();
+            for (sf_key, (old_remote, _, _)) in &existing_cursors {
+                let changed_or_removed = resolved_by_sf
+                    .get(sf_key.as_str())
+                    .is_none_or(|&new_remote| new_remote != old_remote.as_str());
+                if changed_or_removed {
+                    clear_non_pending_folder_messages_sync(conn, &acct_id, old_remote)
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                }
+            }
+
+            // Replace folder_mappings atomically to avoid transient UNIQUE(account_id, remote_folder_name) swaps.
+            conn.execute(
+                "DELETE FROM folder_mappings WHERE account_id = ?1",
+                rusqlite::params![acct_id.as_str()],
+            )
+            .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+
+            let mut cursors = Vec::with_capacity(resolved.len());
+            for mapping in &resolved {
+                let sf_key = mapping.standard_folder.as_db_str();
+                let canonical = canonical_remote_folder_name(&mapping.remote_folder_name);
+                let (uidvalidity, last_synced_uid) = existing_cursors
+                    .get(sf_key)
+                    .filter(|(old_remote, _, _)| old_remote == &canonical)
+                    .map(|(_, uv, uid)| (*uv, *uid))
+                    .unwrap_or((None, None));
+
+                conn.execute(
+                    "INSERT INTO folder_mappings ( \
+                        account_id, standard_folder, remote_folder_name, source, \
+                        uidvalidity, last_synced_uid, updated_at_ms \
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        acct_id.as_str(),
+                        sf_key,
+                        canonical,
+                        mapping.source.as_db_str(),
+                        uidvalidity,
+                        last_synced_uid,
+                        now_ms,
+                    ],
+                )
+                .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+
+                cursors.push(FolderSyncCursor {
+                    standard_folder: mapping.standard_folder,
+                    remote_folder_name: canonical,
+                    uidvalidity,
+                    last_synced_uid,
+                });
+            }
+
+            Ok(cursors)
+        })
+        .await
+    }
+
+    /// Updates `uidvalidity` and `last_synced_uid` for one mapped folder.
+    ///
+    /// When `uidvalidity` changes (`uidvalidity_changed`), overwrites `last_synced_uid` directly
+    /// (including `None` for an empty mailbox) instead of keeping the old epoch's high watermark.
+    pub async fn update_folder_sync_cursor(
+        &self,
+        account_id: &AccountId,
+        standard_folder: StandardFolder,
+        uidvalidity: u32,
+        last_synced_uid: Option<u32>,
+        uidvalidity_changed: bool,
+    ) -> Result<(), CoreError> {
+        let acct_id = account_id.clone();
+        let now_ms = Timestamp::now().as_millisecond();
+        self.write_immediate("update_folder_sync_cursor", move |conn| {
+            if uidvalidity_changed {
+                conn.execute(
+                    "UPDATE folder_mappings \
+                     SET uidvalidity = ?1, last_synced_uid = ?2, updated_at_ms = ?3 \
+                     WHERE account_id = ?4 AND standard_folder = ?5",
+                    rusqlite::params![
+                        uidvalidity,
+                        last_synced_uid,
+                        now_ms,
+                        acct_id.as_str(),
+                        standard_folder.as_db_str(),
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE folder_mappings \
+                     SET uidvalidity = ?1, last_synced_uid = COALESCE(?2, last_synced_uid), updated_at_ms = ?3 \
+                     WHERE account_id = ?4 AND standard_folder = ?5",
+                    rusqlite::params![
+                        uidvalidity,
+                        last_synced_uid,
+                        now_ms,
+                        acct_id.as_str(),
+                        standard_folder.as_db_str(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Clears non-pending local messages for `(account_id, remote_folder_name)` when `UIDVALIDITY` resets.
+    pub async fn clear_folder_messages_for_uidvalidity_reset(
+        &self,
+        account_id: &AccountId,
+        remote_folder_name: &str,
+    ) -> Result<(), CoreError> {
+        let acct_id = account_id.clone();
+        let remote = canonical_remote_folder_name(remote_folder_name);
+        self.write_immediate("clear_folder_messages_uidvalidity", move |conn| {
+            clear_non_pending_folder_messages_sync(conn, &acct_id, &remote)
+        })
+        .await
+    }
+
+    /// Looks up existing `(message_id, body_state)` for `(account_id, remote_folder_name, uidvalidity, uid)`
+    /// before Copy-Commit-Sweep blob writes so already-`Cached` UIDs skip duplicate blob writes and
+    /// `HeadersOnly -> Cached` upgrades write inline blobs under the existing `message_id`.
+    pub async fn lookup_existing_messages_by_uid(
+        &self,
+        account_id: &AccountId,
+        remote_folder_name: &str,
+        uidvalidity: u32,
+        uids: &[u32],
+    ) -> Result<HashMap<u32, (MessageId, BodyState)>, CoreError> {
+        if uids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let acct_id = account_id.clone();
+        let remote = canonical_remote_folder_name(remote_folder_name);
+        let uids_vec = uids.to_vec();
+        self.read_pool
+            .read("lookup_existing_messages_by_uid", move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT message_id, body_state FROM messages \
+                     WHERE account_id = ?1 AND remote_folder_name = ?2 \
+                       AND uidvalidity = ?3 AND uid = ?4",
+                )?;
+                let mut map = HashMap::new();
+                for uid in uids_vec {
+                    if let Some((raw_id, state_raw)) = stmt
+                        .query_row(
+                            rusqlite::params![acct_id.as_str(), remote, uidvalidity, uid],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                        && let Ok(msg_id) = MessageId::parse(&raw_id)
+                    {
+                        let state = if state_raw == "Cached" {
+                            BodyState::Cached
+                        } else {
+                            BodyState::HeadersOnly
+                        };
+                        map.insert(uid, (msg_id, state));
+                    }
+                }
+                Ok(map)
+            })
+            .await
+    }
+
+    /// Marks `accounts.initial_sync_completed = 1` if it was `0`, returning `true` on transition.
+    pub async fn mark_initial_sync_completed(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<bool, CoreError> {
+        let acct_id = account_id.clone();
+        self.write_immediate("mark_initial_sync_completed", move |conn| {
+            let changed = conn.execute(
+                "UPDATE accounts SET initial_sync_completed = 1 \
+                 WHERE account_id = ?1 AND initial_sync_completed = 0",
+                rusqlite::params![acct_id.as_str()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Returns whether `initial_sync_completed` is already `1` for `account_id`.
+    pub async fn is_initial_sync_completed(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<bool, CoreError> {
+        let acct_id = account_id.clone();
+        self.read_pool
+            .read("is_initial_sync_completed", move |conn| {
+                let flag: Option<i64> = conn
+                    .query_row(
+                        "SELECT initial_sync_completed FROM accounts WHERE account_id = ?1",
+                        rusqlite::params![acct_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(flag.unwrap_or(0) != 0)
+            })
+            .await
+    }
+}
+
+/// Loads `folder_mappings` for `account_id` inside an active read or write transaction.
+pub(crate) fn load_folder_mappings_inner(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+) -> rusqlite::Result<Vec<FolderMapping>> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, standard_folder, remote_folder_name, source \
+         FROM folder_mappings WHERE account_id = ?1 \
+         ORDER BY standard_folder ASC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![account_id.as_str()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let acct_raw: String = row.get(0)?;
+        let sf_raw: String = row.get(1)?;
+        let remote: String = row.get(2)?;
+        let src_raw: String = row.get(3)?;
+        out.push(FolderMapping {
+            account_id: AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+            standard_folder: StandardFolder::from_db_str(&sf_raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            remote_folder_name: remote,
+            source: FolderMappingSource::from_db_str(&src_raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads all `folder_mappings` across all accounts for `load_snapshot_inner`.
+pub(crate) fn load_all_folder_mappings_inner(
+    conn: &SyncConnection,
+) -> rusqlite::Result<Vec<FolderMapping>> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, standard_folder, remote_folder_name, source \
+         FROM folder_mappings ORDER BY account_id ASC, standard_folder ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let acct_raw: String = row.get(0)?;
+        let sf_raw: String = row.get(1)?;
+        let remote: String = row.get(2)?;
+        let src_raw: String = row.get(3)?;
+        out.push(FolderMapping {
+            account_id: AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+            standard_folder: StandardFolder::from_db_str(&sf_raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            remote_folder_name: remote,
+            source: FolderMappingSource::from_db_str(&src_raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads discovered selectable remote folders for `account_id`.
+pub(crate) fn load_remote_folders_inner(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT remote_folder_name FROM remote_folders \
+         WHERE account_id = ?1 ORDER BY remote_folder_name ASC",
+    )?;
+    stmt.query_map(rusqlite::params![account_id.as_str()], |row| row.get(0))?
+        .collect()
+}
+
+/// Loads all discovered selectable remote folders grouped by account ID.
+pub(crate) fn load_all_remote_folders_inner(
+    conn: &SyncConnection,
+) -> rusqlite::Result<HashMap<AccountId, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, remote_folder_name FROM remote_folders \
+         ORDER BY account_id ASC, remote_folder_name ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut map: HashMap<AccountId, Vec<String>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let acct_raw: String = row.get(0)?;
+        let remote: String = row.get(1)?;
+        let acct_id = AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        map.entry(acct_id).or_default().push(remote);
+    }
+    Ok(map)
+}

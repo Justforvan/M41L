@@ -1,0 +1,367 @@
+//! Unit and integration tests for Story 2.1: 90-day windowed IMAP sync, folder mapping,
+//! Copy-Commit-Sweep inline blobs, JWZ-lite threading, socket budgets, and MissingCredentials pause.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use rusqlite::Connection as SyncConnection;
+use tokio::sync::Notify;
+
+use super::folders::{RemoteMailbox, SpecialUse, resolve_folder_mappings};
+use super::ingest::{
+    BlobState, BodyState, MAX_ATTACHMENTS_PER_MESSAGE, RawImapMessage, SYNC_WINDOW_MS,
+    parse_imap_message,
+};
+use super::threading::{normalize_message_id, parse_reference_ids, resolve_thread_candidates};
+use super::worker::SyncTimingConfig;
+use crate::credentials::{CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString};
+use crate::domain::{
+    AccountId, AccountPreferenceUpdate, AddAccountRequest, FolderMappingSource, MessageId,
+    ProviderKind, StandardFolder, SyncConnectivity, SyncInterval, ThreadId, TlsMode,
+};
+use crate::error::CoreError;
+use crate::net::{
+    BoxFuture, ConnectionParams, FetchedFullMessage, FetchedHeader, IdleOutcome, ImapBackend,
+    ImapSyncSession, SelectedMailbox, SmtpBackend,
+};
+use crate::service::{CoreEvent, CoreHandle, NoopAccountRemovalHook, RefreshSignal};
+use crate::storage_paths::AppPaths;
+use crate::store::{LATEST_SCHEMA_VERSION, MIGRATION_0001_INIT};
+
+fn temp_paths(tag: &str) -> (PathBuf, AppPaths) {
+    let root = std::env::temp_dir().join(format!(
+        "m41l-sync-test-{tag}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    (root.clone(), AppPaths::from_root(root))
+}
+
+#[derive(Debug, Clone)]
+struct MockMessage {
+    uid: u32,
+    internal_date_ms: i64,
+    size_bytes: u64,
+    is_unread: bool,
+    is_starred: bool,
+    bodystructure: String,
+    header_bytes: Vec<u8>,
+    rfc822_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct MockFolder {
+    uidvalidity: u32,
+    special_use: Option<SpecialUse>,
+    messages: Vec<MockMessage>,
+}
+
+#[derive(Default)]
+struct MockImapState {
+    folders: HashMap<String, MockFolder>,
+    supports_idle: bool,
+    session_opens: usize,
+    fail_next_opens: usize,
+    fetch_rfc822_uids: Vec<u32>,
+    fetch_header_uids: Vec<u32>,
+}
+
+struct MockImapBackend {
+    state: Arc<StdMutex<MockImapState>>,
+}
+
+impl MockImapBackend {
+    fn new(state: MockImapState) -> Self {
+        Self {
+            state: Arc::new(StdMutex::new(state)),
+        }
+    }
+}
+
+impl ImapBackend for MockImapBackend {
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
+    fn verify_connection<'a>(
+        &'a self,
+        _params: &'a ConnectionParams,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn open_sync_session<'a>(
+        &'a self,
+        _params: &'a ConnectionParams,
+    ) -> BoxFuture<'a, Result<Box<dyn ImapSyncSession>, CoreError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let supports_idle = {
+                let mut g = state.lock().unwrap();
+                g.session_opens += 1;
+                if g.fail_next_opens > 0 {
+                    g.fail_next_opens -= 1;
+                    return Err(CoreError::ConnectionFailed {
+                        host: String::from("imap.example.com"),
+                        port: 993,
+                        reason: "mock_transient_open_failure",
+                    });
+                }
+                g.supports_idle
+            };
+            Ok(Box::new(MockImapSession {
+                state,
+                selected: None,
+                supports_idle,
+            }) as Box<dyn ImapSyncSession>)
+        })
+    }
+}
+
+struct MockImapSession {
+    state: Arc<StdMutex<MockImapState>>,
+    selected: Option<String>,
+    supports_idle: bool,
+}
+
+impl ImapSyncSession for MockImapSession {
+    fn supports_idle(&self) -> bool {
+        self.supports_idle
+    }
+
+    fn list_mailboxes(&mut self) -> BoxFuture<'_, Result<Vec<RemoteMailbox>, CoreError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let g = state.lock().unwrap();
+            let mut out: Vec<RemoteMailbox> = g
+                .folders
+                .iter()
+                .map(|(name, f)| RemoteMailbox {
+                    name: name.clone(),
+                    special_use: f.special_use,
+                    selectable: true,
+                })
+                .collect();
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(out)
+        })
+    }
+
+    fn select_mailbox<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<SelectedMailbox, CoreError>> {
+        let state = Arc::clone(&self.state);
+        let name_owned = name.to_owned();
+        Box::pin(async move {
+            let g = state.lock().unwrap();
+            let found = g
+                .folders
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&name_owned));
+            let Some((actual_name, folder)) = found else {
+                return Err(CoreError::ConnectionFailed {
+                    host: String::from("mock.imap"),
+                    port: 993,
+                    reason: "folder_not_found",
+                });
+            };
+            let uv = folder.uidvalidity;
+            let exists = folder.messages.len() as u32;
+            let actual = actual_name.clone();
+            drop(g);
+            self.selected = Some(actual);
+            Ok(SelectedMailbox {
+                uidvalidity: uv,
+                exists,
+            })
+        })
+    }
+
+    fn uid_search_since<'a>(
+        &'a mut self,
+        _since_date_imap: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u32>, CoreError>> {
+        let state = Arc::clone(&self.state);
+        let selected = self.selected.clone();
+        Box::pin(async move {
+            let cutoff = Timestamp::now().as_millisecond().saturating_sub(SYNC_WINDOW_MS);
+            let g = state.lock().unwrap();
+            let Some(name) = selected else {
+                return Ok(Vec::new());
+            };
+            let Some(folder) = g.folders.get(&name) else {
+                return Ok(Vec::new());
+            };
+            let mut uids: Vec<u32> = folder
+                .messages
+                .iter()
+                .filter(|m| m.internal_date_ms >= cutoff)
+                .map(|m| m.uid)
+                .collect();
+            uids.sort_unstable();
+            Ok(uids)
+        })
+    }
+
+    fn uid_search_all(&mut self) -> BoxFuture<'_, Result<Vec<u32>, CoreError>> {
+        let state = Arc::clone(&self.state);
+        let selected = self.selected.clone();
+        Box::pin(async move {
+            let g = state.lock().unwrap();
+            let Some(name) = selected else {
+                return Ok(Vec::new());
+            };
+            let Some(folder) = g.folders.get(&name) else {
+                return Ok(Vec::new());
+            };
+            let mut uids: Vec<u32> = folder.messages.iter().map(|m| m.uid).collect();
+            uids.sort_unstable();
+            Ok(uids)
+        })
+    }
+
+    fn uid_fetch_headers<'a>(
+        &'a mut self,
+        uids: &'a [u32],
+    ) -> BoxFuture<'a, Result<Vec<FetchedHeader>, CoreError>> {
+        let state = Arc::clone(&self.state);
+        let selected = self.selected.clone();
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        Box::pin(async move {
+            let mut g = state.lock().unwrap();
+            g.fetch_header_uids.extend(uids.iter().copied());
+            let Some(name) = selected else {
+                return Ok(Vec::new());
+            };
+            let Some(folder) = g.folders.get(&name) else {
+                return Ok(Vec::new());
+            };
+            Ok(folder
+                .messages
+                .iter()
+                .filter(|m| wanted.contains(&m.uid))
+                .map(|m| FetchedHeader {
+                    uid: m.uid,
+                    internal_date_ms: Some(m.internal_date_ms),
+                    size_bytes: m.size_bytes,
+                    is_unread: m.is_unread,
+                    is_starred: m.is_starred,
+                    bodystructure_json: Some(m.bodystructure.clone()),
+                    header_bytes: m.header_bytes.clone(),
+                })
+                .collect())
+        })
+    }
+
+    fn uid_fetch_rfc822<'a>(
+        &'a mut self,
+        uids: &'a [u32],
+    ) -> BoxFuture<'a, Result<Vec<FetchedFullMessage>, CoreError>> {
+        let state = Arc::clone(&self.state);
+        let selected = self.selected.clone();
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        Box::pin(async move {
+            let mut g = state.lock().unwrap();
+            g.fetch_rfc822_uids.extend(uids.iter().copied());
+            let Some(name) = selected else {
+                return Ok(Vec::new());
+            };
+            let Some(folder) = g.folders.get(&name) else {
+                return Ok(Vec::new());
+            };
+            Ok(folder
+                .messages
+                .iter()
+                .filter(|m| wanted.contains(&m.uid))
+                .map(|m| FetchedFullMessage {
+                    uid: m.uid,
+                    internal_date_ms: Some(m.internal_date_ms),
+                    size_bytes: m.size_bytes,
+                    is_unread: m.is_unread,
+                    is_starred: m.is_starred,
+                    bodystructure_json: Some(m.bodystructure.clone()),
+                    rfc822_bytes: m.rfc822_bytes.clone(),
+                })
+                .collect())
+        })
+    }
+
+    fn idle_until(
+        &mut self,
+        max_duration: Duration,
+        interrupt: Arc<Notify>,
+    ) -> BoxFuture<'_, Result<IdleOutcome, CoreError>> {
+        Box::pin(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(max_duration) => Ok(IdleOutcome::CycleElapsed),
+                _ = interrupt.notified() => Ok(IdleOutcome::Interrupted),
+            }
+        })
+    }
+
+    fn logout(self: Box<Self>) -> BoxFuture<'static, Result<(), CoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct OkSmtpBackend;
+impl SmtpBackend for OkSmtpBackend {
+    fn verify_connection<'a>(
+        &'a self,
+        _params: &'a ConnectionParams,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct CountingMissingCredStore {
+    get_calls: AtomicUsize,
+}
+
+impl CredentialStore for CountingMissingCredStore {
+    fn set(
+        &self,
+        _account_id: &AccountId,
+        _slot: CredentialSlot,
+        _secret: &SecretString,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn get(&self, account_id: &AccountId, _slot: CredentialSlot) -> Result<SecretString, CoreError> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        Err(CoreError::MissingCredentials {
+            account_id: account_id.clone(),
+        })
+    }
+
+    fn delete(&self, _account_id: &AccountId, _slot: CredentialSlot) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+fn sample_add_request() -> AddAccountRequest {
+    AddAccountRequest {
+        provider_kind: ProviderKind::Custom,
+        display_name: String::from("Work"),
+        from_email: String::from("alice@example.com"),
+        imap_host: String::from("imap.example.com"),
+        imap_port: 993,
+        imap_tls_mode: TlsMode::ImplicitTls,
+        imap_username: String::from("alice@example.com"),
+        imap_password: SecretString::new("secret-imap"),
+        smtp_host: String::from("smtp.example.com"),
+        smtp_port: 587,
+        smtp_tls_mode: TlsMode::RequiredStartTls,
+        smtp_username: String::from("alice@example.com"),
+        smtp_password: SecretString::new("secret-smtp"),
+    }
+}
+
+
+mod integration;
+mod unit;

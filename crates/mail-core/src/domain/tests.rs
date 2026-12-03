@@ -1,0 +1,315 @@
+use serde::Deserialize;
+use serde::de::IntoDeserializer;
+use serde::de::value::Error as DeError;
+
+use super::{
+    AccountId, AddAccountRequest, ProviderKind, SenderIdentityId, TlsMode,
+    UpdateAccountConnectionRequest, validate_account_request, validate_email_address,
+    validate_host, validate_sender_identity_input, validate_update_account_connection_request,
+};
+use crate::credentials::SecretString;
+use crate::error::CoreError;
+
+fn sample_icloud_request() -> AddAccountRequest {
+    AddAccountRequest {
+        provider_kind: ProviderKind::ICloud,
+        display_name: String::from("M41"),
+        from_email: String::from("hello@m41domain.example"),
+        imap_host: String::from("imap.mail.me.com"),
+        imap_port: 993,
+        imap_tls_mode: TlsMode::ImplicitTls,
+        imap_username: String::from("alice"),
+        imap_password: SecretString::new("app-specific-password"),
+        smtp_host: String::from("smtp.mail.me.com"),
+        smtp_port: 587,
+        smtp_tls_mode: TlsMode::RequiredStartTls,
+        smtp_username: String::from("alice@icloud.com"),
+        smtp_password: SecretString::new("app-specific-password"),
+    }
+}
+
+#[test]
+fn id_deserialization_validates_uuids() {
+    let acct = AccountId::new_v7();
+    let ident = SenderIdentityId::new_v7();
+
+    let acct_ok: Result<AccountId, DeError> =
+        AccountId::deserialize(acct.as_str().into_deserializer());
+    let ident_ok: Result<SenderIdentityId, DeError> =
+        SenderIdentityId::deserialize(ident.as_str().into_deserializer());
+    assert_eq!(acct_ok.expect("valid acct"), acct);
+    assert_eq!(ident_ok.expect("valid ident"), ident);
+
+    let empty_acct: Result<AccountId, DeError> = AccountId::deserialize("".into_deserializer());
+    let bad_acct: Result<AccountId, DeError> =
+        AccountId::deserialize("not-a-uuid".into_deserializer());
+    let bad_ident: Result<SenderIdentityId, DeError> =
+        SenderIdentityId::deserialize("bad".into_deserializer());
+    assert!(empty_acct.is_err());
+    assert!(bad_acct.is_err());
+    assert!(bad_ident.is_err());
+}
+
+#[test]
+fn icloud_smtp_username_requires_at_icloud_com() {
+    let mut req = sample_icloud_request();
+    assert!(validate_account_request(&req).is_ok());
+
+    req.smtp_username = String::from("alice");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation(
+            "iCloud SMTP username must end with @icloud.com"
+        ))
+    );
+
+    req.smtp_username = String::from("alice@example.com");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation(
+            "iCloud SMTP username must end with @icloud.com"
+        ))
+    );
+
+    req.smtp_username = String::from("@icloud.com");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation(
+            "iCloud SMTP username must end with @icloud.com"
+        ))
+    );
+}
+
+#[test]
+fn validates_from_email_host_port_and_passwords() {
+    assert!(validate_email_address("hello@m41domain.example").is_ok());
+    assert!(validate_email_address("user+tag.1@sub.m41domain.example").is_ok());
+    assert!(validate_email_address("missing-at.example").is_err());
+    assert!(validate_email_address("bad space@example.com").is_err());
+    assert!(validate_email_address("crlf@example.com\r\n").is_err());
+    assert!(validate_email_address("user@nodot").is_err());
+    assert!(validate_email_address("a(b)@example.com").is_err());
+    assert!(validate_email_address("a[b]@example.com").is_err());
+    assert!(validate_email_address("a:b@example.com").is_err());
+    assert!(validate_email_address("alíce@example.com").is_err());
+    let local_65 = format!("{}@example.com", "a".repeat(65));
+    assert!(validate_email_address(&local_65).is_err());
+    let domain_254 = format!(
+        "a@{}.{}.{}.{}.com",
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(63),
+        "e".repeat(61)
+    );
+    assert!(validate_email_address(&domain_254).is_err());
+    let total_255 = format!(
+        "{}@{}.{}.{}.com",
+        "a".repeat(64),
+        "b".repeat(62),
+        "c".repeat(62),
+        "d".repeat(60)
+    );
+    assert_eq!(total_255.len(), 255);
+    assert!(validate_email_address(&total_255).is_err());
+
+    assert!(validate_host("imap.mail.me.com").is_ok());
+    assert!(validate_host("localhost").is_ok());
+    assert!(validate_host("127.0.0.1").is_ok());
+    assert!(validate_host("").is_err());
+    assert!(validate_host("bad host").is_err());
+    assert!(validate_host("imap.example.com:993").is_err());
+    assert!(validate_host("host\r\n").is_err());
+
+    let mut req = sample_icloud_request();
+    req.imap_port = 0;
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("Invalid IMAP port"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.smtp_port = 0;
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("Invalid SMTP port"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.from_email = String::from("bad\r\n@example.com");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("Invalid From email address"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.imap_password = SecretString::new("🔐".repeat(501));
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation(
+            "Password exceeds 1000 UTF-16 code units"
+        ))
+    );
+
+    let mut req = sample_icloud_request();
+    req.display_name = String::from("   ");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("Name is required"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.display_name = String::from("Bad\r\nName");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("Name is required"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.imap_username = String::from("  ");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("IMAP username is required"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.imap_username = String::from("alice\r\nLOGIN");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("IMAP username is required"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.provider_kind = ProviderKind::Custom;
+    req.smtp_username = String::from("  ");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("SMTP username is required"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.provider_kind = ProviderKind::Custom;
+    req.smtp_username = String::from("bob\nAUTH");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("SMTP username is required"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.smtp_password = SecretString::new("");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation("Password is required"))
+    );
+
+    let mut req = sample_icloud_request();
+    req.smtp_password = SecretString::new("pass\0word");
+    assert_eq!(
+        validate_account_request(&req),
+        Err(CoreError::Validation(
+            "Password contains invalid control characters"
+        ))
+    );
+}
+
+#[test]
+fn validates_update_account_connection_and_sender_identity_inputs() {
+    let base = UpdateAccountConnectionRequest {
+        account_id: AccountId::new_v7(),
+        provider_kind: ProviderKind::ICloud,
+        display_name: String::from("M41"),
+        imap_host: String::from("imap.mail.me.com"),
+        imap_port: 993,
+        imap_tls_mode: TlsMode::ImplicitTls,
+        imap_username: String::from("alice"),
+        imap_password: None,
+        smtp_host: String::from("smtp.mail.me.com"),
+        smtp_port: 587,
+        smtp_tls_mode: TlsMode::RequiredStartTls,
+        smtp_username: String::from("alice@icloud.com"),
+        smtp_password: None,
+    };
+    assert!(validate_update_account_connection_request(&base).is_ok());
+
+    // Replacement password debug output must redact raw secret and validate rules.
+    let mut with_pw = base.clone();
+    with_pw.imap_password = Some(SecretString::new("new-secret-pw"));
+    with_pw.smtp_password = Some(SecretString::new("new-secret-pw"));
+    assert!(validate_update_account_connection_request(&with_pw).is_ok());
+    assert!(!format!("{with_pw:?}").contains("new-secret-pw"));
+
+    let mut bad_pw = base.clone();
+    bad_pw.imap_password = Some(SecretString::new(""));
+    assert_eq!(
+        validate_update_account_connection_request(&bad_pw),
+        Err(CoreError::Validation("Password is required"))
+    );
+
+    let mut bad_pw_ctrl = base.clone();
+    bad_pw_ctrl.smtp_password = Some(SecretString::new("bad\npass"));
+    assert_eq!(
+        validate_update_account_connection_request(&bad_pw_ctrl),
+        Err(CoreError::Validation(
+            "Password contains invalid control characters"
+        ))
+    );
+
+    let mut bad_pw_len = base.clone();
+    bad_pw_len.imap_password = Some(SecretString::new("🔐".repeat(501)));
+    assert_eq!(
+        validate_update_account_connection_request(&bad_pw_len),
+        Err(CoreError::Validation(
+            "Password exceeds 1000 UTF-16 code units"
+        ))
+    );
+
+    let mut bad_icloud = base.clone();
+    bad_icloud.smtp_username = String::from("alice@custom.example");
+    assert_eq!(
+        validate_update_account_connection_request(&bad_icloud),
+        Err(CoreError::Validation(
+            "iCloud SMTP username must end with @icloud.com"
+        ))
+    );
+
+    let mut bad_host = base.clone();
+    bad_host.imap_host = String::from("bad host");
+    assert_eq!(
+        validate_update_account_connection_request(&bad_host),
+        Err(CoreError::Validation("Invalid server host"))
+    );
+
+    let mut bad_port = base.clone();
+    bad_port.smtp_port = 0;
+    assert_eq!(
+        validate_update_account_connection_request(&bad_port),
+        Err(CoreError::Validation("Invalid SMTP port"))
+    );
+
+    let mut empty_name = base.clone();
+    empty_name.display_name = String::from("  ");
+    assert_eq!(
+        validate_update_account_connection_request(&empty_name),
+        Err(CoreError::Validation("Name is required"))
+    );
+
+    let mut empty_user = base;
+    empty_user.imap_username = String::from("");
+    assert_eq!(
+        validate_update_account_connection_request(&empty_user),
+        Err(CoreError::Validation("IMAP username is required"))
+    );
+
+    assert!(validate_sender_identity_input("Support", "support@m41domain.example").is_ok());
+    assert_eq!(
+        validate_sender_identity_input("  ", "support@m41domain.example"),
+        Err(CoreError::Validation("Name is required"))
+    );
+    assert_eq!(
+        validate_sender_identity_input("Bad\nName", "support@m41domain.example"),
+        Err(CoreError::Validation("Name is required"))
+    );
+    assert_eq!(
+        validate_sender_identity_input("Support", "not-an-email"),
+        Err(CoreError::Validation("Invalid From email address"))
+    );
+}
