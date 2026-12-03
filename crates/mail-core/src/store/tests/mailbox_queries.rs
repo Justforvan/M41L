@@ -333,13 +333,16 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
 
     let acct = AccountId::new_v7();
     let tid = ThreadId::new_v7();
+    let tid_draft = ThreadId::new_v7();
     let acct_s = acct.as_str().to_owned();
     let tid_s = tid.as_str().to_owned();
+    let tid_draft_s = tid_draft.as_str().to_owned();
 
     store
         .write_immediate("seed_mixed_thread", move |conn| {
             insert_named_account(conn, &acct_s, "Main", 100)?;
             insert_thread(conn, &tid_s, &acct_s, 2_000)?;
+            insert_thread(conn, &tid_draft_s, &acct_s, 2_500)?;
 
             // 1 Inbox msg (read)
             insert_message(
@@ -375,7 +378,7 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
                 false,
                 false,
             )?;
-            // 1 Trash msg (unread, starred, newest!)
+            // 1 Trash msg (unread, starred, newer)
             insert_message(
                 conn,
                 MessageId::new_v7().as_str(),
@@ -391,6 +394,56 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
                 true,
                 true,
                 true,
+            )?;
+            // 1 Junk msg on the same thread (unread, starred, newest)
+            insert_message(
+                conn,
+                MessageId::new_v7().as_str(),
+                &acct_s,
+                &tid_s,
+                StandardFolder::Junk,
+                "Junk Sender",
+                "junk@example.test",
+                "Junk reply",
+                "Junk should not leak",
+                "2026-12-01T13:00:00Z",
+                4_000,
+                true,
+                true,
+                false,
+            )?;
+            // Separate thread with 1 Sent + 1 Drafts msg to verify Drafts isolation
+            insert_message(
+                conn,
+                MessageId::new_v7().as_str(),
+                &acct_s,
+                &tid_draft_s,
+                StandardFolder::Sent,
+                "Me",
+                "me@example.test",
+                "Draft thread",
+                "Sent part",
+                "2026-12-01T10:30:00Z",
+                1_500,
+                false,
+                false,
+                false,
+            )?;
+            insert_message(
+                conn,
+                MessageId::new_v7().as_str(),
+                &acct_s,
+                &tid_draft_s,
+                StandardFolder::Drafts,
+                "Me",
+                "me@example.test",
+                "Draft thread",
+                "Unsent draft body",
+                "2026-12-01T11:30:00Z",
+                2_500,
+                false,
+                false,
+                false,
             )?;
             Ok(())
         })
@@ -449,7 +502,56 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
     assert_eq!(trash_row.latest_message_at_ms, 3_000);
     assert_eq!(trash_row.snippet, "Should not leak into Inbox");
 
-    // Folder counts & account unread counts (Trash unread must NOT inflate Inbox unread).
+    let acct_for_junk = acct.clone();
+    let junk_page = store
+        .read_pool()
+        .read("query_junk", move |conn| {
+            query_thread_list_page_sync(
+                conn,
+                &ThreadListQuery {
+                    scope: MailboxScope::Account(acct_for_junk),
+                    folder: StandardFolder::Junk,
+                    offset: 0,
+                    limit: 50,
+                },
+            )
+        })
+        .await
+        .expect("junk");
+
+    assert_eq!(junk_page.total_count, 1);
+    let junk_row = &junk_page.rows[0];
+    assert_eq!(junk_row.message_count, 1);
+    assert!(junk_row.is_unread);
+    assert!(junk_row.is_starred);
+    assert!(!junk_row.has_attachments);
+    assert_eq!(junk_row.latest_message_at_ms, 4_000);
+    assert_eq!(junk_row.snippet, "Junk should not leak");
+
+    let acct_for_drafts = acct.clone();
+    let drafts_page = store
+        .read_pool()
+        .read("query_drafts", move |conn| {
+            query_thread_list_page_sync(
+                conn,
+                &ThreadListQuery {
+                    scope: MailboxScope::Account(acct_for_drafts),
+                    folder: StandardFolder::Drafts,
+                    offset: 0,
+                    limit: 50,
+                },
+            )
+        })
+        .await
+        .expect("drafts");
+
+    assert_eq!(drafts_page.total_count, 1);
+    let drafts_row = &drafts_page.rows[0];
+    assert_eq!(drafts_row.message_count, 1);
+    assert_eq!(drafts_row.latest_message_at_ms, 2_500);
+    assert_eq!(drafts_row.snippet, "Unsent draft body");
+
+    // Folder counts & account unread counts (Trash & Junk unread must NOT inflate Inbox unread).
     let counts = store
         .read_pool()
         .read("folder_counts", |conn| {
@@ -458,11 +560,11 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
         .await
         .expect("folder counts");
     assert_eq!(counts.inbox, 1);
-    assert_eq!(counts.sent, 1);
+    assert_eq!(counts.sent, 2);
     assert_eq!(counts.trash, 1);
-    assert_eq!(counts.drafts, 0);
+    assert_eq!(counts.drafts, 1);
     assert_eq!(counts.archive, 0);
-    assert_eq!(counts.junk, 0);
+    assert_eq!(counts.junk, 1);
 
     let unreads = store
         .read_pool()

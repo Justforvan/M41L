@@ -72,7 +72,7 @@ pub fn compute_virtual_window(
     };
 
     let first_visible = (safe_y / stride).floor() as u64;
-    let visible_rows = (safe_h / stride).ceil() as u64 + 1;
+    let visible_rows = ((safe_h / stride).ceil() as u64).saturating_add(1);
     let desired_limit = visible_rows
         .saturating_add(overscan_rows.saturating_mul(2))
         .max(20);
@@ -159,6 +159,8 @@ impl MailboxListState {
         self.folder_counts = FolderCounts::default();
         self.account_unread_counts.clear();
         self.page_loaded = false;
+        self.page_seq = self.page_seq.wrapping_add(1);
+        self.counts_seq = self.counts_seq.wrapping_add(1);
         self.scroll_offset_y = 0.0;
         self.compose_notice = None;
     }
@@ -477,6 +479,14 @@ impl AppState {
         self.mailbox.floating_menu = None;
         self.restored_focus = Some(FocusTarget::AccountTrigger);
         self.mailbox.compose_notice = None;
+        let scope = match scope {
+            MailboxScope::Account(id)
+                if !self.snapshot.accounts.iter().any(|a| a.account_id == id) =>
+            {
+                MailboxScope::AllMailboxes
+            }
+            other => other,
+        };
         if self.mailbox.scope == scope && self.mailbox.page_loaded {
             return Task::none();
         }

@@ -9,7 +9,7 @@ use mail_core::domain::{
     MailboxScope, StandardFolder, SyncConnectivity, SyncStatus, ThreadId, ThreadListPage,
     ThreadListRow,
 };
-use mail_core::service::CoreEvent;
+use mail_core::service::{CoreEvent, RefreshSignal};
 
 use super::{boot_test_core, dummy_account};
 use crate::app::mailbox_list::{
@@ -43,6 +43,11 @@ fn compute_virtual_window_slices_10k_rows_and_clamps_when_shrinking() {
     assert_eq!(empty.offset, 0);
     assert_eq!(empty.limit, 0);
     assert_eq!(empty.top_spacer_px, 0.0);
+
+    // Huge finite viewport height saturates cleanly without overflow panic.
+    let huge = compute_virtual_window(0.0, f32::MAX, 50, VIRTUAL_OVERSCAN_ROWS);
+    assert_eq!(huge.offset, 0);
+    assert_eq!(huge.limit, 50);
     assert_eq!(empty.bottom_spacer_px, 0.0);
 }
 
@@ -472,6 +477,144 @@ fn thread_page_counts_resize_refetch_snapshot_pruning_and_popover_add_account() 
     let add_seq = state.sign_in_seq;
     let _ = state.update(Message::AddAccountCompleted(add_seq, Ok(acct1)));
     assert_eq!(state.surface, ActiveSurface::MailboxList);
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn live_sync_events_logo_scroll_and_stale_scope_or_empty_reset_guards() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("ui-mailbox-live-guards", Ok(()), Ok(())));
+    let mut acct = dummy_account();
+    acct.initial_sync_completed = false;
+    let acct_id = acct.account_id.clone();
+
+    let mut snap = rt.block_on(core.snapshot()).expect("snapshot");
+    snap.accounts = vec![acct];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap.clone());
+    state.mailbox.page_loaded = true;
+    assert!(state.is_initial_sync_skeleton_active());
+
+    // 1. SyncStatusChanged with initial_sync_completed: true flips account flag, clears skeleton,
+    //    reloads mailbox data, and duplicate true does not re-trigger reload.
+    let page_seq_0 = state.mailbox.page_seq;
+    let counts_seq_0 = state.mailbox.counts_seq;
+    let done_status = SyncStatus {
+        account_id: acct_id.clone(),
+        connectivity: SyncConnectivity::Online,
+        pending_ops_count: 0,
+        initial_sync_completed: true,
+        missing_credentials: false,
+    };
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::SyncStatusChanged(
+        done_status.clone(),
+    )));
+    assert!(state.snapshot.accounts[0].initial_sync_completed);
+    assert!(!state.is_initial_sync_skeleton_active());
+    assert!(state.mailbox.page_seq > page_seq_0);
+    assert!(state.mailbox.counts_seq > counts_seq_0);
+
+    let page_seq_after_first = state.mailbox.page_seq;
+    let counts_seq_after_first = state.mailbox.counts_seq;
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::SyncStatusChanged(
+        done_status,
+    )));
+    assert_eq!(state.mailbox.page_seq, page_seq_after_first);
+    assert_eq!(state.mailbox.counts_seq, counts_seq_after_first);
+
+    // 2. MailboxUpdated & ThreadMerged reload mailbox data without reloading snapshot,
+    //    and are ignored while shutting_down == true.
+    let snap_seq_before = state.snapshot_seq;
+    let p_before = state.mailbox.page_seq;
+    let c_before = state.mailbox.counts_seq;
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::MailboxUpdated(
+        acct_id.clone(),
+    )));
+    assert_eq!(state.snapshot_seq, snap_seq_before);
+    assert!(state.mailbox.page_seq > p_before);
+    assert!(state.mailbox.counts_seq > c_before);
+
+    let p_before_merge = state.mailbox.page_seq;
+    let c_before_merge = state.mailbox.counts_seq;
+    let _ = state.update(Message::CoreControl(CoreEvent::ThreadMerged {
+        account_id: acct_id.clone(),
+        surviving_thread_id: ThreadId::new_v7(),
+        merged_thread_ids: vec![ThreadId::new_v7()],
+    }));
+    assert_eq!(state.snapshot_seq, snap_seq_before);
+    assert!(state.mailbox.page_seq > p_before_merge);
+    assert!(state.mailbox.counts_seq > c_before_merge);
+
+    state.shutting_down = true;
+    let p_shut = state.mailbox.page_seq;
+    let c_shut = state.mailbox.counts_seq;
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::MailboxUpdated(
+        acct_id.clone(),
+    )));
+    let _ = state.update(Message::CoreControl(CoreEvent::ThreadMerged {
+        account_id: acct_id,
+        surviving_thread_id: ThreadId::new_v7(),
+        merged_thread_ids: vec![],
+    }));
+    assert_eq!(state.mailbox.page_seq, p_shut);
+    assert_eq!(state.mailbox.counts_seq, c_shut);
+    state.shutting_down = false;
+
+    // 3. LogoScrollToTop closes floating menu, resets scroll_offset_y, and refetches only if offset > 0.
+    state.mailbox.floating_menu = Some(FloatingMenu::FolderDropdown { highlighted: 1 });
+    state.mailbox.scroll_offset_y = 640.0;
+    state.mailbox.page.offset = 10;
+    let p_before_logo = state.mailbox.page_seq;
+    let _ = state.update(Message::LogoScrollToTop);
+    assert_eq!(state.mailbox.floating_menu, None);
+    assert_eq!(state.mailbox.scroll_offset_y, 0.0);
+    assert!(state.mailbox.page_seq > p_before_logo);
+
+    state.mailbox.page.offset = 0;
+    let p_at_top = state.mailbox.page_seq;
+    let _ = state.update(Message::LogoScrollToTop);
+    assert_eq!(state.mailbox.page_seq, p_at_top);
+
+    // 4. SelectMailboxScope for a removed AccountId normalizes to AllMailboxes.
+    let removed_id = mail_core::domain::AccountId::new_v7();
+    let _ = state.update(Message::SelectMailboxScope(MailboxScope::Account(
+        removed_id,
+    )));
+    assert_eq!(state.mailbox.scope, MailboxScope::AllMailboxes);
+
+    // 5. Removing the last account bumps page_seq/counts_seq so in-flight responses are ignored.
+    let inflight_page_seq = state.mailbox.page_seq;
+    let inflight_counts_seq = state.mailbox.counts_seq;
+    let mut empty_snap = snap;
+    empty_snap.accounts.clear();
+    let snap_seq = state.snapshot_seq;
+    let _ = state.update(Message::SnapshotLoaded(snap_seq, Ok(empty_snap)));
+    let _ = state.update(Message::ThreadPageLoaded(
+        inflight_page_seq,
+        Ok(ThreadListPage {
+            total_count: 9,
+            offset: 0,
+            rows: vec![],
+        }),
+    ));
+    let _ = state.update(Message::MailboxCountsLoaded(
+        inflight_counts_seq,
+        Ok((
+            mail_core::domain::FolderCounts {
+                inbox: 9,
+                ..Default::default()
+            },
+            vec![],
+        )),
+    ));
+    assert_eq!(state.mailbox.page.total_count, 0);
+    assert_eq!(state.mailbox.folder_counts.inbox, 0);
+    assert!(!state.mailbox.page_loaded);
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(&root);
