@@ -130,6 +130,7 @@ pub struct MailboxListState {
     pub hovered_thread: Option<ThreadId>,
     pub focused_thread_row: Option<ThreadId>,
     pub focused_triage_control: Option<RowTriageControl>,
+    pub in_flight_triage: usize,
 }
 
 impl Default for MailboxListState {
@@ -157,6 +158,7 @@ impl MailboxListState {
             hovered_thread: None,
             focused_thread_row: None,
             focused_triage_control: None,
+            in_flight_triage: 0,
         }
     }
 
@@ -739,7 +741,8 @@ impl AppState {
         thread_id: ThreadId,
         subject: String,
     ) -> Task<Message> {
-        if self.shutting_down
+        if self.surface != super::ActiveSurface::MailboxList
+            || self.shutting_down
             || self.modal.is_some()
             || self.mailbox.floating_menu.is_some()
             || self.mailbox.folder != StandardFolder::Trash
@@ -760,7 +763,11 @@ impl AppState {
         thread_id: ThreadId,
         action: ThreadTriageAction,
     ) -> Task<Message> {
-        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+        if self.surface != super::ActiveSurface::MailboxList
+            || self.shutting_down
+            || self.modal.is_some()
+            || self.mailbox.floating_menu.is_some()
+        {
             return Task::none();
         }
         let active_folder = self.mailbox.folder;
@@ -831,6 +838,7 @@ impl AppState {
             ThreadTriageAction::ExpungeFromTrash => unreachable!(),
         }
 
+        self.mailbox.in_flight_triage = self.mailbox.in_flight_triage.saturating_add(1);
         let core = Arc::clone(&self.core);
         Task::perform(
             async move {
@@ -846,13 +854,19 @@ impl AppState {
         &mut self,
         result: Result<TriageOutcome, String>,
     ) -> Task<Message> {
+        self.mailbox.in_flight_triage = self.mailbox.in_flight_triage.saturating_sub(1);
         if self.shutting_down {
             return Task::none();
         }
+        let is_err = result.is_err();
         if let Err(err) = result {
             self.error_banner = Some(err);
         }
-        self.reload_mailbox_data_task()
+        if self.mailbox.in_flight_triage == 0 || is_err {
+            self.reload_mailbox_data_task()
+        } else {
+            Task::none()
+        }
     }
 
     pub(super) fn view_mailbox_list(&self) -> Element<'_, Message> {

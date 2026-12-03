@@ -383,6 +383,17 @@ async fn archive_and_move_to_trash_preserve_inline_sent_replies_and_validate_fol
             .await,
         Err(CoreError::Validation(_))
     ));
+    assert!(matches!(
+        store
+            .apply_thread_triage(
+                &acct_id,
+                &tid,
+                StandardFolder::Inbox,
+                ThreadTriageAction::ExpungeFromTrash,
+            )
+            .await,
+        Err(CoreError::Validation(_))
+    ));
 
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

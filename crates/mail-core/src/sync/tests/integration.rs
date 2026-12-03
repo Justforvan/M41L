@@ -1597,3 +1597,133 @@ async fn triage_thread_wakes_online_worker_and_ignores_manual_paused_and_backoff
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn triage_thread_wakes_non_idle_polling_worker() {
+    use crate::domain::ThreadTriageAction;
+
+    let (root, paths) = temp_paths("triage-wake-polling");
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+
+    let mut state = MockImapState {
+        supports_idle: false,
+        ..Default::default()
+    };
+    state.folders.insert(
+        String::from("INBOX"),
+        MockFolder {
+            uidvalidity: 21,
+            special_use: None,
+            messages: vec![MockMessage {
+                uid: 201,
+                internal_date_ms: now_ms - 10_000,
+                size_bytes: 120,
+                is_unread: true,
+                is_starred: false,
+                bodystructure: String::from("(\"TEXT\" \"PLAIN\")"),
+                header_bytes: b"From: b@example.com\r\nSubject: PollWake\r\nMessage-ID: <pw1@example.com>\r\n\r\n".to_vec(),
+                rfc822_bytes: b"From: b@example.com\r\nSubject: PollWake\r\nMessage-ID: <pw1@example.com>\r\n\r\nHi".to_vec(),
+            }],
+        },
+    );
+    let imap = Arc::new(MockImapBackend::new(state));
+    let smtp = Arc::new(OkSmtpBackend);
+    let creds = Arc::new(InMemoryCredentialStore::default());
+    let timing = SyncTimingConfig {
+        initial_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(60),
+        max_idle_cycle: Duration::from_secs(60),
+        poll_override: Some(Duration::from_secs(60)),
+    };
+
+    let core = CoreHandle::boot_with_ports_hook_and_timing(
+        paths.clone(),
+        creds,
+        Arc::clone(&imap) as Arc<dyn ImapBackend>,
+        smtp,
+        Arc::new(crate::service::NoopAccountRemovalHook),
+        timing,
+    )
+    .await
+    .expect("boot core");
+
+    let mut refresh_rx = core.subscribe_refresh();
+    let acct = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::Custom,
+            display_name: String::from("PollAcct"),
+            from_email: String::from("p@example.com"),
+            imap_host: String::from("imap.example.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("p"),
+            imap_password: SecretString::new("pw"),
+            smtp_host: String::from("smtp.example.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("p"),
+            smtp_password: SecretString::new("pw"),
+        })
+        .await
+        .expect("add account");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct.account_id
+                && st.connectivity == SyncConnectivity::Online
+                && st.initial_sync_completed
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("wait for online polling wait");
+
+    let page = core
+        .list_threads_page(crate::domain::ThreadListQuery {
+            scope: crate::domain::MailboxScope::Account(acct.account_id.clone()),
+            folder: StandardFolder::Inbox,
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .expect("list threads");
+    assert_eq!(page.rows.len(), 1);
+    let tid = page.rows[0].thread_id.clone();
+
+    let opens_before = imap.state.lock().unwrap().session_opens;
+    core.triage_thread(
+        &acct.account_id,
+        &tid,
+        StandardFolder::Inbox,
+        ThreadTriageAction::SetStarred(true),
+    )
+    .await
+    .expect("triage online polling worker");
+
+    let mut saw_syncing = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct.account_id
+            {
+                if st.connectivity == SyncConnectivity::Syncing {
+                    saw_syncing = true;
+                } else if saw_syncing && st.connectivity == SyncConnectivity::Online {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("polling worker must wake immediately before poll_override elapses");
+    assert!(
+        imap.state.lock().unwrap().session_opens > opens_before,
+        "polling worker must open a new sync session on WakePendingOps"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

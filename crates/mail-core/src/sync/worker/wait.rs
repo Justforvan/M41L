@@ -17,6 +17,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
     let mut idle_session: Option<(Box<dyn ImapSyncSession>, OwnedSemaphorePermit)> = None;
     let mut initial_boot = true;
     let mut run_sync_immediately = false;
+    let mut wake_pending = false;
     let mut missing_credentials_paused = false;
 
     loop {
@@ -25,7 +26,6 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
         }
         // Drain queued commands and coalesce multiple ManualSyncs into one immediate sync.
         let mut should_shutdown = false;
-        let mut wake_pending = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 WorkerCommand::Shutdown => {
@@ -80,12 +80,13 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
             }
         };
 
+        let should_wake = std::mem::take(&mut wake_pending);
         if initial_boot {
             initial_boot = false;
             if summary.sync_interval != SyncInterval::Manual {
                 run_sync_immediately = true;
             }
-        } else if wake_pending
+        } else if should_wake
             && !missing_credentials_paused
             && summary.sync_interval != SyncInterval::Manual
         {
@@ -152,6 +153,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                     // Coalesce any commands that arrived while this sync was in-flight.
                     let mut coalesced_resync = false;
                     let mut reloaded = false;
+                    let mut wake_during_sync = false;
                     while let Ok(cmd) = cmd_rx.try_recv() {
                         match cmd {
                             WorkerCommand::Shutdown => {
@@ -163,9 +165,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                                 // Fresh sync just finished; preserve any pending `coalesced_resync` from ReloadConfig.
                             }
                             WorkerCommand::WakePendingOps => {
-                                if summary.sync_interval != SyncInterval::Manual {
-                                    coalesced_resync = true;
-                                }
+                                wake_during_sync = true;
                             }
                             WorkerCommand::ReloadConfig { sync_now } => {
                                 backoff = ctx.timing.initial_backoff;
@@ -176,6 +176,14 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                                 }
                                 coalesced_resync |= sync_now;
                             }
+                        }
+                    }
+                    if wake_during_sync {
+                        if reloaded {
+                            // Re-evaluate against the freshly reloaded sync_interval on the next iteration.
+                            wake_pending = true;
+                        } else if summary.sync_interval != SyncInterval::Manual {
+                            coalesced_resync = true;
                         }
                     }
                     if should_shutdown {

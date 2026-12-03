@@ -903,3 +903,116 @@ fn triage_completion_stale_page_invalidation_and_folder_mismatch_guards() {
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn rapid_sequential_triage_defers_reload_until_all_in_flight_finish_and_guards_surface() {
+    use mail_core::domain::{ThreadTriageAction, TriageOutcome};
+
+    let (root, _paths, _creds, core) =
+        boot_test_core("mailbox-triage-inflight", Ok(()), Ok(())).await;
+    let mut snap = core.snapshot().await.expect("snap");
+    let acct = dummy_account();
+    let acct_id = acct.account_id.clone();
+    snap.accounts = vec![acct];
+
+    let tid_a = ThreadId::new_v7();
+    let tid_b = ThreadId::new_v7();
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    state.mailbox.page_loaded = true;
+    state.mailbox.page = ThreadListPage {
+        total_count: 2,
+        offset: 0,
+        rows: vec![
+            ThreadListRow {
+                thread_id: tid_a.clone(),
+                account_id: acct_id.clone(),
+                account_display_name: String::from("Work"),
+                sender_name: String::from("Alice"),
+                sender_address: String::from("alice@example.test"),
+                subject: String::from("Thread A"),
+                snippet: String::from("Snippet A"),
+                latest_message_at: String::from("2026-12-01T10:00:00Z"),
+                latest_message_at_ms: 2000,
+                is_unread: true,
+                is_starred: false,
+                has_attachments: false,
+                message_count: 1,
+            },
+            ThreadListRow {
+                thread_id: tid_b.clone(),
+                account_id: acct_id.clone(),
+                account_display_name: String::from("Work"),
+                sender_name: String::from("Bob"),
+                sender_address: String::from("bob@example.test"),
+                subject: String::from("Thread B"),
+                snippet: String::from("Snippet B"),
+                latest_message_at: String::from("2026-12-01T09:00:00Z"),
+                latest_message_at_ms: 1000,
+                is_unread: true,
+                is_starred: false,
+                has_attachments: false,
+                message_count: 1,
+            },
+        ],
+    };
+
+    // Rapid sequential optimistic triage: two in-flight operations.
+    let _ = state.update(Message::ThreadTriageRequested(
+        acct_id.clone(),
+        tid_a.clone(),
+        ThreadTriageAction::SetStarred(true),
+    ));
+    let _ = state.update(Message::ThreadTriageRequested(
+        acct_id.clone(),
+        tid_b.clone(),
+        ThreadTriageAction::SetStarred(true),
+    ));
+    assert_eq!(state.mailbox.in_flight_triage, 2);
+    assert!(state.mailbox.page.rows[0].is_starred);
+    assert!(state.mailbox.page.rows[1].is_starred);
+
+    // First completion must NOT trigger a reload while the second triage is still in flight.
+    let first_done = state.update(Message::ThreadTriageCompleted(Ok(TriageOutcome {
+        affected_messages: 1,
+        enqueued_ops: 1,
+    })));
+    assert_eq!(state.mailbox.in_flight_triage, 1);
+    assert_eq!(
+        first_done.units(),
+        0,
+        "first completion must not reload pre-commit snapshot while second triage is in flight"
+    );
+
+    // Final completion triggers reload.
+    let second_done = state.update(Message::ThreadTriageCompleted(Ok(TriageOutcome {
+        affected_messages: 1,
+        enqueued_ops: 1,
+    })));
+    assert_eq!(state.mailbox.in_flight_triage, 0);
+    assert!(
+        second_done.units() > 0,
+        "final completion must reload mailbox data"
+    );
+
+    // Non-MailboxList surface blocks queued triage and Trash expunge modal requests.
+    state.surface = ActiveSurface::Preferences;
+    state.mailbox.folder = StandardFolder::Trash;
+    let blocked_expunge = state.update(Message::RequestExpungeFromTrash {
+        account_id: acct_id.clone(),
+        thread_id: tid_a.clone(),
+        subject: String::from("Thread A"),
+    });
+    assert_eq!(blocked_expunge.units(), 0);
+    assert!(state.modal.is_none());
+
+    let blocked_triage = state.update(Message::ThreadTriageRequested(
+        acct_id,
+        tid_a,
+        ThreadTriageAction::SetRead(true),
+    ));
+    assert_eq!(blocked_triage.units(), 0);
+    assert_eq!(state.mailbox.in_flight_triage, 0);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -278,10 +278,24 @@ impl AppState {
         let return_focus = modal.return_focus.clone();
         self.modal = None;
         if let FocusTarget::ThreadDeleteButton(thread_id) = &return_focus {
-            self.mailbox.focused_thread_row = Some(thread_id.clone());
-            self.mailbox.focused_triage_control = Some(RowTriageControl::Delete);
+            if self.mailbox.folder == StandardFolder::Trash
+                && self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter()
+                    .any(|r| &r.thread_id == thread_id)
+            {
+                self.mailbox.focused_thread_row = Some(thread_id.clone());
+                self.mailbox.focused_triage_control = Some(RowTriageControl::Delete);
+                self.restored_focus = Some(return_focus);
+            } else {
+                self.mailbox.reconcile_row_interactions();
+                self.restored_focus = None;
+            }
+        } else {
+            self.restored_focus = Some(return_focus);
         }
-        self.restored_focus = Some(return_focus);
         Task::none()
     }
 

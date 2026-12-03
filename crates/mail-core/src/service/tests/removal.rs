@@ -525,6 +525,17 @@ async fn confirm_remove_account_fences_all_account_commands_during_step_1() {
             .unwrap_err(),
         CoreError::Validation("Account removal in progress")
     );
+    assert_eq!(
+        core.triage_thread(
+            &acct_a.account_id,
+            &crate::domain::ThreadId::new_v7(),
+            crate::domain::StandardFolder::Inbox,
+            crate::domain::ThreadTriageAction::SetRead(true),
+        )
+        .await
+        .unwrap_err(),
+        CoreError::Validation("Account removal in progress")
+    );
 
     // Unfenced sibling account remains inspectable while A is fenced.
     let sibling_insp = core
