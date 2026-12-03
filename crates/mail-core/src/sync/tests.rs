@@ -64,6 +64,7 @@ struct MockImapState {
     folders: HashMap<String, MockFolder>,
     supports_idle: bool,
     session_opens: usize,
+    fail_next_opens: usize,
     fetch_rfc822_uids: Vec<u32>,
     fetch_header_uids: Vec<u32>,
 }
@@ -101,6 +102,14 @@ impl ImapBackend for MockImapBackend {
             let supports_idle = {
                 let mut g = state.lock().unwrap();
                 g.session_opens += 1;
+                if g.fail_next_opens > 0 {
+                    g.fail_next_opens -= 1;
+                    return Err(CoreError::ConnectionFailed {
+                        host: String::from("imap.example.com"),
+                        port: 993,
+                        reason: "mock_transient_open_failure",
+                    });
+                }
                 g.supports_idle
             };
             Ok(Box::new(MockImapSession {
@@ -957,6 +966,17 @@ async fn end_to_end_sync_ingests_windowed_messages_inline_blobs_and_merges_late_
             .unwrap();
         assert_eq!(huge_state, "HeadersOnly");
 
+        // Worker must never invoke uid_fetch_rfc822 for >90d (UID 4) or >25 MB (UID 5) messages.
+        let rfc822_uids = imap.state.lock().unwrap().fetch_rfc822_uids.clone();
+        assert!(
+            rfc822_uids.contains(&1) && rfc822_uids.contains(&2) && rfc822_uids.contains(&3),
+            "expected recent <=25 MB UIDs 1, 2, 3 in fetch_rfc822_uids, got {rfc822_uids:?}"
+        );
+        assert!(
+            !rfc822_uids.contains(&4) && !rfc822_uids.contains(&5),
+            "UID 4 (>90d) and UID 5 (30 MB) must never be passed to uid_fetch_rfc822: {rfc822_uids:?}"
+        );
+
         let (msg_id, blob_uuid): (String, String) = conn
             .query_row(
                 "SELECT message_id, blob_uuid FROM attachments WHERE content_id = 'sig@cid' AND blob_state = 'Cached'",
@@ -1679,16 +1699,11 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
     store
         .persist_folder_discovery(
             &acct_id,
+            ProviderKind::Custom,
             vec![RemoteMailbox {
                 name: String::from("INBOX"),
                 special_use: None,
                 selectable: true,
-            }],
-            vec![crate::domain::FolderMapping {
-                account_id: acct_id.clone(),
-                standard_folder: StandardFolder::Inbox,
-                remote_folder_name: String::from("INBOX"),
-                source: FolderMappingSource::PresetFallback,
             }],
         )
         .await
@@ -1712,6 +1727,377 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
             .unwrap();
         assert_eq!(uv, 11);
         assert_eq!(last_uid, None, "UIDVALIDITY reset to empty mailbox must clear last_synced_uid");
+    }
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn html_snippet_stripper_handles_multibyte_utf8_after_lt_and_amp() {
+    let now_ms = Timestamp::now().as_millisecond();
+    let raw_html_email = concat!(
+        "From: alice@example.com\r\n",
+        "To: bob@example.com\r\n",
+        "Subject: UTF-8 HTML\r\n",
+        "Message-ID: <utf8-html@example.com>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<style>body{color:red}</style><日本語>Hello &日本語 & café &amp; world</日本語>",
+    );
+    let parsed = parse_imap_message(
+        &RawImapMessage {
+            standard_folder: StandardFolder::Inbox,
+            remote_folder_name: String::from("INBOX"),
+            uidvalidity: 1,
+            uid: 1,
+            internal_date_ms: Some(now_ms),
+            size_bytes: raw_html_email.len() as u64,
+            is_unread: true,
+            is_starred: false,
+            bodystructure_json: None,
+            raw_bytes: raw_html_email.as_bytes().to_vec(),
+            header_only: false,
+        },
+        now_ms,
+    );
+    assert!(
+        !parsed.snippet.contains("color:red"),
+        "style block must be stripped: {}",
+        parsed.snippet
+    );
+    assert!(
+        parsed.snippet.contains("Hello &日本語 & café & world"),
+        "multibyte UTF-8 text and entities must decode without panic: {}",
+        parsed.snippet
+    );
+}
+
+#[tokio::test]
+async fn worker_uidvalidity_rotation_hot_reload_sync_interval_and_manual_error_pause_work() {
+    let (root, paths) = temp_paths("worker-uv-hotreload-manual");
+    let creds = Arc::new(InMemoryCredentialStore::default());
+    let now_ms = Timestamp::now().as_millisecond();
+    let old_raw = b"From: a@example.com\r\nSubject: Old Epoch\r\nMessage-ID: <old-epoch@example.com>\r\n\r\nOld body";
+
+    let mut folders = HashMap::new();
+    folders.insert(
+        String::from("INBOX"),
+        MockFolder {
+            uidvalidity: 100,
+            special_use: None,
+            messages: vec![MockMessage {
+                uid: 50,
+                internal_date_ms: now_ms - 1_000,
+                size_bytes: old_raw.len() as u64,
+                is_unread: true,
+                is_starred: false,
+                bodystructure: String::from("TEXT/PLAIN"),
+                header_bytes: old_raw.to_vec(),
+                rfc822_bytes: old_raw.to_vec(),
+            }],
+        },
+    );
+    let imap = Arc::new(MockImapBackend::new(MockImapState {
+        folders,
+        supports_idle: true,
+        ..Default::default()
+    }));
+
+    let timing = SyncTimingConfig {
+        initial_backoff: Duration::from_millis(25),
+        max_backoff: Duration::from_millis(50),
+        max_idle_cycle: Duration::from_secs(5),
+        poll_override: Some(Duration::from_millis(60)),
+    };
+
+    let core = CoreHandle::boot_with_ports_hook_and_timing(
+        paths.clone(),
+        Arc::clone(&creds) as Arc<dyn CredentialStore>,
+        Arc::clone(&imap) as Arc<dyn ImapBackend>,
+        Arc::new(OkSmtpBackend),
+        Arc::new(NoopAccountRemovalHook),
+        timing,
+    )
+    .await
+    .expect("boot core");
+    let mut refresh_rx = core.subscribe_refresh();
+
+    let acct = core
+        .add_account(sample_add_request())
+        .await
+        .expect("add account");
+    let acct_id = acct.account_id.clone();
+
+    // 1. Wait for initial sync, then switch to Manual -> ManualPaused.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct_id
+                && st.initial_sync_completed
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial sync completed");
+
+    core.update_account_preferences(
+        &acct_id,
+        AccountPreferenceUpdate::SetSyncInterval {
+            sync_interval: SyncInterval::Manual,
+        },
+    )
+    .await
+    .expect("switch to Manual");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct_id
+                && st.connectivity == SyncConnectivity::ManualPaused
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("worker hot-reloads into ManualPaused");
+
+    // 2. While Manual, simulate transient IMAP failure on ManualSync: must emit Offline and NOT retry in background.
+    imap.state.lock().unwrap().fail_next_opens = 10;
+    let opens_before_err = imap.state.lock().unwrap().session_opens;
+    core.manual_sync(Some(acct_id.clone()))
+        .await
+        .expect("manual sync command sent");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct_id
+                && st.connectivity == SyncConnectivity::Offline
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Manual account emits Offline on failed ManualSync");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let opens_after_err = imap.state.lock().unwrap().session_opens;
+    assert_eq!(
+        opens_after_err,
+        opens_before_err + 1,
+        "Manual account must not background-retry after failed ManualSync"
+    );
+    imap.state.lock().unwrap().fail_next_opens = 0;
+
+    // 3. Rotate UIDVALIDITY (100 -> 200) with a lower UID (10 < 50), then hot-reload Manual -> Minutes5.
+    let new_raw = b"From: b@example.com\r\nSubject: New Epoch\r\nMessage-ID: <new-epoch@example.com>\r\n\r\nNew body";
+    {
+        let mut st = imap.state.lock().unwrap();
+        st.folders.insert(
+            String::from("INBOX"),
+            MockFolder {
+                uidvalidity: 200,
+                special_use: None,
+                messages: vec![MockMessage {
+                    uid: 10,
+                    internal_date_ms: now_ms - 500,
+                    size_bytes: new_raw.len() as u64,
+                    is_unread: true,
+                    is_starred: false,
+                    bodystructure: String::from("TEXT/PLAIN"),
+                    header_bytes: new_raw.to_vec(),
+                    rfc822_bytes: new_raw.to_vec(),
+                }],
+            },
+        );
+    }
+
+    core.update_account_preferences(
+        &acct_id,
+        AccountPreferenceUpdate::SetSyncInterval {
+            sync_interval: SyncInterval::Minutes5,
+        },
+    )
+    .await
+    .expect("switch to Minutes5");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(st)) = refresh_rx.recv().await
+                && st.account_id == acct_id
+                && st.connectivity == SyncConnectivity::Online
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("worker hot-reloads from Manual -> Minutes5 and syncs Online");
+
+    // Verify UIDVALIDITY rotation cleared old-epoch message and ingested lower UID 10 in epoch 200.
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        let rfc_ids: Vec<String> = conn
+            .prepare("SELECT rfc_message_id FROM messages WHERE account_id = ?1")
+            .unwrap()
+            .query_map(rusqlite::params![acct_id.as_str()], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rfc_ids,
+            vec![String::from("new-epoch@example.com")],
+            "stale epoch message must be cleared and lower UID ingested"
+        );
+        let (uv, last_uid): (u32, Option<u32>) = conn
+            .query_row(
+                "SELECT uidvalidity, last_synced_uid FROM folder_mappings WHERE account_id = ?1 AND standard_folder = 'inbox'",
+                rusqlite::params![acct_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(uv, 200);
+        assert_eq!(last_uid, Some(10));
+    }
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_id_work() {
+    let (root, paths) = temp_paths("refs-json-and-dup-root");
+    let store = crate::store::SqliteStore::open(paths.clone())
+        .await
+        .expect("open store");
+    let now_ms = Timestamp::now().as_millisecond();
+
+    let acct_id = AccountId::new_v7();
+    store
+        .insert_account_with_default_identity(crate::store::NewAccountRecord {
+            account_id: acct_id.clone(),
+            default_identity_id: crate::domain::SenderIdentityId::new_v7(),
+            display_name: String::from("Refs"),
+            identity_display_name: String::from("Refs"),
+            from_email: String::from("refs@example.com"),
+            provider_kind: ProviderKind::Custom,
+            imap_host: String::from("imap.example.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("refs@example.com"),
+            smtp_host: String::from("smtp.example.com"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("refs@example.com"),
+            auto_saves_sent: false,
+            envelope_from_mode: crate::domain::EnvelopeFromMode::SenderIdentity,
+            sync_interval: SyncInterval::Minutes5,
+            notifications_enabled: true,
+        })
+        .await
+        .expect("insert account");
+
+    // 1. Two descendants whose In-Reply-To points to different intermediates (not the root),
+    //    referencing the root ONLY via `References` with LIKE metacharacters `_` and `%`.
+    let raw_desc_1 = b"From: a@example.com\r\nSubject: Re: Deep\r\nMessage-ID: <desc1@example.com>\r\nIn-Reply-To: <mid1@example.com>\r\nReferences: <root_100%@example.com> <mid1@example.com>\r\n\r\nDesc 1";
+    let raw_desc_2 = b"From: b@example.com\r\nSubject: Re: Deep\r\nMessage-ID: <desc2@example.com>\r\nIn-Reply-To: <mid2@example.com>\r\nReferences: <root_100%@example.com> <mid2@example.com>\r\n\r\nDesc 2";
+    // Decoy message with similar-looking ID that must NOT match unescaped LIKE wildcards.
+    let raw_decoy = b"From: c@example.com\r\nSubject: Decoy\r\nMessage-ID: <decoy@example.com>\r\nReferences: <rootX100ZZ@example.com>\r\n\r\nDecoy";
+    let raw_root = b"From: r@example.com\r\nSubject: Deep\r\nMessage-ID: <root_100%@example.com>\r\n\r\nRoot";
+
+    let parse_msg = |sf: StandardFolder, remote: &str, uid: u32, raw: &[u8]| {
+        parse_imap_message(
+            &RawImapMessage {
+                standard_folder: sf,
+                remote_folder_name: String::from(remote),
+                uidvalidity: 1,
+                uid,
+                internal_date_ms: Some(now_ms),
+                size_bytes: raw.len() as u64,
+                is_unread: false,
+                is_starred: false,
+                bodystructure_json: None,
+                raw_bytes: raw.to_vec(),
+                header_only: false,
+            },
+            now_ms,
+        )
+    };
+
+    store
+        .ingest_parsed_messages(
+            &acct_id,
+            vec![
+                parse_msg(StandardFolder::Inbox, "INBOX", 1, raw_desc_1),
+                parse_msg(StandardFolder::Inbox, "INBOX", 2, raw_desc_2),
+                parse_msg(StandardFolder::Inbox, "INBOX", 3, raw_decoy),
+            ],
+        )
+        .await
+        .expect("ingest descendants and decoy");
+
+    // Ingest late-arriving root: must merge desc1 + desc2 via references_json, NOT decoy.
+    store
+        .ingest_parsed_messages(&acct_id, vec![parse_msg(StandardFolder::Inbox, "INBOX", 4, raw_root)])
+        .await
+        .expect("ingest late root");
+
+    // 2. Duplicate standalone root email in two mapped folders (INBOX + Archive) with identical rfc_message_id.
+    let raw_standalone = b"From: s@example.com\r\nSubject: Standalone\r\nMessage-ID: <solo@example.com>\r\n\r\nSolo";
+    store
+        .ingest_parsed_messages(
+            &acct_id,
+            vec![
+                parse_msg(StandardFolder::Inbox, "INBOX", 10, raw_standalone),
+                parse_msg(StandardFolder::Archive, "Archive", 10, raw_standalone),
+            ],
+        )
+        .await
+        .expect("ingest duplicate root across folders");
+
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        let merged_tids: Vec<String> = conn
+            .prepare(
+                "SELECT DISTINCT thread_id FROM messages \
+                 WHERE rfc_message_id IN ('desc1@example.com', 'desc2@example.com', 'root_100%@example.com')",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(merged_tids.len(), 1, "desc1, desc2, and late root must share one thread");
+
+        let decoy_tid: String = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE rfc_message_id = 'decoy@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(
+            decoy_tid, merged_tids[0],
+            "decoy with similar LIKE pattern must not merge into root_100% thread"
+        );
+
+        let solo_tids: Vec<String> = conn
+            .prepare("SELECT DISTINCT thread_id FROM messages WHERE rfc_message_id = 'solo@example.com'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            solo_tids.len(),
+            1,
+            "duplicate standalone root across INBOX and Archive must share one thread"
+        );
     }
 
     store.shutdown().await.expect("shutdown");

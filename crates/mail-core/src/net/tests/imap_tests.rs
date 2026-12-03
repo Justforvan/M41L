@@ -884,6 +884,9 @@ async fn rustls_imap_sync_session_exercises_list_select_search_fetch_idle_and_lo
                     .write_all(format!("* SEARCH 10 11\r\n{tag} OK SEARCH\r\n").as_bytes())
                     .await;
             } else if upper.starts_with("UID FETCH ") && upper.contains("BODY.PEEK[HEADER]") {
+                // Prepend an unsolicited flag-only FETCH and an unrequested UID to verify filtering.
+                let unsolicited = b"* 99 FETCH (UID 10 FLAGS (\\Seen))\r\n* 98 FETCH (UID 999 FLAGS () BODY[HEADER] {12}\r\nSubject: X\r\n)\r\n";
+                let _ = reader.get_mut().write_all(unsolicited).await;
                 let resp = format!(
                     "* 1 FETCH (UID 10 FLAGS (\\Seen \\Flagged) RFC822.SIZE 120 BODY[HEADER] {{{}}}\r\n",
                     hdr_payload.len()
@@ -895,6 +898,8 @@ async fn rustls_imap_sync_session_exercises_list_select_search_fetch_idle_and_lo
                     .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
                     .await;
             } else if upper.starts_with("UID FETCH ") && upper.contains("BODY.PEEK[]") {
+                let unsolicited = b"* 99 FETCH (UID 11 FLAGS (\\Seen))\r\n* 98 FETCH (UID 999 FLAGS () BODY[] {12}\r\nSubject: X\r\n)\r\n";
+                let _ = reader.get_mut().write_all(unsolicited).await;
                 let resp = format!(
                     "* 2 FETCH (UID 11 FLAGS () RFC822.SIZE {} BODY[] {{{}}}\r\n",
                     full_payload.len(),
@@ -980,6 +985,131 @@ async fn rustls_imap_sync_session_exercises_list_select_search_fetch_idle_and_lo
         .expect("idle_until");
     assert_eq!(outcome, IdleOutcome::MailboxChanged);
 
+    session.logout().await.expect("logout");
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn rustls_imap_sync_session_idle_cycle_elapsed_and_interrupted_preserve_session() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Notify;
+
+    use crate::net::IdleOutcome;
+
+    let acceptor = test_tls_acceptor();
+    let backend = RustlsImapBackend::with_test_tls_config(
+        Duration::from_secs(5),
+        test_trusted_client_config(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let mut reader = BufReader::new(tls);
+        let _ = reader
+            .get_mut()
+            .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] quiet mock ready\r\n")
+            .await;
+        let _ = reader.get_mut().flush().await;
+
+        let mut idle_tag: Option<String> = None;
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Some(tag) = idle_tag.take()
+                && trimmed.eq_ignore_ascii_case("DONE")
+            {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes())
+                    .await;
+                let _ = reader.get_mut().flush().await;
+                line.clear();
+                continue;
+            }
+            let mut parts = trimmed.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("").to_owned();
+            let rest = parts.next().unwrap_or("");
+            let upper = rest.to_ascii_uppercase();
+            if upper.starts_with("LOGIN ") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                    .await;
+            } else if upper == "CAPABILITY" {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                    .await;
+            } else if upper.starts_with("EXAMINE ") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(
+                        format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 77]\r\n{tag} OK [READ-ONLY] EXAMINE\r\n")
+                            .as_bytes(),
+                    )
+                    .await;
+            } else if upper == "IDLE" {
+                // Stay silent until client sends DONE.
+                idle_tag = Some(tag);
+                let _ = reader.get_mut().write_all(b"+ idling\r\n").await;
+            } else if upper == "UID SEARCH ALL" {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("* SEARCH 42\r\n{tag} OK SEARCH\r\n").as_bytes())
+                    .await;
+            } else if upper == "LOGOUT" {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("* BYE bye\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                    .await;
+                let _ = reader.get_mut().flush().await;
+                break;
+            }
+            let _ = reader.get_mut().flush().await;
+            line.clear();
+        }
+    });
+
+    let mut session = backend
+        .open_sync_session(&ConnectionParams {
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice"),
+            password: SecretString::new("secret"),
+        })
+        .await
+        .expect("open sync session");
+    let _ = session.select_mailbox("INBOX").await.expect("select");
+
+    // 1. CycleElapsed: quiet server, short max_duration.
+    let elapsed = session
+        .idle_until(Duration::from_millis(40), Arc::new(Notify::new()))
+        .await
+        .expect("idle CycleElapsed");
+    assert_eq!(elapsed, IdleOutcome::CycleElapsed);
+
+    // 2. Interrupted: notify fires while idling quietly.
+    let notify = Arc::new(Notify::new());
+    let notify_fire = Arc::clone(&notify);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        notify_fire.notify_one();
+    });
+    let interrupted = session
+        .idle_until(Duration::from_secs(5), notify)
+        .await
+        .expect("idle Interrupted");
+    assert_eq!(interrupted, IdleOutcome::Interrupted);
+
+    // 3. Stream remains synchronized for subsequent commands and LOGOUT.
+    assert_eq!(
+        session.uid_search_all().await.expect("post-idle search"),
+        vec![42]
+    );
     session.logout().await.expect("logout");
     let _ = srv.await;
 }

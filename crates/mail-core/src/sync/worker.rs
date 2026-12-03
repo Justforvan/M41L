@@ -10,7 +10,6 @@ use jiff::Timestamp;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use super::folders::resolve_folder_mappings;
 use super::ingest::{
     MAX_CACHED_MESSAGE_BYTES, ParsedMessage, RawImapMessage, SYNC_WINDOW_MS, parse_imap_message,
 };
@@ -342,10 +341,19 @@ async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::UnboundedRecei
             Ok(Some(pair)) => pair,
             Ok(None) => break,
             Err(_) => {
-                if wait_for_command_or_timeout(&mut cmd_rx, &ctx.interrupt, backoff).await {
-                    break;
+                match wait_for_backoff_or_command(&mut cmd_rx, backoff).await {
+                    BackoffWake::Shutdown => break,
+                    BackoffWake::Elapsed => {
+                        backoff = (backoff * 2).min(ctx.timing.max_backoff);
+                    }
+                    BackoffWake::SyncNow => {
+                        backoff = ctx.timing.initial_backoff;
+                        run_sync_immediately = true;
+                    }
+                    BackoffWake::ReloadOnly => {
+                        backoff = ctx.timing.initial_backoff;
+                    }
                 }
-                backoff = (backoff * 2).min(ctx.timing.max_backoff);
                 continue;
             }
         };
@@ -494,6 +502,20 @@ async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::UnboundedRecei
                     }
                     ctx.emit_status(SyncConnectivity::Offline, initial_done, false);
 
+                    if summary.sync_interval == SyncInterval::Manual {
+                        backoff = ctx.timing.initial_backoff;
+                        match cmd_rx.recv().await {
+                            Some(WorkerCommand::Shutdown) | None => break,
+                            Some(WorkerCommand::ManualSync) => {
+                                run_sync_immediately = true;
+                            }
+                            Some(WorkerCommand::ReloadConfig { sync_now }) => {
+                                run_sync_immediately = sync_now;
+                            }
+                        }
+                        continue;
+                    }
+
                     match wait_for_backoff_or_command(&mut cmd_rx, backoff).await {
                         BackoffWake::Shutdown => break,
                         BackoffWake::Elapsed => {
@@ -609,18 +631,6 @@ enum BackoffWake {
     ReloadOnly,
 }
 
-async fn wait_for_command_or_timeout(
-    cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
-    interrupt: &Arc<Notify>,
-    dur: Duration,
-) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(dur) => false,
-        _ = interrupt.notified() => false,
-        cmd = cmd_rx.recv() => matches!(cmd, Some(WorkerCommand::Shutdown) | None),
-    }
-}
-
 async fn wait_for_backoff_or_command(
     cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
     backoff: Duration,
@@ -706,31 +716,23 @@ async fn execute_sync_cycle(
 
     let mut session = ctx.imap.open_sync_session(&params).await?;
 
-    // 3. Discover remote mailboxes and resolve folder_mappings (ManualOverride > SpecialUse > PresetFallback).
+    // 3. Discover remote mailboxes and atomically resolve + persist folder_mappings
+    //    (ManualOverride > SpecialUse > PresetFallback) inside one BEGIN IMMEDIATE transaction.
     let discovered = session.list_mailboxes().await?;
-    let manual_overrides = {
-        let guard = ctx.store.lock().await;
-        match guard.as_ref() {
-            Some(store) => store.load_manual_folder_overrides(&ctx.account_id).await?,
-            None => return Err(CoreError::Runtime {
-                op: "sync_load_overrides",
-                reason: "core_shut_down",
-            }),
-        }
-    };
-    let resolved = resolve_folder_mappings(
-        &ctx.account_id,
-        summary.provider_kind,
-        &discovered,
-        &manual_overrides,
-    );
+    if ctx.cancelled.load(Ordering::SeqCst) {
+        let _ = session.logout().await;
+        return Err(CoreError::Runtime {
+            op: "sync_cycle",
+            reason: "cancelled",
+        });
+    }
 
     let cursors = {
         let guard = ctx.store.lock().await;
         match guard.as_ref() {
             Some(store) => {
                 store
-                    .persist_folder_discovery(&ctx.account_id, discovered, resolved)
+                    .persist_folder_discovery(&ctx.account_id, summary.provider_kind, discovered)
                     .await?
             }
             None => {
@@ -749,6 +751,13 @@ async fn execute_sync_cycle(
 
     // 4. Sync each of the five resolved Standard Folders (never remote Drafts).
     for cursor in &cursors {
+        if ctx.cancelled.load(Ordering::SeqCst) {
+            let _ = session.logout().await;
+            return Err(CoreError::Runtime {
+                op: "sync_cycle",
+                reason: "cancelled",
+            });
+        }
         let selected = match session.select_mailbox(&cursor.remote_folder_name).await {
             Ok(sel) => sel,
             Err(err) => {
@@ -826,6 +835,13 @@ async fn execute_sync_cycle(
 
         // 4a. Recent (<90d) messages: inspect headers/size first so >25MB messages stay HeadersOnly.
         for chunk in recent_new.chunks(HEADER_FETCH_CHUNK) {
+            if ctx.cancelled.load(Ordering::SeqCst) {
+                let _ = session.logout().await;
+                return Err(CoreError::Runtime {
+                    op: "sync_cycle",
+                    reason: "cancelled",
+                });
+            }
             let headers = session.uid_fetch_headers(chunk).await?;
             let mut full_fetch_uids = Vec::new();
             let mut oversized_parsed = Vec::new();
@@ -857,6 +873,13 @@ async fn execute_sync_cycle(
             }
 
             for full_chunk in full_fetch_uids.chunks(FULL_FETCH_CHUNK) {
+                if ctx.cancelled.load(Ordering::SeqCst) {
+                    let _ = session.logout().await;
+                    return Err(CoreError::Runtime {
+                        op: "sync_cycle",
+                        reason: "cancelled",
+                    });
+                }
                 let full_msgs = session.uid_fetch_rfc822(full_chunk).await?;
                 let parsed: Vec<ParsedMessage> = full_msgs
                     .into_iter()
@@ -886,6 +909,13 @@ async fn execute_sync_cycle(
 
         // 4b. Older (>90d) messages: headers + BODYSTRUCTURE + threading headers only.
         for chunk in older_new.chunks(HEADER_FETCH_CHUNK) {
+            if ctx.cancelled.load(Ordering::SeqCst) {
+                let _ = session.logout().await;
+                return Err(CoreError::Runtime {
+                    op: "sync_cycle",
+                    reason: "cancelled",
+                });
+            }
             let headers = session.uid_fetch_headers(chunk).await?;
             let parsed: Vec<ParsedMessage> = headers
                 .into_iter()

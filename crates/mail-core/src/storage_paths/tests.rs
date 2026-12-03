@@ -700,3 +700,80 @@ fn gc_orphan_blobs_preserves_referenced_bin_and_sweeps_orphans_and_part_files() 
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn write_blob_atomic_and_gc_orphan_blobs_enforce_traversal_junction_and_lock_guards() {
+    use std::collections::HashSet;
+
+    use crate::domain::MessageId;
+
+    let root = unique_temp_dir("gc-blobs-guards");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let acct = AccountId::new_v7();
+    let msg = MessageId::new_v7();
+
+    // 1. Path-traversal and empty blob_uuid rejection.
+    for bad_uuid in ["", "../evil", "a/b", r"a\b", "bad..id"] {
+        let err = paths
+            .write_blob_atomic(&acct, &msg, bad_uuid, b"data")
+            .expect_err("invalid blob_uuid must be rejected");
+        assert!(
+            matches!(
+                err,
+                CoreError::PathRejected {
+                    op: "write_blob_atomic",
+                    reason: "invalid_blob_uuid"
+                }
+            ),
+            "expected PathRejected for {bad_uuid:?}, got {err:?}"
+        );
+    }
+
+    // 2. NTFS junction under blobs/ is rejected by write_blob_atomic and skipped by gc_orphan_blobs.
+    let external_target = root.join("external-target");
+    std::fs::create_dir_all(&external_target).expect("create external target");
+    let sentinel = external_target.join("sentinel.bin");
+    std::fs::write(&sentinel, b"must survive").expect("write sentinel");
+
+    let junction_acct = AccountId::new_v7();
+    let acct_junction = paths.blobs_dir().join(junction_acct.as_str());
+    create_junction(&acct_junction, &external_target);
+
+    let junc_err = paths
+        .write_blob_atomic(&junction_acct, &msg, "valid-uuid", b"nope")
+        .expect_err("junction account dir must be rejected");
+    assert!(
+        matches!(junc_err, CoreError::PathRejected { .. }),
+        "expected PathRejected error for junction, got {junc_err:?}"
+    );
+
+    // 3. Locked orphan .bin file is skipped cleanly by gc_orphan_blobs without aborting.
+    let locked_orphan = paths
+        .write_blob_atomic(&acct, &msg, "locked-orphan", b"locked")
+        .expect("write locked orphan");
+    let removable_orphan = paths
+        .write_blob_atomic(&acct, &msg, "removable-orphan", b"bye")
+        .expect("write removable orphan");
+    let locked_handle = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked_orphan)
+        .expect("lock orphan file");
+
+    let report = paths
+        .gc_orphan_blobs(&HashSet::new())
+        .expect("gc_orphan_blobs must skip locked files and junctions");
+    assert_eq!(report.removed_files, 1);
+    assert_eq!(report.skipped_locked, 1);
+    assert_eq!(report.skipped_reparse_points, 1);
+    assert!(!removable_orphan.exists());
+    assert!(locked_orphan.exists());
+    assert!(sentinel.exists(), "external target behind junction must survive");
+
+    drop(locked_handle);
+    let _ = std::fs::remove_dir(&acct_junction);
+    let _ = std::fs::remove_dir_all(&root);
+}

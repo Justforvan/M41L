@@ -427,6 +427,7 @@ impl ImapSyncSession for RustlsImapSession {
                         port,
                         reason: "imap_fetch_headers_failed",
                     })?;
+                let requested: std::collections::HashSet<u32> = uids.iter().copied().collect();
                 let mut out = Vec::with_capacity(uids.len());
                 while let Some(item) = stream.next().await {
                     let fetch = item.map_err(|_| CoreError::ConnectionFailed {
@@ -435,17 +436,19 @@ impl ImapSyncSession for RustlsImapSession {
                         reason: "imap_fetch_headers_stream_failed",
                     })?;
                     let Some(uid) = fetch.uid else { continue };
+                    let Some(raw_header) = fetch.header().or_else(|| fetch.body()) else {
+                        continue;
+                    };
+                    if !requested.contains(&uid) {
+                        continue;
+                    }
                     let (is_unread, is_starred) = parse_imap_flags(fetch.flags());
                     let internal_date_ms = fetch
                         .internal_date()
                         .map(|dt| dt.timestamp_millis());
                     let size_bytes = u64::from(fetch.size.unwrap_or(0));
                     let bodystructure_json = fetch.bodystructure().map(|bs| format!("{bs:?}"));
-                    let header_bytes = fetch
-                        .header()
-                        .or_else(|| fetch.body())
-                        .unwrap_or(&[])
-                        .to_vec();
+                    let header_bytes = raw_header.to_vec();
                     out.push(FetchedHeader {
                         uid,
                         internal_date_ms,
@@ -491,6 +494,7 @@ impl ImapSyncSession for RustlsImapSession {
                         port,
                         reason: "imap_fetch_rfc822_failed",
                     })?;
+                let requested: std::collections::HashSet<u32> = uids.iter().copied().collect();
                 let mut out = Vec::with_capacity(uids.len());
                 while let Some(item) = stream.next().await {
                     let fetch = item.map_err(|_| CoreError::ConnectionFailed {
@@ -499,11 +503,17 @@ impl ImapSyncSession for RustlsImapSession {
                         reason: "imap_fetch_rfc822_stream_failed",
                     })?;
                     let Some(uid) = fetch.uid else { continue };
+                    let Some(raw_body) = fetch.body() else {
+                        continue;
+                    };
+                    if !requested.contains(&uid) {
+                        continue;
+                    }
                     let (is_unread, is_starred) = parse_imap_flags(fetch.flags());
                     let internal_date_ms = fetch
                         .internal_date()
                         .map(|dt| dt.timestamp_millis());
-                    let rfc822_bytes = fetch.body().unwrap_or(&[]).to_vec();
+                    let rfc822_bytes = raw_body.to_vec();
                     let size_bytes = u64::from(fetch.size.unwrap_or(0)).max(rfc822_bytes.len() as u64);
                     let bodystructure_json = fetch.bodystructure().map(|bs| format!("{bs:?}"));
                     out.push(FetchedFullMessage {

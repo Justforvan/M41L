@@ -352,7 +352,11 @@ fn strip_html_for_snippet(html: &str) -> String {
 
 fn skip_ignored_html_block(rest: &str, tag: &str) -> Option<usize> {
     let after_lt = rest.strip_prefix('<')?;
-    if after_lt.len() < tag.len() || !after_lt[..tag.len()].eq_ignore_ascii_case(tag) {
+    if after_lt
+        .as_bytes()
+        .get(..tag.len())
+        .is_none_or(|b| !b.eq_ignore_ascii_case(tag.as_bytes()))
+    {
         return None;
     }
     let next_byte = after_lt.as_bytes().get(tag.len()).copied();
@@ -379,7 +383,10 @@ fn decode_basic_html_entity(s: &str) -> Option<(&'static str, usize)> {
         ("&#39;", "'"),
     ];
     for (pat, repl) in ENTITIES {
-        if s.len() >= pat.len() && s[..pat.len()].eq_ignore_ascii_case(pat) {
+        if s.as_bytes()
+            .get(..pat.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(pat.as_bytes()))
+        {
             return Some((repl, pat.len()));
         }
     }

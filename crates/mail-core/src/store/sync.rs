@@ -7,11 +7,11 @@ use rusqlite::{Connection as SyncConnection, OptionalExtension};
 
 use super::SqliteStore;
 use crate::domain::{
-    AccountId, FolderMapping, FolderMappingSource, MessageId, StandardFolder, ThreadId,
-    canonical_remote_folder_name,
+    AccountId, FolderMapping, FolderMappingSource, MessageId, ProviderKind, StandardFolder,
+    ThreadId, canonical_remote_folder_name,
 };
 use crate::error::CoreError;
-use crate::sync::folders::RemoteMailbox;
+use crate::sync::folders::{RemoteMailbox, resolve_folder_mappings};
 use crate::sync::ingest::{BodyState, ParsedMessage};
 use crate::sync::threading::resolve_thread_candidates;
 
@@ -92,14 +92,14 @@ impl SqliteStore {
             .await
     }
 
-    /// Persists discovered remote mailboxes and resolved `folder_mappings` atomically,
-    /// preserving sync cursors for unchanged folder names and clearing stale non-pending rows
-    /// when a folder's remote mapping changes.
+    /// Persists discovered remote mailboxes and atomically resolves + persists `folder_mappings`
+    /// from the live `manual_override` rows inside one `BEGIN IMMEDIATE` transaction, preserving
+    /// sync cursors for unchanged folder names and clearing stale non-pending rows on remap.
     pub async fn persist_folder_discovery(
         &self,
         account_id: &AccountId,
+        provider_kind: ProviderKind,
         discovered: Vec<RemoteMailbox>,
-        resolved: Vec<FolderMapping>,
     ) -> Result<Vec<FolderSyncCursor>, CoreError> {
         let acct_id = account_id.clone();
         let now_ms = Timestamp::now().as_millisecond();
@@ -134,13 +134,14 @@ impl SqliteStore {
                 .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
             }
 
-            // 2. Snapshot existing folder_mappings cursors before replacing.
+            // 2. Snapshot existing folder_mappings cursors and live manual overrides inside this txn.
             let mut existing_cursors: HashMap<String, (String, Option<u32>, Option<u32>)> =
                 HashMap::new();
+            let mut manual_overrides: HashMap<StandardFolder, String> = HashMap::new();
             {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT standard_folder, remote_folder_name, uidvalidity, last_synced_uid \
+                        "SELECT standard_folder, remote_folder_name, source, uidvalidity, last_synced_uid \
                          FROM folder_mappings WHERE account_id = ?1",
                     )
                     .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
@@ -157,15 +158,26 @@ impl SqliteStore {
                     let remote: String = row
                         .get(1)
                         .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
-                    let uv: Option<u32> = row
+                    let source: String = row
                         .get(2)
                         .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
-                    let last_uid: Option<u32> = row
+                    let uv: Option<u32> = row
                         .get(3)
                         .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    let last_uid: Option<u32> = row
+                        .get(4)
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    if source == FolderMappingSource::ManualOverride.as_db_str()
+                        && let Ok(parsed_sf) = StandardFolder::from_db_str(&sf)
+                    {
+                        manual_overrides.insert(parsed_sf, remote.clone());
+                    }
                     existing_cursors.insert(sf, (remote, uv, last_uid));
                 }
             }
+
+            let resolved =
+                resolve_folder_mappings(&acct_id, provider_kind, &discovered, &manual_overrides);
 
             // Clear old rows for any previously mapped standard_folder that is now absent from
             // `resolved` or mapped to a different remote folder.
@@ -849,9 +861,21 @@ fn find_jwz_candidate_threads_sync(
         }
     }
 
-    // 2. Late-arriving parent: existing messages that reference THIS incoming message's rfc_message_id
-    //    via `in_reply_to` or `references_json`.
+    // 2. Duplicate root across mapped folders (same `rfc_message_id`, e.g. INBOX + All Mail) and
+    //    late-arriving parent (existing messages referencing `self_rfc_id` via `in_reply_to` or `references_json`).
     if let Some(self_rfc_id) = msg.rfc_message_id.as_deref() {
+        let mut self_stmt = conn.prepare(
+            "SELECT DISTINCT thread_id FROM messages \
+             WHERE account_id = ?1 AND rfc_message_id = ?2",
+        )?;
+        let mut rows = self_stmt.query(rusqlite::params![account_id.as_str(), self_rfc_id])?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            if let Ok(tid) = ThreadId::parse(&raw) {
+                candidate_set.insert(tid);
+            }
+        }
+
         let mut irt_stmt = conn.prepare(
             "SELECT DISTINCT thread_id FROM messages \
              WHERE account_id = ?1 AND in_reply_to = ?2",
