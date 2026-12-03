@@ -1,0 +1,299 @@
+//! Flat 2-line hairline-divided Thread Row and quiet static initial-sync skeleton rows.
+
+use iced::widget::{column, container, row, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
+use mail_core::domain::ThreadListRow;
+
+use super::super::Message;
+use super::super::widgets::{account_monogram, hairline_rule};
+use crate::theme::{icons, tokens};
+
+const SKELETON_ROW_COUNT: usize = 6;
+
+/// Formats a compact, human-readable timestamp from an ISO-8601 `received_at` string.
+pub(crate) fn format_row_timestamp(iso_str: &str) -> String {
+    let trimmed = iso_str.trim();
+    if trimmed.is_ascii() && trimmed.len() >= 16 && trimmed.as_bytes().get(10) == Some(&b'T') {
+        // Show `YYYY-MM-DD HH:MM` -> compact `MM-DD` or `HH:MM`? Use `MMM DD` style without locale deps.
+        let month = &trimmed[5..7];
+        let day = trimmed[8..10].trim_start_matches('0');
+        let month_name = match month {
+            "01" => "Jan",
+            "02" => "Feb",
+            "03" => "Mar",
+            "04" => "Apr",
+            "05" => "May",
+            "06" => "Jun",
+            "07" => "Jul",
+            "08" => "Aug",
+            "09" => "Sep",
+            "10" => "Oct",
+            "11" => "Nov",
+            "12" => "Dec",
+            _ => month,
+        };
+        let day_str = if day.is_empty() { "0" } else { day };
+        return format!("{month_name} {day_str}");
+    }
+    trimmed.to_owned()
+}
+
+/// Renders one flat 2-line hairline-divided Thread Row (`THREAD_ROW_HEIGHT` + `1px` hairline).
+pub(super) fn view_thread_row<'a>(
+    item: &'a ThreadListRow,
+    show_account_tag: bool,
+) -> Element<'a, Message> {
+    let sender_label = if item.sender_name.trim().is_empty() {
+        if item.sender_address.trim().is_empty() {
+            "Unknown sender"
+        } else {
+            item.sender_address.as_str()
+        }
+    } else {
+        item.sender_name.as_str()
+    };
+
+    let unread_dot = container(space())
+        .width(tokens::UNREAD_DOT_SIZE)
+        .height(tokens::UNREAD_DOT_SIZE)
+        .style(move |_theme| container::Style {
+            background: if item.is_unread {
+                Some(Background::Color(tokens::PRIMARY))
+            } else {
+                None
+            },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            ..container::Style::default()
+        });
+
+    let initials = account_monogram(sender_label);
+    let avatar = container(
+        text(initials)
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::FONT_SANS_SEMI_BOLD)
+            .color(tokens::INK_SECONDARY),
+    )
+    .width(tokens::AVATAR_ROW_SIZE)
+    .height(tokens::AVATAR_ROW_SIZE)
+    .center_x(tokens::AVATAR_ROW_SIZE)
+    .center_y(tokens::AVATAR_ROW_SIZE)
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(tokens::SURFACE_WELL)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        ..container::Style::default()
+    });
+
+    let sender_font = if item.is_unread {
+        tokens::FONT_SANS_SEMI_BOLD
+    } else {
+        tokens::FONT_SANS_REGULAR
+    };
+
+    let mut line_1 = row![
+        text(sender_label)
+            .size(tokens::BODY_MD.size)
+            .line_height(tokens::BODY_MD.line_height)
+            .font(sender_font)
+            .color(tokens::INK_PRIMARY)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(tokens::SPACE_2)
+    .align_y(Alignment::Center)
+    .width(Fill);
+
+    if item.message_count > 1 {
+        line_1 = line_1.push(
+            text(item.message_count.to_string())
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::INK_MUTED),
+        );
+    }
+
+    if show_account_tag && !item.account_display_name.trim().is_empty() {
+        let tag = container(
+            text(item.account_display_name.as_str())
+                .size(tokens::LABEL_SM.size)
+                .line_height(tokens::LABEL_SM.line_height)
+                .font(tokens::LABEL_SM.font)
+                .color(tokens::INK_SECONDARY),
+        )
+        .padding(Padding {
+            top: 2.0,
+            bottom: 2.0,
+            left: tokens::SPACE_2,
+            right: tokens::SPACE_2,
+        })
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(tokens::SURFACE_WELL)),
+            border: Border {
+                color: tokens::BORDER_HAIRLINE,
+                width: tokens::HAIRLINE_WIDTH,
+                radius: tokens::ROUNDED_XS.into(),
+            },
+            ..container::Style::default()
+        });
+        line_1 = line_1.push(tag);
+    }
+
+    line_1 = line_1.push(space().width(Fill));
+
+    if item.is_starred {
+        line_1 = line_1.push(icons::icon(
+            icons::IconKind::Star,
+            icons::ICON_SIZE_SM,
+            tokens::WARNING,
+        ));
+    }
+
+    if item.has_attachments {
+        line_1 = line_1.push(icons::icon(
+            icons::IconKind::Attach,
+            icons::ICON_SIZE_SM,
+            tokens::INK_MUTED,
+        ));
+    }
+
+    line_1 = line_1.push(
+        text(format_row_timestamp(&item.latest_message_at))
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::LABEL_MD.font)
+            .color(tokens::INK_MUTED),
+    );
+
+    let subject_text = if item.subject.trim().is_empty() {
+        "(No subject)"
+    } else {
+        item.subject.as_str()
+    };
+    let snippet_trimmed = item.snippet.trim();
+    let line_2_content = if snippet_trimmed.is_empty() {
+        subject_text.to_owned()
+    } else {
+        format!("{subject_text} · {snippet_trimmed}")
+    };
+
+    let line_2 = text(line_2_content)
+        .size(tokens::BODY_SM.size)
+        .line_height(tokens::BODY_SM.line_height)
+        .font(if item.is_unread {
+            tokens::FONT_SANS_MEDIUM
+        } else {
+            tokens::FONT_SANS_REGULAR
+        })
+        .color(if item.is_unread {
+            tokens::INK_SECONDARY
+        } else {
+            tokens::INK_MUTED
+        })
+        .wrapping(text::Wrapping::None);
+
+    let text_col = column![line_1, line_2]
+        .spacing(tokens::SPACE_1)
+        .width(Fill);
+
+    let band = container(
+        row![unread_dot, avatar, text_col]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill),
+    )
+    .width(Fill)
+    .height(tokens::THREAD_ROW_HEIGHT)
+    .center_y(tokens::THREAD_ROW_HEIGHT)
+    .padding(Padding {
+        top: 0.0,
+        bottom: 0.0,
+        left: tokens::SPACE_1,
+        right: tokens::SPACE_1,
+    });
+
+    column![band, hairline_rule()].width(Fill).into()
+}
+
+/// Renders quiet static initial-sync skeleton rows (zero loading text, zero pulsing animations).
+pub(super) fn view_skeleton_rows<'a>() -> Element<'a, Message> {
+    let widths = [
+        (160.0_f32, 340.0_f32),
+        (132.0, 290.0),
+        (184.0, 380.0),
+        (144.0, 310.0),
+        (168.0, 350.0),
+        (124.0, 270.0),
+    ];
+
+    let mut col = column![].width(Fill);
+    for (w1, w2) in widths.into_iter().take(SKELETON_ROW_COUNT) {
+        let dot_spacer = space().width(tokens::UNREAD_DOT_SIZE);
+        let avatar_bar = container(space())
+            .width(tokens::AVATAR_ROW_SIZE)
+            .height(tokens::AVATAR_ROW_SIZE)
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(tokens::SURFACE_WELL)),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: tokens::RADIUS_FULL.into(),
+                },
+                ..container::Style::default()
+            });
+
+        let bar_1 = skeleton_bar(w1, 12.0);
+        let bar_2 = skeleton_bar(w2, 10.0);
+        let bar_time = skeleton_bar(42.0, 10.0);
+
+        let lines = column![
+            row![bar_1, space().width(Fill), bar_time].align_y(Alignment::Center),
+            bar_2,
+        ]
+        .spacing(tokens::SPACE_2)
+        .width(Fill);
+
+        let band = container(
+            row![dot_spacer, avatar_bar, lines]
+                .spacing(tokens::SPACE_3)
+                .align_y(Alignment::Center)
+                .width(Fill),
+        )
+        .width(Fill)
+        .height(tokens::THREAD_ROW_HEIGHT)
+        .center_y(tokens::THREAD_ROW_HEIGHT)
+        .padding(Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: tokens::SPACE_1,
+            right: tokens::SPACE_1,
+        });
+
+        col = col.push(band).push(hairline_rule());
+    }
+
+    col.into()
+}
+
+fn skeleton_bar<'a>(width: f32, height: f32) -> Element<'a, Message> {
+    container(space())
+        .width(width)
+        .height(height)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(tokens::SURFACE_WELL)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::ROUNDED_XS.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}

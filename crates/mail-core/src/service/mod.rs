@@ -14,8 +14,9 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use self::guards::{KeyringRollbackGuard, KeyringWriteSync, SlotRestore};
 use crate::credentials::{CredentialSlot, CredentialStore, WindowsCredentialStore};
 use crate::domain::{
-    AccountId, AccountSummary, AddAccountRequest, AppSnapshot, SenderIdentityId, SyncInterval,
-    SyncStatus, ThreadId, validate_account_request,
+    AccountId, AccountSummary, AccountUnreadCount, AddAccountRequest, AppSnapshot, FolderCounts,
+    MailboxScope, SenderIdentityId, SyncInterval, SyncStatus, ThreadId, ThreadListPage,
+    ThreadListQuery, validate_account_request,
 };
 use crate::error::CoreError;
 use crate::net::{
@@ -211,6 +212,37 @@ impl CoreHandle {
     pub async fn snapshot(&self) -> Result<AppSnapshot, CoreError> {
         self.read_pool
             .read("core_snapshot", crate::store::load_snapshot_sync)
+            .await
+    }
+
+    /// Queries a virtualized thread list page strictly on the read-only SQLite pool.
+    pub async fn list_threads_page(
+        &self,
+        query: ThreadListQuery,
+    ) -> Result<ThreadListPage, CoreError> {
+        self.read_pool
+            .read("list_threads_page", move |conn| {
+                crate::store::query_thread_list_page_sync(conn, &query)
+            })
+            .await
+    }
+
+    /// Queries thread counts across all six canonical folders strictly on the read-only SQLite pool.
+    pub async fn folder_counts(&self, scope: MailboxScope) -> Result<FolderCounts, CoreError> {
+        self.read_pool
+            .read("folder_counts", move |conn| {
+                crate::store::query_folder_counts_sync(conn, &scope)
+            })
+            .await
+    }
+
+    /// Queries unread `Inbox` thread counts per account strictly on the read-only SQLite pool.
+    pub async fn account_unread_counts(&self) -> Result<Vec<AccountUnreadCount>, CoreError> {
+        self.read_pool
+            .read(
+                "account_unread_counts",
+                crate::store::query_account_unread_counts_sync,
+            )
             .await
     }
 

@@ -15,17 +15,19 @@ use std::sync::Arc;
 
 use iced::event;
 use iced::futures::{SinkExt, Stream};
-use iced::widget::{container, stack};
+use iced::widget::{container, scrollable, stack};
 use iced::{Background, Element, Fill, Size, Subscription, Task, Theme, stream, window};
 
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
-    AccountId, AccountRemovalInspection, AccountSummary, AppSnapshot, ProviderKind,
-    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, TlsMode,
+    AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
+    FolderCounts, MailboxScope, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval,
+    SyncStatus, ThreadListPage, TlsMode,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
+use self::mailbox_list::{MailboxListState, map_floating_menu_event};
 use self::modal::{
     ConfirmationAction, ConfirmationModal, FocusTarget, map_modal_event, map_restored_focus_event,
 };
@@ -72,6 +74,7 @@ pub struct AppState {
     inspecting_removal: Option<(AccountId, u64)>,
     removal_inspect_seq: u64,
     restored_focus: Option<FocusTarget>,
+    mailbox: MailboxListState,
 }
 
 /// Messages driving `AppState` transitions.
@@ -131,6 +134,20 @@ pub enum Message {
     FolderMappingUpdated(AccountId, Result<AccountSummary, String>),
     SetSyncInterval(AccountId, SyncInterval),
     SyncIntervalUpdated(AccountId, Result<AccountSummary, String>),
+    ToggleFolderDropdown,
+    ToggleAccountPopover,
+    CloseFloatingMenu,
+    FloatingMenuMove(isize),
+    FloatingMenuActivate,
+    SelectFolder(StandardFolder),
+    SelectMailboxScope(MailboxScope),
+    AccountPopoverAddAccount,
+    MailboxScrolled(scrollable::Viewport),
+    LogoScrollToTop,
+    ComposeRequested,
+    DismissComposeNotice,
+    ThreadPageLoaded(u64, Result<ThreadListPage, String>),
+    MailboxCountsLoaded(u64, Result<(FolderCounts, Vec<AccountUnreadCount>), String>),
 }
 
 impl AppState {
@@ -141,32 +158,36 @@ impl AppState {
         } else {
             ActiveSurface::MailboxList
         };
-        (
-            Self {
-                core,
-                snapshot,
-                surface,
-                sign_in: SignInForm::new(),
-                sign_in_seq: 0,
-                error_banner: None,
-                snapshot_seq: 0,
-                shutting_down: false,
-                window_width: tokens::DEFAULT_WINDOW_WIDTH,
-                test_seq: HashMap::new(),
-                testing_accounts: HashMap::new(),
-                account_statuses: HashMap::new(),
-                sync_statuses: HashMap::new(),
-                selected_folders_account: None,
-                folder_mapping_error: None,
-                expanded_identities: HashSet::new(),
-                identity_drafts: HashMap::new(),
-                modal: None,
-                inspecting_removal: None,
-                removal_inspect_seq: 0,
-                restored_focus: None,
-            },
-            Task::none(),
-        )
+        let mut state = Self {
+            core,
+            snapshot,
+            surface,
+            sign_in: SignInForm::new(),
+            sign_in_seq: 0,
+            error_banner: None,
+            snapshot_seq: 0,
+            shutting_down: false,
+            window_width: tokens::DEFAULT_WINDOW_WIDTH,
+            test_seq: HashMap::new(),
+            testing_accounts: HashMap::new(),
+            account_statuses: HashMap::new(),
+            sync_statuses: HashMap::new(),
+            selected_folders_account: None,
+            folder_mapping_error: None,
+            expanded_identities: HashSet::new(),
+            identity_drafts: HashMap::new(),
+            modal: None,
+            inspecting_removal: None,
+            removal_inspect_seq: 0,
+            restored_focus: None,
+            mailbox: MailboxListState::new(),
+        };
+        let init_task = if state.surface == ActiveSurface::MailboxList {
+            state.reload_mailbox_data_task()
+        } else {
+            Task::none()
+        };
+        (state, init_task)
     }
 
     fn apply_account_removed(&mut self, account_id: &AccountId) {
@@ -213,7 +234,17 @@ impl AppState {
             self.modal = None;
         }
 
+        self.mailbox.floating_menu = None;
+        self.mailbox.account_unread_counts.remove(account_id);
+        if matches!(&self.mailbox.scope, MailboxScope::Account(id) if id == account_id) {
+            self.mailbox.scope = MailboxScope::AllMailboxes;
+            self.mailbox.scroll_offset_y = 0.0;
+            self.mailbox.page = ThreadListPage::default();
+            self.mailbox.page_loaded = false;
+        }
+
         if self.snapshot.accounts.is_empty() {
+            self.mailbox.reset_for_empty_accounts();
             self.modal = None;
             self.inspecting_removal = None;
             self.restored_focus = None;
@@ -278,7 +309,14 @@ impl AppState {
         match message {
             Message::WindowResized(size) => {
                 self.window_width = size.width;
-                Task::none()
+                if size.height.is_finite() && size.height > 0.0 {
+                    self.mailbox.viewport_height = size.height;
+                }
+                if self.surface == ActiveSurface::MailboxList && self.mailbox.needs_window_fetch() {
+                    self.reload_thread_page_task()
+                } else {
+                    Task::none()
+                }
             }
             Message::CloseRequested(window_id) => {
                 if self.shutting_down {
@@ -305,13 +343,39 @@ impl AppState {
                     return Task::none();
                 }
                 self.apply_account_removed(&account_id);
-                self.reload_snapshot_task()
+                let snap_task = self.reload_snapshot_task();
+                if self.snapshot.accounts.is_empty() {
+                    snap_task
+                } else {
+                    Task::batch([snap_task, self.reload_mailbox_data_task()])
+                }
+            }
+            Message::CoreControl(CoreEvent::InitialSyncCompleted(account_id)) => {
+                if self.shutting_down {
+                    return Task::none();
+                }
+                if let Some(acct) = self
+                    .snapshot
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.account_id == account_id)
+                {
+                    acct.initial_sync_completed = true;
+                }
+                Task::batch([
+                    self.reload_snapshot_task(),
+                    self.reload_mailbox_data_task(),
+                ])
+            }
+            Message::CoreControl(CoreEvent::ThreadMerged { .. })
+            | Message::CoreRefresh(RefreshSignal::MailboxUpdated(_)) => {
+                if self.shutting_down {
+                    return Task::none();
+                }
+                self.reload_mailbox_data_task()
             }
             Message::CoreControl(CoreEvent::SnapshotReady)
-            | Message::CoreControl(CoreEvent::InitialSyncCompleted(_))
-            | Message::CoreControl(CoreEvent::ThreadMerged { .. })
-            | Message::CoreRefresh(RefreshSignal::SnapshotChanged)
-            | Message::CoreRefresh(RefreshSignal::MailboxUpdated(_)) => {
+            | Message::CoreRefresh(RefreshSignal::SnapshotChanged) => {
                 if self.shutting_down {
                     return Task::none();
                 }
@@ -319,7 +383,20 @@ impl AppState {
             }
             Message::CoreRefresh(RefreshSignal::SyncStatusChanged(status)) => {
                 if !self.shutting_down {
-                    self.sync_statuses.insert(status.account_id.clone(), status);
+                    let completed_now = status.initial_sync_completed;
+                    let acct_id = status.account_id.clone();
+                    self.sync_statuses.insert(acct_id.clone(), status);
+                    if completed_now
+                        && let Some(acct) = self
+                            .snapshot
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.account_id == acct_id)
+                        && !acct.initial_sync_completed
+                    {
+                        acct.initial_sync_completed = true;
+                        return self.reload_mailbox_data_task();
+                    }
                 }
                 Task::none()
             }
@@ -411,7 +488,37 @@ impl AppState {
                 {
                     self.modal = None;
                 }
+                let accounts_changed = self.snapshot.accounts.len() != snapshot.accounts.len()
+                    || self
+                        .snapshot
+                        .accounts
+                        .iter()
+                        .zip(&snapshot.accounts)
+                        .any(|(a, b)| a.account_id != b.account_id);
+                if accounts_changed
+                    && matches!(
+                        self.mailbox.floating_menu,
+                        Some(mailbox_list::FloatingMenu::AccountPopover { .. })
+                    )
+                {
+                    self.mailbox.floating_menu = None;
+                }
+                if matches!(
+                    &self.mailbox.scope,
+                    MailboxScope::Account(id) if !live_ids.contains(id)
+                ) {
+                    self.mailbox.scope = MailboxScope::AllMailboxes;
+                    self.mailbox.floating_menu = None;
+                    self.mailbox.scroll_offset_y = 0.0;
+                    self.mailbox.page = ThreadListPage::default();
+                    self.mailbox.page_loaded = false;
+                }
+                self.mailbox
+                    .account_unread_counts
+                    .retain(|id, _| live_ids.contains(id));
+
                 if snapshot.accounts.is_empty() {
+                    self.mailbox.reset_for_empty_accounts();
                     self.modal = None;
                     self.inspecting_removal = None;
                     self.restored_focus = None;
@@ -421,7 +528,11 @@ impl AppState {
                 if should_clear_banner {
                     self.error_banner = None;
                 }
-                Task::none()
+                if self.snapshot.accounts.is_empty() {
+                    Task::none()
+                } else {
+                    self.reload_mailbox_data_task()
+                }
             }
             Message::SnapshotLoaded(seq, Err(err)) => {
                 if self.shutting_down || seq < self.snapshot_seq {
@@ -526,6 +637,7 @@ impl AppState {
                 if self.modal.is_some() {
                     return Task::none();
                 }
+                self.mailbox.floating_menu = None;
                 self.restored_focus = None;
                 if !self.snapshot.accounts.is_empty() {
                     self.surface = ActiveSurface::Preferences;
@@ -540,6 +652,9 @@ impl AppState {
                 self.inspecting_removal = None;
                 if !self.snapshot.accounts.is_empty() {
                     self.surface = ActiveSurface::MailboxList;
+                    if !self.mailbox.page_loaded {
+                        return self.reload_mailbox_data_task();
+                    }
                 }
                 Task::none()
             }
@@ -660,6 +775,25 @@ impl AppState {
             Message::SyncIntervalUpdated(account_id, result) => {
                 self.handle_sync_interval_updated(account_id, result)
             }
+            Message::ToggleFolderDropdown => self.handle_toggle_folder_dropdown(),
+            Message::ToggleAccountPopover => self.handle_toggle_account_popover(),
+            Message::CloseFloatingMenu => self.handle_close_floating_menu(),
+            Message::FloatingMenuMove(delta) => self.handle_floating_menu_move(delta),
+            Message::FloatingMenuActivate => self.handle_floating_menu_activate(),
+            Message::SelectFolder(folder) => self.handle_select_folder(folder),
+            Message::SelectMailboxScope(scope) => self.handle_select_mailbox_scope(scope),
+            Message::AccountPopoverAddAccount => self.handle_open_add_account_from_mailbox(),
+            Message::MailboxScrolled(viewport) => self.handle_mailbox_scrolled(viewport),
+            Message::LogoScrollToTop => self.handle_logo_scroll_to_top(),
+            Message::ComposeRequested => self.handle_compose_requested(),
+            Message::DismissComposeNotice => {
+                self.mailbox.compose_notice = None;
+                Task::none()
+            }
+            Message::ThreadPageLoaded(seq, result) => self.handle_thread_page_loaded(seq, result),
+            Message::MailboxCountsLoaded(seq, result) => {
+                self.handle_mailbox_counts_loaded(seq, result)
+            }
         }
     }
 
@@ -682,6 +816,8 @@ impl AppState {
 
         if self.modal.is_some() {
             subs.push(event::listen_with(map_modal_event));
+        } else if self.mailbox.floating_menu.is_some() {
+            subs.push(event::listen_with(map_floating_menu_event));
         } else if self.restored_focus.is_some() {
             subs.push(event::listen_with(map_restored_focus_event));
         }

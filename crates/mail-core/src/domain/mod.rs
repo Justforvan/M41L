@@ -293,6 +293,22 @@ pub enum StandardFolder {
 }
 
 impl StandardFolder {
+    /// All six canonical local folders in display order.
+    pub const ALL: [Self; 6] = [
+        Self::Inbox,
+        Self::Sent,
+        Self::Drafts,
+        Self::Archive,
+        Self::Trash,
+        Self::Junk,
+    ];
+
+    /// Primary (non-disposal) folders above the dropdown hairline.
+    pub const PRIMARY_FOLDERS: [Self; 4] = [Self::Inbox, Self::Sent, Self::Drafts, Self::Archive];
+
+    /// Disposal folders below the dropdown hairline.
+    pub const DISPOSAL_FOLDERS: [Self; 2] = [Self::Trash, Self::Junk];
+
     /// The five remote IMAP folders synced in v1 (remote `Drafts` is never synced).
     pub const REMOTE_SYNC_FOLDERS: [Self; 5] = [
         Self::Inbox,
@@ -309,6 +325,11 @@ impl StandardFolder {
         Self::Trash,
         Self::Junk,
     ];
+
+    /// Returns `true` for disposal folders (`Trash`, `Junk`) whose thread aggregates stay isolated.
+    pub const fn is_disposal(self) -> bool {
+        matches!(self, Self::Trash | Self::Junk)
+    }
 
     pub fn as_db_str(self) -> &'static str {
         match self {
@@ -448,6 +469,80 @@ pub struct AccountSummary {
     pub sender_identities: Vec<SenderIdentity>,
     pub folder_mappings: Vec<FolderMapping>,
     pub remote_folders: Vec<String>,
+    pub initial_sync_completed: bool,
+}
+
+/// Mailbox scope selecting either unified `All Mailboxes` or a single account.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MailboxScope {
+    AllMailboxes,
+    Account(AccountId),
+}
+
+/// Paginated local-only thread-list query executed strictly against `ReadPool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadListQuery {
+    pub scope: MailboxScope,
+    pub folder: StandardFolder,
+    pub offset: u64,
+    pub limit: u64,
+}
+
+/// Flat 2-line thread projection row returned by `CoreHandle::list_threads_page`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadListRow {
+    pub thread_id: ThreadId,
+    pub account_id: AccountId,
+    pub account_display_name: String,
+    pub sender_name: String,
+    pub sender_address: String,
+    pub subject: String,
+    pub snippet: String,
+    pub latest_message_at: String,
+    pub latest_message_at_ms: i64,
+    pub is_unread: bool,
+    pub is_starred: bool,
+    pub has_attachments: bool,
+    pub message_count: u64,
+}
+
+/// Virtualized thread slice returned by `CoreHandle::list_threads_page`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadListPage {
+    pub total_count: u64,
+    pub offset: u64,
+    pub rows: Vec<ThreadListRow>,
+}
+
+/// Thread counts across all six canonical local folders for a `MailboxScope`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderCounts {
+    pub inbox: u64,
+    pub sent: u64,
+    pub drafts: u64,
+    pub archive: u64,
+    pub trash: u64,
+    pub junk: u64,
+}
+
+impl FolderCounts {
+    pub const fn count_for(&self, folder: StandardFolder) -> u64 {
+        match folder {
+            StandardFolder::Inbox => self.inbox,
+            StandardFolder::Sent => self.sent,
+            StandardFolder::Drafts => self.drafts,
+            StandardFolder::Archive => self.archive,
+            StandardFolder::Trash => self.trash,
+            StandardFolder::Junk => self.junk,
+        }
+    }
+}
+
+/// Per-account `Inbox` unread thread count displayed in the Account Avatar Popover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUnreadCount {
+    pub account_id: AccountId,
+    pub unread_threads: u64,
 }
 
 /// Initial UI state projection read cleanly from local SQLite.

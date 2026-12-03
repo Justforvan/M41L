@@ -1,5 +1,6 @@
 //! Shared test harnesses for `mail-ui` MVU state, modal, and persistence tests.
 
+mod mailbox_list;
 mod modal;
 mod preferences;
 mod removal;
@@ -137,6 +138,7 @@ fn dummy_account() -> AccountSummary {
         sender_identities: Vec::new(),
         folder_mappings: Vec::new(),
         remote_folders: Vec::new(),
+        initial_sync_completed: true,
     }
 }
 

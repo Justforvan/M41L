@@ -38,10 +38,12 @@ pub enum ConfirmationTone {
     Danger,
 }
 
-/// Underlying trigger that receives a restored `2px` focus ring when a modal dismisses.
+/// Underlying trigger that receives a restored `2px` focus ring when a modal or popover dismisses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusTarget {
     RemoveAccountButton(AccountId),
+    FolderTrigger,
+    AccountTrigger,
 }
 
 /// Typed action guarded by the single-level `ConfirmationModal`.
@@ -310,17 +312,22 @@ impl AppState {
     }
 
     pub(super) fn handle_activate_restored_focus(&mut self) -> Task<Message> {
-        if self.shutting_down
-            || self.modal.is_some()
-            || self.surface != ActiveSurface::Preferences
-        {
+        if self.shutting_down || self.modal.is_some() {
             return Task::none();
         }
         match self.restored_focus.clone() {
-            Some(FocusTarget::RemoveAccountButton(account_id)) => {
+            Some(FocusTarget::RemoveAccountButton(account_id))
+                if self.surface == ActiveSurface::Preferences =>
+            {
                 self.handle_request_remove_account(account_id)
             }
-            None => Task::none(),
+            Some(FocusTarget::FolderTrigger) if self.surface == ActiveSurface::MailboxList => {
+                self.handle_toggle_folder_dropdown()
+            }
+            Some(FocusTarget::AccountTrigger) if self.surface == ActiveSurface::MailboxList => {
+                self.handle_toggle_account_popover()
+            }
+            _ => Task::none(),
         }
     }
 

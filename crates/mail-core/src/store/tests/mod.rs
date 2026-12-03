@@ -3,6 +3,7 @@ use rusqlite::Connection as SyncConnection;
 use crate::storage_paths::AppPaths;
 
 mod accounts_and_removal;
+mod mailbox_queries;
 mod storage_and_migrations;
 
 fn temp_paths(label: &str) -> (std::path::PathBuf, AppPaths) {

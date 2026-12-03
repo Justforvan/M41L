@@ -1,7 +1,12 @@
 //! Account, identity, and snapshot queries and atomic mutations for `SqliteStore`.
 
 mod accounts;
+mod mailbox;
 mod preferences;
+
+pub(crate) use mailbox::{
+    query_account_unread_counts_sync, query_folder_counts_sync, query_thread_list_page_sync,
+};
 
 use rusqlite::{Connection as SyncConnection, OptionalExtension};
 
@@ -199,6 +204,7 @@ fn decode_account_row(
         sender_identities,
         folder_mappings,
         remote_folders,
+        initial_sync_completed: row.get::<_, i64>(15)? != 0,
     })
 }
 
@@ -280,7 +286,7 @@ fn load_account_summary_inner(
     conn.query_row(
         "SELECT account_id, display_name, provider_kind, imap_host, imap_port, imap_tls_mode, \
          imap_username, smtp_host, smtp_port, smtp_tls_mode, smtp_username, auto_saves_sent, \
-         envelope_from_mode, sync_interval, notifications_enabled \
+         envelope_from_mode, sync_interval, notifications_enabled, initial_sync_completed \
          FROM accounts WHERE account_id = ?1",
         rusqlite::params![account_id.as_str()],
         |row| {
@@ -331,7 +337,7 @@ fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
     let mut acct_stmt = conn.prepare(
         "SELECT account_id, display_name, provider_kind, imap_host, imap_port, imap_tls_mode, \
          imap_username, smtp_host, smtp_port, smtp_tls_mode, smtp_username, auto_saves_sent, \
-         envelope_from_mode, sync_interval, notifications_enabled \
+         envelope_from_mode, sync_interval, notifications_enabled, initial_sync_completed \
          FROM accounts ORDER BY created_at_ms ASC, account_id ASC",
     )?;
 

@@ -177,6 +177,13 @@ pub const MIN_TAP_TARGET: f32 = 44.0;
 pub const INPUT_HEIGHT: f32 = 42.0;
 pub const ICON_BUTTON_SIZE: f32 = 38.0;
 pub const AVATAR_DOT_SIZE: f32 = 28.0;
+pub const AVATAR_HEADER_SIZE: f32 = AVATAR_DOT_SIZE;
+pub const AVATAR_ROW_SIZE: f32 = 34.0;
+pub const UNREAD_DOT_SIZE: f32 = 7.0;
+pub const THREAD_ROW_HEIGHT: f32 = 76.0;
+pub const THREAD_ROW_STRIDE: f32 = THREAD_ROW_HEIGHT + HAIRLINE_WIDTH;
+pub const POPOVER_FOLDER_WIDTH: f32 = 248.0;
+pub const POPOVER_ACCOUNT_WIDTH: f32 = 300.0;
 pub const PORT_INPUT_WIDTH: f32 = 88.0;
 pub const NARROW_SNAP_BREAKPOINT: f32 = 720.0;
 
@@ -192,9 +199,11 @@ pub fn icon_button_size(window_width: f32) -> f32 {
 /// Radii hierarchy tokens.
 pub const RADIUS_NONE: f32 = 0.0;
 pub const RADIUS_XS: f32 = 6.0;
+pub const ROUNDED_XS: f32 = RADIUS_XS;
 pub const RADIUS_SM: f32 = 8.0;
 pub const RADIUS_MD: f32 = 12.0;
 pub const RADIUS_POPOVER: f32 = 14.0;
+pub const ROUNDED_POPOVER: f32 = RADIUS_POPOVER;
 pub const RADIUS_FULL: f32 = 9999.0;
 
 /// Computes `clamp(3vw, 20px, 44px)` for fluid desktop side margins.

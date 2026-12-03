@@ -309,9 +309,20 @@ impl AppState {
         if self.sign_in.connecting || self.snapshot.accounts.is_empty() {
             return Task::none();
         }
+        let return_to_preferences = matches!(
+            self.sign_in.mode,
+            SignInMode::Edit { .. }
+                | SignInMode::Add {
+                    return_to_preferences: true
+                }
+        );
         self.reset_sign_in(SignInForm::new());
         self.error_banner = None;
-        self.surface = ActiveSurface::Preferences;
+        self.surface = if return_to_preferences {
+            ActiveSurface::Preferences
+        } else {
+            ActiveSurface::MailboxList
+        };
         Task::none()
     }
 

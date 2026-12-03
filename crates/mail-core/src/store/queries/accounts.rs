@@ -47,6 +47,7 @@ impl SqliteStore {
             }],
             folder_mappings: Vec::new(),
             remote_folders: Vec::new(),
+            initial_sync_completed: false,
         };
 
         self.write_immediate("insert_account_with_default_identity", move |conn| {

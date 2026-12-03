@@ -3,7 +3,7 @@
 use iced::overlay::menu;
 use iced::widget::{button, column, container, pick_list, row, rule, text, text_input, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
-use mail_core::domain::{AccountSummary, TlsMode};
+use mail_core::domain::TlsMode;
 
 use super::Message;
 use crate::theme::{icons, tokens};
@@ -94,42 +94,6 @@ pub(super) fn account_monogram(display_name: &str) -> String {
         .next()
         .map(|c| c.to_uppercase().collect::<String>())
         .unwrap_or_else(|| String::from("M"))
-}
-
-pub(super) fn account_badge(account: &AccountSummary) -> Element<'_, Message> {
-    let initial = account_monogram(&account.display_name);
-    let dot = container(
-        text(initial)
-            .size(tokens::LABEL_MD.size)
-            .line_height(tokens::LABEL_MD.line_height)
-            .font(tokens::FONT_SANS_SEMI_BOLD)
-            .color(tokens::ON_PRIMARY),
-    )
-    .width(tokens::AVATAR_DOT_SIZE)
-    .height(tokens::AVATAR_DOT_SIZE)
-    .center_x(tokens::AVATAR_DOT_SIZE)
-    .center_y(tokens::AVATAR_DOT_SIZE)
-    .style(|_theme| container::Style {
-        background: Some(Background::Color(tokens::PRIMARY)),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: tokens::RADIUS_FULL.into(),
-        },
-        ..container::Style::default()
-    });
-
-    row![
-        dot,
-        text(account.display_name.as_str())
-            .size(tokens::LABEL_LG.size)
-            .line_height(tokens::LABEL_LG.line_height)
-            .font(tokens::LABEL_LG.font)
-            .color(tokens::INK_PRIMARY),
-    ]
-    .spacing(tokens::SPACE_2)
-    .align_y(Alignment::Center)
-    .into()
 }
 
 pub(super) fn field_label<'a>(label: &'static str) -> Element<'a, Message> {
