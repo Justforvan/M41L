@@ -20,7 +20,7 @@ use mail_core::domain::{
 use super::modal::FocusTarget;
 use super::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, inline_status_strip, primary_pill_style,
-    tooltip_icon_button,
+    quiet_scrollbar_style, tooltip_icon_button,
 };
 use super::{AppState, Message, format_user_error};
 use crate::theme::{icons, tokens};
@@ -854,10 +854,25 @@ impl AppState {
             list_col = list_col.push(space().height(bottom_spacer_px));
         }
 
-        scrollable(list_col)
+        let padded_list = container(list_col).width(Fill).padding(Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+            right: tokens::SPACE_4,
+        });
+
+        scrollable(padded_list)
             .id(self.mailbox.scrollable_id.clone())
             .width(Fill)
             .height(Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6.0)
+                    .scroller_width(4.0)
+                    .margin(0.0)
+                    .spacing(4.0),
+            ))
+            .style(|_theme, status| quiet_scrollbar_style(status))
             .on_scroll(Message::MailboxScrolled)
             .into()
     }
@@ -873,6 +888,7 @@ fn compose_pill_button<'a>(height: f32) -> Element<'a, Message> {
                 .font(tokens::LABEL_LG.font)
                 .color(tokens::ON_PRIMARY),
         ]
+        .height(Fill)
         .spacing(tokens::SPACE_2)
         .align_y(Alignment::Center),
     )

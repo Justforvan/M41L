@@ -46,7 +46,7 @@ pub const FONT_MONO: Font = Font {
 };
 
 /// `DESIGN.md` Light Calm color tokens.
-pub const CANVAS: Color = color!(0xF9F9FC);
+pub const CANVAS: Color = color!(0xFFFFFF);
 pub const SURFACE_PURE: Color = color!(0xFFFFFF);
 pub const SURFACE_WELL: Color = color!(0xF0F2F6);
 pub const INK_PRIMARY: Color = color!(0x1A1C1E);

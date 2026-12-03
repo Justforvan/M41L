@@ -1,7 +1,9 @@
 //! Reusable Light Calm UI widgets and Iced component style functions.
 
 use iced::overlay::menu;
-use iced::widget::{button, column, container, pick_list, row, rule, text, text_input, tooltip};
+use iced::widget::{
+    button, column, container, pick_list, row, rule, scrollable, text, text_input, tooltip,
+};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
 use mail_core::domain::TlsMode;
 
@@ -518,5 +520,52 @@ pub(super) fn pick_list_menu_style() -> menu::Style {
         selected_text_color: tokens::PRIMARY_STRONG,
         selected_background: Background::Color(tokens::PRIMARY_SOFT),
         shadow: tokens::LAYER_3_SHADOW,
+    }
+}
+
+pub(super) fn quiet_scrollbar_style(status: scrollable::Status) -> scrollable::Style {
+    let scroller_color = match status {
+        scrollable::Status::Active { .. } => tokens::BORDER_HAIRLINE,
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered: true,
+            ..
+        }
+        | scrollable::Status::Dragged {
+            is_vertical_scrollbar_dragged: true,
+            ..
+        } => tokens::BORDER_CONTROL,
+        scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. } => {
+            tokens::BORDER_HAIRLINE
+        }
+    };
+
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: Background::Color(scroller_color),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+        },
+    };
+
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: Background::Color(tokens::SURFACE_PURE),
+            border: Border {
+                color: tokens::BORDER_HAIRLINE,
+                width: tokens::HAIRLINE_WIDTH,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            shadow: Shadow::default(),
+            icon: tokens::INK_MUTED,
+        },
     }
 }
