@@ -21,6 +21,7 @@ use crate::sync::ingest::{
 pub(super) struct SyncCycleResult {
     pub(super) initial_sync_completed: bool,
     pub(super) idle_session: Option<(Box<dyn ImapSyncSession>, OwnedSemaphorePermit)>,
+    pub(super) rebound_pending_ops: bool,
 }
 
 pub(super) async fn execute_sync_cycle(
@@ -124,6 +125,7 @@ pub(super) async fn execute_sync_cycle(
     let since_imap = format_imap_since_date(now_ms.saturating_sub(SYNC_WINDOW_MS));
     let mut any_changes = replay.local_changed;
     let mut inbox_synced = false;
+    let mut rebound_pending_ops = false;
 
     // 4. Sync each of the five resolved Standard Folders (never remote Drafts).
     for cursor in &cursors {
@@ -257,7 +259,7 @@ pub(super) async fn execute_sync_cycle(
             }
 
             if !oversized_parsed.is_empty() {
-                ingest_batch_with_blobs(ctx, oversized_parsed).await?;
+                rebound_pending_ops |= ingest_batch_with_blobs(ctx, oversized_parsed).await?;
                 any_changes = true;
             }
 
@@ -290,7 +292,7 @@ pub(super) async fn execute_sync_cycle(
                     })
                     .collect();
                 if !parsed.is_empty() {
-                    ingest_batch_with_blobs(ctx, parsed).await?;
+                    rebound_pending_ops |= ingest_batch_with_blobs(ctx, parsed).await?;
                     any_changes = true;
                 }
             }
@@ -326,7 +328,7 @@ pub(super) async fn execute_sync_cycle(
                 })
                 .collect();
             if !parsed.is_empty() {
-                ingest_batch_with_blobs(ctx, parsed).await?;
+                rebound_pending_ops |= ingest_batch_with_blobs(ctx, parsed).await?;
                 any_changes = true;
             }
         }
@@ -418,37 +420,52 @@ pub(super) async fn execute_sync_cycle(
     Ok(SyncCycleResult {
         initial_sync_completed,
         idle_session,
+        rebound_pending_ops,
     })
 }
 
 /// Persists inline `cid:` blobs via Copy-Commit-Sweep BEFORE the SQLite `BEGIN IMMEDIATE` commit,
-/// skipping already-`Cached` UIDs and using `existing_msg_id` for `HeadersOnly -> Cached` upgrades,
-/// cleans up newly written blobs on DB rollback, and emits lossless `CoreEvent::ThreadMerged`.
+/// skipping already-`Cached` UIDs and using `existing_msg_id` for `HeadersOnly -> Cached` upgrades
+/// (including detached-row rebinds), cleans up newly written blobs on DB rollback, and emits
+/// lossless `CoreEvent::ThreadMerged`. Returns `true` if any queued `pending_ops` were rebound.
 async fn ingest_batch_with_blobs(
     ctx: &WorkerContext,
     batch: Vec<ParsedMessage>,
-) -> Result<(), CoreError> {
+) -> Result<bool, CoreError> {
     if batch.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
-    // Resolve existing `(message_id, body_state)` before writing inline blobs so:
-    // - already-Cached UIDs skip duplicate blob writes, and
+    // Resolve existing `(message_id, body_state)` by UID and detached rows by `rfc_message_id`
+    // before writing inline blobs so:
+    // - already-Cached UIDs / detached rows skip duplicate blob writes, and
     // - HeadersOnly -> Cached upgrades write inline blobs under `existing_msg_id`.
-    let existing_by_uid = {
+    let (existing_by_uid, detached_by_rfc_id) = {
         let first = &batch[0];
         let uids: Vec<u32> = batch.iter().map(|m| m.uid).collect();
+        let rfc_ids: Vec<String> = batch
+            .iter()
+            .filter_map(|m| m.rfc_message_id.clone())
+            .collect();
         let guard = ctx.store.lock().await;
         match guard.as_ref() {
             Some(store) => {
-                store
+                let by_uid = store
                     .lookup_existing_messages_by_uid(
                         &ctx.account_id,
                         &first.remote_folder_name,
                         first.uidvalidity,
                         &uids,
                     )
-                    .await?
+                    .await?;
+                let by_rfc = store
+                    .lookup_detached_messages_by_rfc_id(
+                        &ctx.account_id,
+                        &first.remote_folder_name,
+                        &rfc_ids,
+                    )
+                    .await?;
+                (by_uid, by_rfc)
             }
             None => {
                 return Err(CoreError::Runtime {
@@ -466,7 +483,15 @@ async fn ingest_batch_with_blobs(
             let target_msg_id = match existing_by_uid.get(&msg.uid) {
                 Some((_, BodyState::Cached)) => return Vec::new(),
                 Some((existing_id, BodyState::HeadersOnly)) => existing_id.clone(),
-                None => msg.message_id.clone(),
+                None => match msg
+                    .rfc_message_id
+                    .as_deref()
+                    .and_then(|id| detached_by_rfc_id.get(id))
+                {
+                    Some((_, BodyState::Cached)) => return Vec::new(),
+                    Some((detached_id, BodyState::HeadersOnly)) => detached_id.clone(),
+                    None => msg.message_id.clone(),
+                },
             };
             msg.attachments
                 .iter()
@@ -518,7 +543,7 @@ async fn ingest_batch_with_blobs(
                 });
             }
             purge_blob_dirs(ctx, outcome.orphaned_parsed_ids).await;
-            Ok(())
+            Ok(outcome.rebound_pending_ops)
         }
         Err(err) => {
             if !written_paths.is_empty() {

@@ -6,7 +6,7 @@ use rusqlite::{Connection as SyncConnection, params};
 use super::{insert_test_account, temp_paths};
 use crate::domain::{AccountId, MessageId, StandardFolder, ThreadId};
 use crate::store::{ConfirmedMove, SqliteStore};
-use crate::sync::ingest::{RawImapMessage, parse_imap_message};
+use crate::sync::ingest::{BodyState, RawImapMessage, parse_imap_message};
 
 struct Seed {
     id: MessageId,
@@ -283,6 +283,10 @@ async fn uidvalidity_reset_detaches_then_ingest_rebinds_with_pending_guard_and_p
         .await
         .unwrap();
     assert_eq!((outcome.inserted, outcome.updated), (0, 2));
+    assert!(
+        outcome.rebound_pending_ops,
+        "rebinding r2 with a queued pending_op must flag rebound_pending_ops"
+    );
 
     let r1_row: (u32, u32, i64, String) = conn
         .query_row(
@@ -313,6 +317,69 @@ async fn uidvalidity_reset_detaches_then_ingest_rebinds_with_pending_guard_and_p
     let purged = store.purge_detached_folder_messages(&acct, "INBOX").await.unwrap();
     assert_eq!(purged.len(), 1);
     assert_eq!(purged[0].as_str(), r3, "only the unmatched detached row is purged");
+
+    drop(conn);
+    store.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn detached_headers_only_rebind_upgrades_body_and_fts() {
+    let (root, paths) = temp_paths("detached-upgrade");
+    let store = SqliteStore::open(paths.clone()).await.unwrap();
+    let conn = SyncConnection::open(paths.db_path()).unwrap();
+    let acct = AccountId::new_v7();
+    insert_test_account(&conn, acct.as_str()).unwrap();
+
+    // Seed a detached HeadersOnly row with rfc_message_id = "hdr@x".
+    let mut hdr_only = parsed(1, 50, Some("hdr@x"), true, false);
+    hdr_only.body_state = BodyState::HeadersOnly;
+    hdr_only.raw_plain = None;
+    hdr_only.snippet = String::new();
+    let msg_id = hdr_only.message_id.clone();
+    store.ingest_parsed_messages(&acct, vec![hdr_only]).await.unwrap();
+    conn.execute(
+        "UPDATE messages SET uid = NULL, uidvalidity = NULL WHERE message_id = ?1",
+        params![msg_id.as_str()],
+    )
+    .unwrap();
+
+    // Rebind against a Cached ParsedMessage for the same rfc_message_id.
+    let mut cached = parsed(2, 7, Some("hdr@x"), true, false);
+    cached.body_state = BodyState::Cached;
+    cached.raw_plain = Some(String::from("Detached body upgraded cleanly"));
+    cached.snippet = String::from("Detached body upgraded cleanly");
+    let outcome = store.ingest_parsed_messages(&acct, vec![cached]).await.unwrap();
+    assert_eq!((outcome.inserted, outcome.updated), (0, 1));
+    assert!(outcome.orphaned_parsed_ids.is_empty());
+
+    let (body_state, snippet): (String, String) = conn
+        .query_row(
+            "SELECT body_state, snippet FROM messages WHERE message_id = ?1",
+            params![msg_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(body_state, "Cached");
+    assert_eq!(snippet, "Detached body upgraded cleanly");
+
+    let raw_plain: String = conn
+        .query_row(
+            "SELECT raw_plain FROM message_bodies WHERE message_id = ?1",
+            params![msg_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_plain, "Detached body upgraded cleanly");
+
+    let fts_hits: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH '\"upgraded\"' AND message_id = ?1",
+            params![msg_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fts_hits, 1);
 
     drop(conn);
     store.shutdown().await.unwrap();

@@ -395,12 +395,81 @@ async fn rapid_sequential_triage_defers_reload_until_all_in_flight_finish_and_gu
     assert!(state.modal.is_none());
 
     let blocked_triage = state.update(Message::ThreadTriageRequested(
-        acct_id,
+        acct_id.clone(),
         tid_a,
         ThreadTriageAction::SetRead(true),
     ));
     assert_eq!(blocked_triage.units(), 0);
     assert_eq!(state.mailbox.in_flight_triage, 0);
+
+    // Optimistic triage honors active Unread/Starred quick filters and updates unread_count.
+    state.surface = ActiveSurface::MailboxList;
+    state.mailbox.folder = StandardFolder::Inbox;
+    let tid_u1 = ThreadId::new_v7();
+    let tid_u2 = ThreadId::new_v7();
+    let tid_s1 = ThreadId::new_v7();
+    let make_row = |tid: &ThreadId, subject: &str, is_unread: bool, is_starred: bool| ThreadListRow {
+        thread_id: tid.clone(),
+        account_id: acct_id.clone(),
+        account_display_name: String::from("Work"),
+        sender_name: String::from("Alice"),
+        sender_address: String::from("alice@example.test"),
+        subject: String::from(subject),
+        snippet: String::from("Snippet"),
+        latest_message_at: String::from("2026-12-01T10:00:00Z"),
+        latest_message_at_ms: 2000,
+        is_unread,
+        is_starred,
+        has_attachments: false,
+        message_count: 1,
+    };
+    state.mailbox.unread_only = true;
+    state.mailbox.page = ThreadListPage {
+        total_count: 2,
+        offset: 0,
+        rows: vec![
+            make_row(&tid_u1, "Unread 1", true, false),
+            make_row(&tid_u2, "Unread 2", true, true),
+        ],
+        unread_count: 2,
+    };
+    let _ = state.update(Message::ThreadTriageRequested(
+        acct_id.clone(),
+        tid_u1.clone(),
+        ThreadTriageAction::SetRead(true),
+    ));
+    assert_eq!(state.mailbox.page.rows.len(), 1);
+    assert_eq!(state.mailbox.page.rows[0].thread_id, tid_u2);
+    assert_eq!(state.mailbox.page.total_count, 1);
+    assert_eq!(state.mailbox.page.unread_count, 1);
+
+    // Archiving an unread row decrements both total_count and unread_count.
+    let _ = state.update(Message::ThreadTriageRequested(
+        acct_id.clone(),
+        tid_u2,
+        ThreadTriageAction::ArchiveThreadInboxOnly,
+    ));
+    assert!(state.mailbox.page.rows.is_empty());
+    assert_eq!(state.mailbox.page.total_count, 0);
+    assert_eq!(state.mailbox.page.unread_count, 0);
+
+    // Unstarring under starred_only removes the row and decrements unread_count if unread.
+    state.mailbox.unread_only = false;
+    state.mailbox.starred_only = true;
+    state.mailbox.page = ThreadListPage {
+        total_count: 1,
+        offset: 0,
+        rows: vec![make_row(&tid_s1, "Starred Unread", true, true)],
+        unread_count: 1,
+    };
+    let _ = state.update(Message::ThreadTriageRequested(
+        acct_id,
+        tid_s1,
+        ThreadTriageAction::SetStarred(false),
+    ));
+    assert!(state.mailbox.page.rows.is_empty());
+    assert_eq!(state.mailbox.page.total_count, 0);
+    assert_eq!(state.mailbox.page.unread_count, 0);
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

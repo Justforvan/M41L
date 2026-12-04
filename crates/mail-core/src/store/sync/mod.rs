@@ -45,6 +45,8 @@ pub struct IngestOutcome {
     pub merges: Vec<ThreadMergeRecord>,
     /// Parsed `message_id`s rebound onto detached rows; inline blobs written under them are orphans.
     pub orphaned_parsed_ids: Vec<MessageId>,
+    /// True when at least one queued `pending_ops` row was rebound to a concrete UID during ingest.
+    pub rebound_pending_ops: bool,
 }
 
 impl SqliteStore {
@@ -365,6 +367,52 @@ impl SqliteStore {
                             BodyState::HeadersOnly
                         };
                         map.insert(uid, (msg_id, state));
+                    }
+                }
+                Ok(map)
+            })
+            .await
+    }
+
+    /// Looks up detached (`uid IS NULL`) `(message_id, body_state)` rows by `rfc_message_id`
+    /// in `remote_folder_name` so `HeadersOnly -> Cached` detached rebinds write blobs under the
+    /// existing `message_id` and already-`Cached` detached rows skip redundant blob writes.
+    pub async fn lookup_detached_messages_by_rfc_id(
+        &self,
+        account_id: &AccountId,
+        remote_folder_name: &str,
+        rfc_ids: &[String],
+    ) -> Result<HashMap<String, (MessageId, BodyState)>, CoreError> {
+        if rfc_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let acct_id = account_id.clone();
+        let remote = canonical_remote_folder_name(remote_folder_name);
+        let ids_vec = rfc_ids.to_vec();
+        self.read_pool
+            .read("lookup_detached_messages_by_rfc_id", move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT message_id, body_state FROM messages \
+                     WHERE account_id = ?1 AND remote_folder_name = ?2 \
+                       AND uid IS NULL AND rfc_message_id = ?3 \
+                     ORDER BY message_id ASC LIMIT 1",
+                )?;
+                let mut map = HashMap::new();
+                for rfc_id in ids_vec {
+                    if let Some((raw_id, state_raw)) = stmt
+                        .query_row(
+                            rusqlite::params![acct_id.as_str(), remote, &rfc_id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                        && let Ok(msg_id) = MessageId::parse(&raw_id)
+                    {
+                        let state = if state_raw == "Cached" {
+                            BodyState::Cached
+                        } else {
+                            BodyState::HeadersOnly
+                        };
+                        map.insert(rfc_id, (msg_id, state));
                     }
                 }
                 Ok(map)

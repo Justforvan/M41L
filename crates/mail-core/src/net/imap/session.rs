@@ -403,6 +403,7 @@ impl ImapSyncSession for RustlsImapSession {
                         .internal_date()
                         .map(|dt| dt.timestamp_millis());
                     let size_bytes = u64::from(fetch.size.unwrap_or(0));
+                    // shortcut: stores imap_proto::BodyStructure Debug representation rather than JSON; serialize structured JSON in Story 3.4 if parsed directly instead of mail-parser RFC822
                     let bodystructure_json = fetch.bodystructure().map(|bs| format!("{bs:?}"));
                     let header_bytes = raw_header.to_vec();
                     out.push(FetchedHeader {
@@ -471,6 +472,7 @@ impl ImapSyncSession for RustlsImapSession {
                         .map(|dt| dt.timestamp_millis());
                     let rfc822_bytes = raw_body.to_vec();
                     let size_bytes = u64::from(fetch.size.unwrap_or(0)).max(rfc822_bytes.len() as u64);
+                    // shortcut: stores imap_proto::BodyStructure Debug representation rather than JSON; serialize structured JSON in Story 3.4 if parsed directly instead of mail-parser RFC822
                     let bodystructure_json = fetch.bodystructure().map(|bs| format!("{bs:?}"));
                     out.push(FetchedFullMessage {
                         uid,

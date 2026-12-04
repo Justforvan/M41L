@@ -88,62 +88,17 @@ impl SqliteStore {
 
                     // Upgrade HeadersOnly -> Cached if we now fetched a full body.
                     if existing_body_state == "HeadersOnly" && msg.body_state == BodyState::Cached {
-                        conn.execute(
-                            "UPDATE messages SET body_state = 'Cached', snippet = ?1, \
-                             has_attachments = ?2, updated_at_ms = ?3 WHERE message_id = ?4",
-                            rusqlite::params![
-                                msg.snippet,
-                                i64::from(msg.has_attachments),
-                                now_ms,
-                                existing_msg_id,
-                            ],
-                        )
-                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
-                        conn.execute(
-                            "INSERT OR REPLACE INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms) \
-                             VALUES (?1, ?2, ?3, ?4)",
-                            rusqlite::params![existing_msg_id, msg.raw_html, msg.raw_plain, now_ms],
-                        )
-                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
-                        let fts_body =
-                            sanitize_fts_body(msg.raw_plain.as_deref(), msg.raw_html.as_deref());
-                        upsert_message_fts_sync(
+                        upgrade_message_headers_only_to_cached_sync(
                             conn,
+                            &acct_id,
                             &existing_msg_id,
                             &existing_from_name,
                             &existing_from_address,
                             &existing_subject,
-                            &fts_body,
+                            &msg,
+                            now_ms,
                         )
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
-                        conn.execute(
-                            "DELETE FROM attachments WHERE message_id = ?1",
-                            rusqlite::params![existing_msg_id],
-                        )
-                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
-                        for att in &msg.attachments {
-                            conn.execute(
-                                "INSERT INTO attachments ( \
-                                    attachment_id, account_id, message_id, content_id, \
-                                    filename, mime_type, size_bytes, is_inline, \
-                                    blob_uuid, blob_state, imap_section \
-                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                                rusqlite::params![
-                                    att.attachment_id.as_str(),
-                                    acct_id.as_str(),
-                                    existing_msg_id,
-                                    att.content_id,
-                                    att.filename,
-                                    att.mime_type,
-                                    att.size_bytes as i64,
-                                    i64::from(att.is_inline),
-                                    att.blob_uuid,
-                                    att.blob_state.as_db_str(),
-                                    att.imap_section,
-                                ],
-                            )
-                            .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
-                        }
                     }
 
                     recompute_thread_aggregates_sync(conn, &existing_thread_id, now_ms)
@@ -155,13 +110,21 @@ impl SqliteStore {
                 // Rebind a detached (`uid IS NULL`) local row of the same folder by `rfc_message_id`
                 // so `message_id`, `thread_id`, and blobs survive UIDVALIDITY resets and unresolved moves.
                 if let Some(rfc_id) = msg.rfc_message_id.as_deref()
-                    && let Some((detached_id, detached_thread)) =
+                    && let Some(detached) =
                         find_detached_message_sync(conn, &acct_id, &msg.remote_folder_name, rfc_id)
                             .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?
                 {
-                    rebind_detached_message_sync(conn, &detached_id, &detached_thread, &msg, now_ms)
-                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
-                    if msg.attachments.iter().any(|att| att.blob_uuid.is_some()) {
+                    let rebound_ops =
+                        rebind_detached_message_sync(conn, &acct_id, &detached, &msg, now_ms)
+                            .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                    if rebound_ops {
+                        outcome.rebound_pending_ops = true;
+                    }
+                    let upgraded_to_cached =
+                        detached.body_state == "HeadersOnly" && msg.body_state == BodyState::Cached;
+                    if !upgraded_to_cached
+                        && msg.attachments.iter().any(|att| att.blob_uuid.is_some())
+                    {
                         outcome.orphaned_parsed_ids.push(msg.message_id.clone());
                     }
                     outcome.updated += 1;
@@ -402,42 +365,133 @@ pub(crate) fn clear_non_pending_folder_messages_sync(
     Ok(())
 }
 
+struct DetachedMessageRow {
+    message_id: String,
+    thread_id: String,
+    body_state: String,
+    from_name: String,
+    from_address: String,
+    subject: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upgrade_message_headers_only_to_cached_sync(
+    conn: &SyncConnection,
+    acct_id: &AccountId,
+    existing_msg_id: &str,
+    existing_from_name: &str,
+    existing_from_address: &str,
+    existing_subject: &str,
+    msg: &ParsedMessage,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE messages SET body_state = 'Cached', snippet = ?1, \
+         has_attachments = ?2, updated_at_ms = ?3 WHERE message_id = ?4",
+        rusqlite::params![
+            msg.snippet,
+            i64::from(msg.has_attachments),
+            now_ms,
+            existing_msg_id,
+        ],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms) \
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![existing_msg_id, msg.raw_html, msg.raw_plain, now_ms],
+    )?;
+    let fts_body = sanitize_fts_body(msg.raw_plain.as_deref(), msg.raw_html.as_deref());
+    upsert_message_fts_sync(
+        conn,
+        existing_msg_id,
+        existing_from_name,
+        existing_from_address,
+        existing_subject,
+        &fts_body,
+    )?;
+    conn.execute(
+        "DELETE FROM attachments WHERE message_id = ?1",
+        rusqlite::params![existing_msg_id],
+    )?;
+    for att in &msg.attachments {
+        conn.execute(
+            "INSERT INTO attachments ( \
+                attachment_id, account_id, message_id, content_id, \
+                filename, mime_type, size_bytes, is_inline, \
+                blob_uuid, blob_state, imap_section \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                att.attachment_id.as_str(),
+                acct_id.as_str(),
+                existing_msg_id,
+                att.content_id,
+                att.filename,
+                att.mime_type,
+                att.size_bytes as i64,
+                i64::from(att.is_inline),
+                att.blob_uuid,
+                att.blob_state.as_db_str(),
+                att.imap_section,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn find_detached_message_sync(
     conn: &SyncConnection,
     account_id: &AccountId,
     remote_folder_name: &str,
     rfc_message_id: &str,
-) -> rusqlite::Result<Option<(String, String)>> {
+) -> rusqlite::Result<Option<DetachedMessageRow>> {
     conn.query_row(
-        "SELECT message_id, thread_id FROM messages \
+        "SELECT message_id, thread_id, body_state, from_name, from_address, subject \
+         FROM messages \
          WHERE account_id = ?1 AND remote_folder_name = ?2 AND uid IS NULL \
            AND rfc_message_id = ?3 \
          ORDER BY message_id ASC LIMIT 1",
         rusqlite::params![account_id.as_str(), remote_folder_name, rfc_message_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| {
+            Ok(DetachedMessageRow {
+                message_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                body_state: row.get(2)?,
+                from_name: row.get(3)?,
+                from_address: row.get(4)?,
+                subject: row.get(5)?,
+            })
+        },
     )
     .optional()
 }
 
 /// Binds a detached row to the fetched `(uidvalidity, uid)`, rewrites its queued ops to match,
-/// and refreshes flags + `standard_folder` only when no op is pending (pending guard).
+/// upgrades `HeadersOnly -> Cached` when a full body arrived, and refreshes flags + `standard_folder`
+/// only when no op is pending (pending guard). Returns `true` if queued `pending_ops` were rebound.
 fn rebind_detached_message_sync(
     conn: &SyncConnection,
-    message_id: &str,
-    thread_id: &str,
+    acct_id: &AccountId,
+    detached: &DetachedMessageRow,
     msg: &ParsedMessage,
     now_ms: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     conn.execute(
         "UPDATE messages SET uidvalidity = ?1, uid = ?2, updated_at_ms = ?3 WHERE message_id = ?4",
-        rusqlite::params![msg.uidvalidity, msg.uid, now_ms, message_id],
+        rusqlite::params![msg.uidvalidity, msg.uid, now_ms, &detached.message_id],
     )?;
-    if has_pending_op_sync(conn, message_id)? {
-        conn.execute(
+    let mut rebound_pending_ops = false;
+    if has_pending_op_sync(conn, &detached.message_id)? {
+        let updated = conn.execute(
             "UPDATE pending_ops SET source_remote_folder = ?1, expected_uidvalidity = ?2, \
              source_uid = ?3 WHERE message_id = ?4",
-            rusqlite::params![msg.remote_folder_name, msg.uidvalidity, msg.uid, message_id],
+            rusqlite::params![
+                msg.remote_folder_name,
+                msg.uidvalidity,
+                msg.uid,
+                &detached.message_id,
+            ],
         )?;
+        rebound_pending_ops = updated > 0;
     } else {
         conn.execute(
             "UPDATE messages SET is_unread = ?1, is_starred = ?2, standard_folder = ?3 \
@@ -446,11 +500,24 @@ fn rebind_detached_message_sync(
                 i64::from(msg.is_unread),
                 i64::from(msg.is_starred),
                 msg.standard_folder.as_db_str(),
-                message_id,
+                &detached.message_id,
             ],
         )?;
     }
-    recompute_thread_aggregates_sync(conn, thread_id, now_ms)
+    if detached.body_state == "HeadersOnly" && msg.body_state == BodyState::Cached {
+        upgrade_message_headers_only_to_cached_sync(
+            conn,
+            acct_id,
+            &detached.message_id,
+            &detached.from_name,
+            &detached.from_address,
+            &detached.subject,
+            msg,
+            now_ms,
+        )?;
+    }
+    recompute_thread_aggregates_sync(conn, &detached.thread_id, now_ms)?;
+    Ok(rebound_pending_ops)
 }
 
 const NOT_PENDING: &str =

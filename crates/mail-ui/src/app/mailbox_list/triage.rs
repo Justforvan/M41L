@@ -231,18 +231,42 @@ impl AppState {
         // Optimistically update the visible slice immediately before async SQLite commit returns.
         match action {
             ThreadTriageAction::SetRead(read) => {
-                if let Some(row) = self
+                let current_unread = self
                     .mailbox
                     .page
                     .rows
-                    .iter_mut()
+                    .iter()
                     .find(|r| r.thread_id == thread_id)
+                    .map(|r| r.is_unread);
+                if let Some(was_unread) = current_unread
+                    && was_unread == read
                 {
-                    row.is_unread = !read;
+                    if read && self.mailbox.unread_only {
+                        self.remove_optimistic_row(&thread_id);
+                    } else {
+                        if let Some(row) = self
+                            .mailbox
+                            .page
+                            .rows
+                            .iter_mut()
+                            .find(|r| r.thread_id == thread_id)
+                        {
+                            row.is_unread = !read;
+                        }
+                        if read {
+                            self.mailbox.page.unread_count =
+                                self.mailbox.page.unread_count.saturating_sub(1);
+                        } else {
+                            self.mailbox.page.unread_count =
+                                self.mailbox.page.unread_count.saturating_add(1);
+                        }
+                    }
                 }
             }
             ThreadTriageAction::SetStarred(starred) => {
-                if let Some(row) = self
+                if !starred && self.mailbox.starred_only {
+                    self.remove_optimistic_row(&thread_id);
+                } else if let Some(row) = self
                     .mailbox
                     .page
                     .rows
@@ -255,18 +279,7 @@ impl AppState {
             ThreadTriageAction::ArchiveThreadInboxOnly
             | ThreadTriageAction::MoveToTrash
             | ThreadTriageAction::MarkNotJunk => {
-                let before = self.mailbox.page.rows.len();
-                self.mailbox.page.rows.retain(|r| r.thread_id != thread_id);
-                if self.mailbox.page.rows.len() < before {
-                    self.mailbox.page.total_count = self.mailbox.page.total_count.saturating_sub(1);
-                }
-                if self.mailbox.hovered_thread.as_ref() == Some(&thread_id) {
-                    self.mailbox.hovered_thread = None;
-                }
-                if self.mailbox.focused_thread_row.as_ref() == Some(&thread_id) {
-                    self.mailbox.focused_thread_row = None;
-                    self.mailbox.focused_triage_control = None;
-                }
+                self.remove_optimistic_row(&thread_id);
             }
             ThreadTriageAction::ExpungeFromTrash => unreachable!(),
         }
@@ -299,6 +312,30 @@ impl AppState {
             self.reload_mailbox_data_task()
         } else {
             Task::none()
+        }
+    }
+
+    fn remove_optimistic_row(&mut self, thread_id: &ThreadId) {
+        if let Some(pos) = self
+            .mailbox
+            .page
+            .rows
+            .iter()
+            .position(|r| &r.thread_id == thread_id)
+        {
+            let removed = self.mailbox.page.rows.remove(pos);
+            self.mailbox.page.total_count = self.mailbox.page.total_count.saturating_sub(1);
+            if removed.is_unread {
+                self.mailbox.page.unread_count =
+                    self.mailbox.page.unread_count.saturating_sub(1);
+            }
+        }
+        if self.mailbox.hovered_thread.as_ref() == Some(thread_id) {
+            self.mailbox.hovered_thread = None;
+        }
+        if self.mailbox.focused_thread_row.as_ref() == Some(thread_id) {
+            self.mailbox.focused_thread_row = None;
+            self.mailbox.focused_triage_control = None;
         }
     }
 }

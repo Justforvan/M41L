@@ -18,6 +18,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
     let mut initial_boot = true;
     let mut run_sync_immediately = false;
     let mut wake_pending = false;
+    let mut rebound_followup_done = false;
     let mut missing_credentials_paused = false;
 
     'worker: loop {
@@ -203,6 +204,18 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                         } else if summary.sync_interval != SyncInterval::Manual {
                             coalesced_resync = true;
                         }
+                    }
+                    if cycle.rebound_pending_ops
+                        && !rebound_followup_done
+                        && !reloaded
+                        && summary.sync_interval != SyncInterval::Manual
+                    {
+                        // Deferred chained ops were rebound to concrete UIDs during fetch; run one
+                        // bounded immediate replay cycle instead of waiting for IDLE/poll timeout.
+                        coalesced_resync = true;
+                        rebound_followup_done = true;
+                    } else if !cycle.rebound_pending_ops {
+                        rebound_followup_done = false;
                     }
                     if should_shutdown {
                         if let Some((sess, permit)) = cycle.idle_session {
