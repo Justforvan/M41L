@@ -1,5 +1,6 @@
 //! MVU application state, `CoreHandle` event subscriptions, Light Calm surfaces, and shutdown hook.
 
+mod events;
 mod mailbox_list;
 mod modal;
 mod preferences;
@@ -10,13 +11,10 @@ mod widgets;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use iced::event;
-use iced::futures::{SinkExt, Stream};
 use iced::widget::{container, scrollable, stack};
-use iced::{Background, Element, Fill, Size, Subscription, Task, Theme, stream, window};
+use iced::{Background, Element, Fill, Size, Task, Theme, window};
 
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
@@ -27,12 +25,12 @@ use mail_core::domain::{
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
-use self::mailbox_list::{MailboxListState, map_floating_menu_event, map_mailbox_row_key_event};
-use self::modal::{
-    ConfirmationAction, ConfirmationModal, FocusTarget, map_modal_event, map_restored_focus_event,
-};
+#[cfg(test)]
+use self::events::{CoreSubKey, core_event_stream};
+use self::mailbox_list::MailboxListState;
+use self::modal::{ConfirmationModal, FocusTarget};
 use self::preferences::{AccountRowStatus, IdentityDraft};
-use self::sign_in::{SignInForm, SignInMode};
+use self::sign_in::SignInForm;
 use crate::theme::tokens;
 
 /// Top-level single-canvas surfaces in M41L.
@@ -209,89 +207,6 @@ impl AppState {
         (state, init_task)
     }
 
-    fn apply_account_removed(&mut self, account_id: &AccountId) {
-        self.snapshot
-            .accounts
-            .retain(|acct| &acct.account_id != account_id);
-        if self.snapshot.settings.default_account_id.as_ref() == Some(account_id) {
-            self.snapshot.settings.default_account_id = self
-                .snapshot
-                .accounts
-                .first()
-                .map(|acct| acct.account_id.clone());
-        }
-
-        self.test_seq.remove(account_id);
-        self.testing_accounts.remove(account_id);
-        self.account_statuses.remove(account_id);
-        self.sync_statuses.remove(account_id);
-        if self.selected_folders_account.as_ref() == Some(account_id) {
-            self.selected_folders_account = None;
-            self.folder_mapping_error = None;
-        }
-        self.expanded_identities.remove(account_id);
-        self.identity_drafts.remove(account_id);
-
-        if self
-            .inspecting_removal
-            .as_ref()
-            .is_some_and(|(id, _)| id == account_id)
-        {
-            self.inspecting_removal = None;
-        }
-        if matches!(
-            &self.restored_focus,
-            Some(FocusTarget::RemoveAccountButton(id)) if id == account_id
-        ) {
-            self.restored_focus = None;
-        }
-        if self
-            .modal
-            .as_ref()
-            .is_some_and(|modal| modal.targets_account(account_id))
-        {
-            self.modal = None;
-        }
-
-        self.mailbox.floating_menu = None;
-        self.mailbox.clear_row_interactions();
-        self.mailbox.account_unread_counts.remove(account_id);
-        if matches!(&self.mailbox.scope, MailboxScope::Account(id) if id == account_id) {
-            self.mailbox.scope = MailboxScope::AllMailboxes;
-            self.mailbox.scroll_offset_y = 0.0;
-            self.mailbox.page = ThreadListPage::default();
-            self.mailbox.page_loaded = false;
-        }
-
-        if self.snapshot.accounts.is_empty() {
-            self.mailbox.reset_for_empty_accounts();
-            self.modal = None;
-            self.inspecting_removal = None;
-            self.restored_focus = None;
-            if self.surface == ActiveSurface::SignIn
-                && matches!(self.sign_in.mode, SignInMode::Add { .. })
-            {
-                // Preserve an in-progress Add Account form when the last existing account vanishes.
-                self.sign_in.mode = SignInMode::Add {
-                    return_to_preferences: false,
-                };
-            } else {
-                self.reset_sign_in(SignInForm::new());
-                self.error_banner = None;
-            }
-            self.surface = ActiveSurface::SignIn;
-        } else if self.surface == ActiveSurface::SignIn
-            && matches!(
-                &self.sign_in.mode,
-                SignInMode::Edit { account_id: edit_id } if edit_id == account_id
-            )
-        {
-            self.reset_sign_in(SignInForm::new());
-            self.error_banner = None;
-            self.surface = ActiveSurface::Preferences;
-        }
-    }
-
     fn reset_sign_in(&mut self, form: SignInForm) {
         self.sign_in_seq = self.sign_in_seq.wrapping_add(1);
         self.sign_in = form;
@@ -354,215 +269,9 @@ impl AppState {
                 }
                 window::close(window_id)
             }
-            Message::CoreControl(CoreEvent::AccountUpdated(_)) => {
-                // RefreshSignal::SnapshotChanged handles UI reloads; AccountUpdated targets sync workers.
-                Task::none()
-            }
-            Message::CoreControl(CoreEvent::AccountRemoved(account_id)) => {
-                if self.shutting_down {
-                    return Task::none();
-                }
-                self.apply_account_removed(&account_id);
-                let snap_task = self.reload_snapshot_task();
-                if self.snapshot.accounts.is_empty() {
-                    snap_task
-                } else {
-                    Task::batch([snap_task, self.reload_mailbox_data_task()])
-                }
-            }
-            Message::CoreControl(CoreEvent::InitialSyncCompleted(account_id)) => {
-                if self.shutting_down {
-                    return Task::none();
-                }
-                if let Some(acct) = self
-                    .snapshot
-                    .accounts
-                    .iter_mut()
-                    .find(|a| a.account_id == account_id)
-                {
-                    acct.initial_sync_completed = true;
-                }
-                Task::batch([
-                    self.reload_snapshot_task(),
-                    self.reload_mailbox_data_task(),
-                ])
-            }
-            Message::CoreControl(CoreEvent::ThreadMerged { .. })
-            | Message::CoreRefresh(RefreshSignal::MailboxUpdated(_)) => {
-                if self.shutting_down {
-                    return Task::none();
-                }
-                self.reload_mailbox_data_task()
-            }
-            Message::CoreControl(CoreEvent::SnapshotReady)
-            | Message::CoreRefresh(RefreshSignal::SnapshotChanged) => {
-                if self.shutting_down {
-                    return Task::none();
-                }
-                self.reload_snapshot_task()
-            }
-            Message::CoreRefresh(RefreshSignal::SyncStatusChanged(status)) => {
-                if !self.shutting_down {
-                    let completed_now = status.initial_sync_completed;
-                    let acct_id = status.account_id.clone();
-                    self.sync_statuses.insert(acct_id.clone(), status);
-                    if completed_now
-                        && let Some(acct) = self
-                            .snapshot
-                            .accounts
-                            .iter_mut()
-                            .find(|a| a.account_id == acct_id)
-                        && !acct.initial_sync_completed
-                    {
-                        acct.initial_sync_completed = true;
-                        return self.reload_mailbox_data_task();
-                    }
-                }
-                Task::none()
-            }
-            Message::SnapshotLoaded(seq, Ok(snapshot)) => {
-                if self.shutting_down || seq < self.snapshot_seq {
-                    return Task::none();
-                }
-                let was_empty = self.snapshot.accounts.is_empty();
-                let in_initial_onboarding = self.surface == ActiveSurface::SignIn
-                    && matches!(
-                        self.sign_in.mode,
-                        SignInMode::Add {
-                            return_to_preferences: false
-                        }
-                    );
-                let in_sign_in_add = self.surface == ActiveSurface::SignIn
-                    && matches!(self.sign_in.mode, SignInMode::Add { .. });
-                let editing_missing = match &self.sign_in.mode {
-                    SignInMode::Edit { account_id } if self.surface == ActiveSurface::SignIn => {
-                        !snapshot.accounts.iter().any(|a| &a.account_id == account_id)
-                    }
-                    _ => false,
-                };
-
-                let should_clear_banner = if snapshot.accounts.is_empty() {
-                    !in_sign_in_add
-                        || self.error_banner.as_deref() == Some("Storage read failed")
-                } else if self.surface == ActiveSurface::SignIn
-                    && !in_initial_onboarding
-                    && !editing_missing
-                {
-                    self.error_banner.as_deref() == Some("Storage read failed")
-                } else {
-                    true
-                };
-
-                if snapshot.accounts.is_empty() {
-                    if in_sign_in_add {
-                        self.sign_in.mode = SignInMode::Add {
-                            return_to_preferences: false,
-                        };
-                    } else {
-                        self.reset_sign_in(SignInForm::new());
-                    }
-                    self.surface = ActiveSurface::SignIn;
-                } else if in_initial_onboarding && was_empty {
-                    self.reset_sign_in(SignInForm::new());
-                    self.surface = ActiveSurface::MailboxList;
-                } else if editing_missing {
-                    self.reset_sign_in(SignInForm::new());
-                    self.surface = ActiveSurface::Preferences;
-                }
-
-                let live_ids: HashSet<&AccountId> =
-                    snapshot.accounts.iter().map(|a| &a.account_id).collect();
-                self.testing_accounts.retain(|id, _| live_ids.contains(id));
-                self.test_seq.retain(|id, _| live_ids.contains(id));
-                self.account_statuses.retain(|id, _| live_ids.contains(id));
-                self.sync_statuses.retain(|id, _| live_ids.contains(id));
-                if self
-                    .selected_folders_account
-                    .as_ref()
-                    .is_some_and(|id| !live_ids.contains(id))
-                {
-                    self.selected_folders_account = None;
-                    self.folder_mapping_error = None;
-                }
-                self.expanded_identities.retain(|id| live_ids.contains(id));
-                self.identity_drafts.retain(|id, _| live_ids.contains(id));
-                if self
-                    .inspecting_removal
-                    .as_ref()
-                    .is_some_and(|(id, _)| !live_ids.contains(id))
-                {
-                    self.inspecting_removal = None;
-                }
-                if matches!(
-                    &self.restored_focus,
-                    Some(FocusTarget::RemoveAccountButton(id)) if !live_ids.contains(id)
-                ) {
-                    self.restored_focus = None;
-                }
-                if let Some(modal) = &self.modal
-                    && match &modal.action {
-                        ConfirmationAction::RemoveAccount { account_id, .. }
-                        | ConfirmationAction::ExpungeFromTrash { account_id, .. } => {
-                            !live_ids.contains(account_id)
-                        }
-                    }
-                {
-                    self.modal = None;
-                }
-                let accounts_changed = self.snapshot.accounts.len() != snapshot.accounts.len()
-                    || self
-                        .snapshot
-                        .accounts
-                        .iter()
-                        .zip(&snapshot.accounts)
-                        .any(|(a, b)| a.account_id != b.account_id);
-                if accounts_changed
-                    && matches!(
-                        self.mailbox.floating_menu,
-                        Some(mailbox_list::FloatingMenu::AccountPopover { .. })
-                    )
-                {
-                    self.mailbox.floating_menu = None;
-                }
-                if matches!(
-                    &self.mailbox.scope,
-                    MailboxScope::Account(id) if !live_ids.contains(id)
-                ) {
-                    self.mailbox.scope = MailboxScope::AllMailboxes;
-                    self.mailbox.floating_menu = None;
-                    self.mailbox.scroll_offset_y = 0.0;
-                    self.mailbox.page = ThreadListPage::default();
-                    self.mailbox.page_loaded = false;
-                }
-                self.mailbox
-                    .account_unread_counts
-                    .retain(|id, _| live_ids.contains(id));
-
-                if snapshot.accounts.is_empty() {
-                    self.mailbox.reset_for_empty_accounts();
-                    self.modal = None;
-                    self.inspecting_removal = None;
-                    self.restored_focus = None;
-                }
-
-                self.snapshot = snapshot;
-                if should_clear_banner {
-                    self.error_banner = None;
-                }
-                if self.snapshot.accounts.is_empty() {
-                    Task::none()
-                } else {
-                    self.reload_mailbox_data_task()
-                }
-            }
-            Message::SnapshotLoaded(seq, Err(err)) => {
-                if self.shutting_down || seq < self.snapshot_seq {
-                    return Task::none();
-                }
-                tracing::error!(target: "mail_ui::snapshot", "snapshot_reload_failed={err}");
-                self.error_banner = Some(String::from("Storage read failed"));
-                Task::none()
-            }
+            Message::CoreControl(event) => self.handle_core_event(event),
+            Message::CoreRefresh(signal) => self.handle_core_refresh(signal),
+            Message::SnapshotLoaded(seq, result) => self.handle_snapshot_loaded(seq, result),
             Message::SelectPreset(kind) => {
                 if !self.sign_in.connecting {
                     self.sign_in.select_preset(kind);
@@ -843,42 +552,6 @@ impl AppState {
         }
     }
 
-    fn reload_snapshot_task(&mut self) -> Task<Message> {
-        self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
-        let seq = self.snapshot_seq;
-        let core = Arc::clone(&self.core);
-        Task::perform(
-            async move { core.snapshot().await.map_err(|err| err.to_string()) },
-            move |res| Message::SnapshotLoaded(seq, res),
-        )
-    }
-
-    pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![
-            window::close_requests().map(Message::CloseRequested),
-            window::resize_events().map(|(_id, size)| Message::WindowResized(size)),
-            Subscription::run_with(CoreSubKey(Arc::clone(&self.core)), core_event_stream),
-        ];
-
-        if self.modal.is_some() {
-            subs.push(event::listen_with(map_modal_event));
-        } else if self.mailbox.floating_menu.is_some() {
-            subs.push(event::listen_with(map_floating_menu_event));
-        } else if self.surface == ActiveSurface::MailboxList
-            && (!self.mailbox.page.rows.is_empty() || !self.mailbox.search_query.is_empty())
-            && matches!(
-                self.restored_focus,
-                None | Some(FocusTarget::ThreadDeleteButton(_))
-            )
-        {
-            subs.push(event::listen_with(map_mailbox_row_key_event));
-        } else if self.restored_focus.is_some() {
-            subs.push(event::listen_with(map_restored_focus_event));
-        }
-
-        Subscription::batch(subs)
-    }
-
     pub fn view(&self) -> Element<'_, Message> {
         let content = match self.surface {
             ActiveSurface::SignIn => self.view_sign_in(),
@@ -914,69 +587,4 @@ impl AppState {
 
 async fn shutdown_core(core: Arc<CoreHandle>) -> Result<(), String> {
     core.shutdown().await.map_err(|err| err.to_string())
-}
-
-struct CoreSubKey(Arc<CoreHandle>);
-
-impl PartialEq for CoreSubKey {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for CoreSubKey {}
-
-impl Hash for CoreSubKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0).hash(state);
-    }
-}
-
-fn core_event_stream(key: &CoreSubKey) -> impl Stream<Item = Message> + use<> {
-    let core = Arc::clone(&key.0);
-    stream::channel(32, async move |mut output| {
-        let mut control_rx = core.take_control_receiver().await;
-        let mut refresh_rx = core.subscribe_refresh();
-
-        loop {
-            tokio::select! {
-                ctrl = async {
-                    match control_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending::<Option<CoreEvent>>().await,
-                    }
-                } => {
-                    match ctrl {
-                        Some(ev) => {
-                            if output.send(Message::CoreControl(ev)).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => {
-                            control_rx = None;
-                        }
-                    }
-                }
-                refresh = refresh_rx.recv() => {
-                    match refresh {
-                        Ok(sig) => {
-                            if output.send(Message::CoreRefresh(sig)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if output
-                                .send(Message::CoreRefresh(RefreshSignal::SnapshotChanged))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    })
 }

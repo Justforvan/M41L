@@ -2,8 +2,10 @@
 
 mod mailbox_list;
 mod modal;
+mod modal_trash;
 mod preferences;
 mod removal;
+mod search_filters;
 mod sign_in;
 mod triage_ui;
 
