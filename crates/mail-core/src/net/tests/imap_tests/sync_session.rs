@@ -371,6 +371,8 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
                 format!("* CAPABILITY IMAP4rev1 IDLE MOVE UIDPLUS\r\n{tag} OK CAPABILITY\r\n")
             } else if upper.starts_with("LOGIN ") {
                 format!("{tag} OK LOGIN\r\n")
+            } else if upper.starts_with("SELECT \"NOUV\"") {
+                format!("* 1 EXISTS\r\n{tag} OK [READ-WRITE] SELECT\r\n")
             } else if upper.starts_with("SELECT \"MISSING\"") {
                 format!("{tag} NO [NONEXISTENT] no such mailbox\r\n")
             } else if upper.starts_with("SELECT ") {
@@ -453,6 +455,11 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
         missing,
         Err(CoreError::ConnectionFailed { reason: "imap_select_failed", .. })
     ));
+    let no_uv = session.select_mailbox_rw("NoUv").await;
+    assert!(matches!(
+        no_uv,
+        Err(CoreError::ConnectionFailed { reason: "imap_missing_uidvalidity", .. })
+    ));
     session.logout().await.expect("logout");
     let _ = srv.await;
 
@@ -477,4 +484,96 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
     }
     assert!(!log.iter().any(|l| l.eq_ignore_ascii_case("EXPUNGE")), "never a plain EXPUNGE");
     assert!(!log.iter().any(|l| l.contains("bad")), "invalid Message-ID never sent");
+}
+
+#[tokio::test]
+async fn rustls_imap_sync_session_maps_transport_drops_distinctly_from_server_rejections() {
+    use crate::error::CoreError;
+    use crate::net::RemoteFlag;
+
+    let acceptor = test_tls_acceptor();
+    let backend = RustlsImapBackend::with_test_tls_config(
+        Duration::from_secs(5),
+        test_trusted_client_config(),
+    );
+
+    async fn spawn_drop_on(
+        acceptor: tokio_rustls::TlsAcceptor,
+        drop_prefix: &'static str,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let tls = acceptor.accept(tcp).await.expect("tls accept");
+            let mut reader = BufReader::new(tls);
+            let _ = reader.get_mut().write_all(b"* OK ready\r\n").await;
+            let _ = reader.get_mut().flush().await;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                line.clear();
+                let (tag, cmd) = trimmed.split_once(' ').unwrap_or(("t", ""));
+                let upper = cmd.to_ascii_uppercase();
+                if upper.starts_with(drop_prefix) {
+                    // Close the TLS stream without sending a tagged response.
+                    break;
+                }
+                let resp = if upper.starts_with("CAPABILITY") {
+                    format!("* CAPABILITY IMAP4rev1 IDLE MOVE UIDPLUS\r\n{tag} OK CAPABILITY\r\n")
+                } else if upper.starts_with("LOGIN ") {
+                    format!("{tag} OK LOGIN\r\n")
+                } else if upper.starts_with("SELECT ") {
+                    format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                } else {
+                    format!("{tag} OK\r\n")
+                };
+                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                let _ = reader.get_mut().flush().await;
+            }
+        });
+        (port, handle)
+    }
+
+    async fn open_session(
+        backend: &RustlsImapBackend,
+        port: u16,
+    ) -> Box<dyn crate::net::ImapSyncSession> {
+        let params = ConnectionParams {
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice"),
+            password: SecretString::new("secret"),
+        };
+        backend.open_sync_session(&params).await.expect("open session")
+    }
+
+    // 1. Transport drop during SELECT (RW) -> imap_select_transport_failed (not imap_select_failed).
+    let (p1, h1) = spawn_drop_on(acceptor.clone(), "SELECT ").await;
+    let mut s1 = open_session(&backend, p1).await;
+    assert!(matches!(
+        s1.select_mailbox_rw("INBOX").await,
+        Err(CoreError::ConnectionFailed { reason: "imap_select_transport_failed", .. })
+    ));
+    let _ = h1.await;
+
+    // 2. Transport drop during EXAMINE (RO) -> imap_select_transport_failed (not imap_select_failed).
+    let (p2, h2) = spawn_drop_on(acceptor.clone(), "EXAMINE ").await;
+    let mut s2 = open_session(&backend, p2).await;
+    assert!(matches!(
+        s2.select_mailbox("Archive").await,
+        Err(CoreError::ConnectionFailed { reason: "imap_select_transport_failed", .. })
+    ));
+    let _ = h2.await;
+
+    // 3. Transport drop during UID STORE -> imap_store_failed (not imap_command_rejected).
+    let (p3, h3) = spawn_drop_on(acceptor, "UID STORE ").await;
+    let mut s3 = open_session(&backend, p3).await;
+    s3.select_mailbox_rw("INBOX").await.expect("select inbox");
+    assert!(matches!(
+        s3.uid_store_flag(10, RemoteFlag::Seen, true).await,
+        Err(CoreError::ConnectionFailed { reason: "imap_store_failed", .. })
+    ));
+    let _ = h3.await;
 }

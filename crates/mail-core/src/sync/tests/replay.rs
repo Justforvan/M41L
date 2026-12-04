@@ -315,6 +315,26 @@ async fn offline_queue_counts_reemit_on_wake_without_sync_and_manual_pause_repor
         opens_offline,
         "wake during backoff must not attempt a sync"
     );
+
+    // Manual account post-failure Offline wait: WakePendingOps must re-emit Offline (not ManualPaused).
+    h.set_interval(SyncInterval::Manual).await;
+    h.wait(|s| s.connectivity == SyncConnectivity::ManualPaused && s.pending_ops_count == 3)
+        .await;
+    h.core.manual_sync(Some(h.acct_id.clone())).await.expect("manual sync");
+    h.wait(|s| s.connectivity == SyncConnectivity::Offline && s.pending_ops_count == 3)
+        .await;
+    let opens_manual_err = h.imap.state.lock().unwrap().session_opens;
+    h.triage("q2@example.com", StandardFolder::Inbox, ThreadTriageAction::SetStarred(true))
+        .await;
+    let st_manual_err = h
+        .wait(|s| s.connectivity == SyncConnectivity::Offline && s.pending_ops_count == 4)
+        .await;
+    assert_eq!(st_manual_err.connectivity, SyncConnectivity::Offline);
+    assert_eq!(
+        h.imap.state.lock().unwrap().session_opens,
+        opens_manual_err,
+        "wake during Manual post-failure Offline wait must not sync or flip to ManualPaused"
+    );
     h.finish().await;
 }
 
@@ -647,7 +667,8 @@ async fn ops_persisted_before_restart_replay_first_on_boot() {
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM pending_ops", [], |r| r.get(0))
                 .unwrap();
-            if pending == 0 {
+            let fetched = log_index(&imap.state.lock().unwrap().ops_log, "EXAMINE INBOX").is_some();
+            if pending == 0 && fetched {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -900,5 +921,115 @@ async fn missing_credentials_wake_reemits_offline_count_without_credential_retry
     assert_eq!(updated.pending_ops_count, 1);
     assert!(updated.missing_credentials);
     assert_eq!(h.imap.state.lock().unwrap().session_opens, opens_before);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_offline_move_to_trash_then_expunge_expunges_destination_uid() {
+    let mut state = mock_state(vec![mock_msg(10, Some("mte@example.com"), "TrashThenExpunge", false)], false);
+    state.supports_move = true;
+    state.supports_uidplus = true;
+    state.folders.insert(String::from("Trash"), mock_folder(50, Some(SpecialUse::Trash), vec![]));
+    let mut h = Harness::boot("replay-move-expunge", state, fast_timing(Duration::from_millis(30)), true).await;
+
+    // Offline MoveToTrash followed by ExpungeFromTrash deletes the local row and sets message_id NULL on both ops.
+    h.triage("mte@example.com", StandardFolder::Inbox, ThreadTriageAction::MoveToTrash).await;
+    h.triage("mte@example.com", StandardFolder::Trash, ThreadTriageAction::ExpungeFromTrash).await;
+    h.wait(|s| s.pending_ops_count == 2).await;
+    h.clear_ops_log();
+
+    let (status, _) = h.sync_once().await;
+    assert_eq!(status.pending_ops_count, 0);
+    let log = h.ops_log();
+    assert!(log_index(&log, "UID MOVE 10 Trash").is_some(), "move ran: {log:?}");
+    assert!(log_index(&log, "UID EXPUNGE 1").is_some(), "chained expunge targeted Trash UID 1: {log:?}");
+    assert!(
+        h.imap.state.lock().unwrap().folders["Trash"].messages.is_empty(),
+        "Trash copy was expunged remotely"
+    );
+    assert!(
+        rows_for(&h.db(), "mte@example.com").is_empty(),
+        "subsequent Trash fetch did not resurrect expunged message"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_rejected_flag_store_reverts_local_read_and_starred_flags() {
+    let state = mock_state(vec![mock_msg(10, Some("rf@example.com"), "RejFlag", true)], false);
+    let mut h = Harness::boot("replay-rej-flag", state, fast_timing(Duration::from_millis(30)), true).await;
+
+    h.triage("rf@example.com", StandardFolder::Inbox, ThreadTriageAction::SetRead(true)).await;
+    h.triage("rf@example.com", StandardFolder::Inbox, ThreadTriageAction::SetStarred(true)).await;
+    {
+        let conn = h.db();
+        let row = &rows_for(&conn, "rf@example.com")[0];
+        assert!(!row.5, "optimistically read");
+        assert!(row.6, "optimistically starred");
+    }
+
+    h.imap.state.lock().unwrap().reject_next_stores = 2;
+    let (status, saw_update) = h.sync_once().await;
+    assert_eq!(status.pending_ops_count, 0);
+    assert!(saw_update, "flag revert emitted MailboxUpdated");
+
+    let conn = h.db();
+    let row = &rows_for(&conn, "rf@example.com")[0];
+    assert!(row.5, "rejected SetRead reverted is_unread to true");
+    assert!(!row.6, "rejected SetStarred reverted is_starred to false");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_defers_chained_op_after_unresolved_move_until_fetch_rebinds() {
+    let mut state = mock_state(vec![mock_msg(10, Some("def@example.com"), "DefChain", true)], true);
+    state.supports_move = true;
+    state.hide_header_search = true;
+    let mut h = Harness::boot("replay-defer-chain", state, fast_timing(Duration::from_millis(30)), true).await;
+
+    h.triage("def@example.com", StandardFolder::Inbox, ThreadTriageAction::ArchiveThreadInboxOnly)
+        .await;
+    h.triage("def@example.com", StandardFolder::Archive, ThreadTriageAction::SetRead(true))
+        .await;
+    h.clear_ops_log();
+
+    // Sync 1: MOVE succeeds with unresolved dest UID -> SetRead is deferred (not cancelled), then Archive fetch rebinds its source_uid.
+    let (status1, _) = h.sync_once().await;
+    assert_eq!(status1.pending_ops_count, 1, "chained SetRead deferred and preserved across fetch");
+    let pending_uid: Option<u32> = h
+        .db()
+        .query_row("SELECT source_uid FROM pending_ops LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pending_uid, Some(1), "Archive fetch rebound pending SetRead source_uid");
+
+    // Sync 2: deferred SetRead now replays remotely against Archive UID 1.
+    h.clear_ops_log();
+    let (status2, _) = h.sync_once().await;
+    assert_eq!(status2.pending_ops_count, 0);
+    assert!(
+        !h.imap.state.lock().unwrap().folders["Archive"].messages[0].is_unread,
+        "deferred SetRead replayed on Archive"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_resolve_dest_uid_skips_already_bound_duplicate_message_id() {
+    let mut state = mock_state(vec![mock_msg(10, Some("dup@example.com"), "Dup", false)], true);
+    state.supports_move = true;
+    state.folders.get_mut("Archive").unwrap().messages.push(mock_msg(5, Some("dup@example.com"), "Dup", false));
+    let mut h = Harness::boot("replay-dup-msgid", state, fast_timing(Duration::from_millis(30)), true).await;
+    assert_eq!(rows_for(&h.db(), "dup@example.com").len(), 2);
+
+    h.triage("dup@example.com", StandardFolder::Inbox, ThreadTriageAction::ArchiveThreadInboxOnly)
+        .await;
+    let (status, _) = h.sync_once().await;
+    assert_eq!(status.pending_ops_count, 0);
+
+    let conn = h.db();
+    let rows = rows_for(&conn, "dup@example.com");
+    let mut uids: Vec<Option<u32>> = rows.iter().map(|r| r.3).collect();
+    uids.sort();
+    assert_eq!(uids, vec![Some(5), Some(6)], "existing Archive UID 5 preserved and moved row bound to new UID 6");
     h.finish().await;
 }

@@ -114,38 +114,9 @@ impl SqliteStore {
             let Some(taken) = take_op_sync(conn, &acct, op_seq)? else {
                 return Ok(false);
             };
-            let is_move = matches!(
-                PendingOpType::from_db_str(&taken.op_type),
-                Ok(PendingOpType::Archive | PendingOpType::MoveToTrash | PendingOpType::MarkNotJunk)
-            );
-            let (Some(message_id), Some(source), true) =
-                (taken.message_id, taken.source_remote_folder, is_move)
+            let (Ok(op_type), Some(message_id)) =
+                (PendingOpType::from_db_str(&taken.op_type), taken.message_id)
             else {
-                return Ok(false);
-            };
-            let has_later_move = conn
-                .query_row(
-                    "SELECT 1 FROM pending_ops \
-                     WHERE account_id = ?1 AND message_id = ?2 AND op_seq > ?3 \
-                       AND op_type IN ('archive', 'move_to_trash', 'mark_not_junk') \
-                     LIMIT 1",
-                    params![acct.as_str(), message_id, op_seq],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if has_later_move {
-                return Ok(false);
-            }
-            let revert_to: Option<String> = conn
-                .query_row(
-                    "SELECT standard_folder FROM folder_mappings \
-                     WHERE account_id = ?1 AND remote_folder_name = ?2",
-                    params![acct.as_str(), source],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(revert_to) = revert_to else {
                 return Ok(false);
             };
             let thread_id: Option<String> = conn
@@ -158,10 +129,74 @@ impl SqliteStore {
             let Some(thread_id) = thread_id else {
                 return Ok(false);
             };
-            conn.execute(
-                "UPDATE messages SET standard_folder = ?1, updated_at_ms = ?2 WHERE message_id = ?3",
-                params![revert_to, now_ms, message_id],
-            )?;
+
+            match op_type {
+                PendingOpType::Archive | PendingOpType::MoveToTrash | PendingOpType::MarkNotJunk => {
+                    let Some(source) = taken.source_remote_folder else {
+                        return Ok(false);
+                    };
+                    let has_later_move = conn
+                        .query_row(
+                            "SELECT 1 FROM pending_ops \
+                             WHERE account_id = ?1 AND message_id = ?2 AND op_seq > ?3 \
+                               AND op_type IN ('archive', 'move_to_trash', 'mark_not_junk') \
+                             LIMIT 1",
+                            params![acct.as_str(), message_id, op_seq],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if has_later_move {
+                        return Ok(false);
+                    }
+                    let revert_to: Option<String> = conn
+                        .query_row(
+                            "SELECT standard_folder FROM folder_mappings \
+                             WHERE account_id = ?1 AND remote_folder_name = ?2",
+                            params![acct.as_str(), source],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let Some(revert_to) = revert_to else {
+                        return Ok(false);
+                    };
+                    conn.execute(
+                        "UPDATE messages SET standard_folder = ?1, updated_at_ms = ?2 WHERE message_id = ?3",
+                        params![revert_to, now_ms, message_id],
+                    )?;
+                }
+                PendingOpType::SetRead | PendingOpType::SetStarred => {
+                    let has_later_same = conn
+                        .query_row(
+                            "SELECT 1 FROM pending_ops \
+                             WHERE account_id = ?1 AND message_id = ?2 AND op_seq > ?3 \
+                               AND op_type = ?4 \
+                             LIMIT 1",
+                            params![acct.as_str(), message_id, op_seq, taken.op_type],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if has_later_same {
+                        return Ok(false);
+                    }
+                    if op_type == PendingOpType::SetRead {
+                        let revert_unread = i64::from(taken.payload == "true");
+                        conn.execute(
+                            "UPDATE messages SET is_unread = ?1, updated_at_ms = ?2 WHERE message_id = ?3",
+                            params![revert_unread, now_ms, message_id],
+                        )?;
+                    } else {
+                        let revert_starred = i64::from(taken.payload != "true");
+                        conn.execute(
+                            "UPDATE messages SET is_starred = ?1, updated_at_ms = ?2 WHERE message_id = ?3",
+                            params![revert_starred, now_ms, message_id],
+                        )?;
+                    }
+                }
+                PendingOpType::Expunge => return Ok(false),
+            }
+
             recompute_thread_aggregates_sync(conn, &thread_id, now_ms)?;
             Ok(true)
         })
@@ -240,11 +275,36 @@ impl SqliteStore {
         let acct = account_id.clone();
         let now_ms = Timestamp::now().as_millisecond();
         self.write_immediate("confirm_move", move |conn| {
-            let Some(TakenOp {
-                message_id: Some(message_id),
-                ..
-            }) = take_op_sync(conn, &acct, op_seq)?
-            else {
+            let Some(taken) = take_op_sync(conn, &acct, op_seq)? else {
+                return Ok(None);
+            };
+            let Some(message_id) = taken.message_id else {
+                // Offline MoveToTrash followed by ExpungeFromTrash deletes the local row (setting
+                // message_id NULL on both ops via ON DELETE SET NULL); rewrite matching later ops
+                // so the chained Expunge targets the destination folder/UID.
+                if let (Some(src), Some(uv), Some(uid)) = (
+                    taken.source_remote_folder,
+                    taken.expected_uidvalidity,
+                    taken.source_uid,
+                ) {
+                    conn.execute(
+                        "UPDATE pending_ops SET source_remote_folder = ?1, \
+                         expected_uidvalidity = ?2, source_uid = ?3 \
+                         WHERE account_id = ?4 AND message_id IS NULL \
+                           AND source_remote_folder = ?5 AND expected_uidvalidity = ?6 \
+                           AND source_uid = ?7 AND op_seq > ?8",
+                        params![
+                            dest.dest_remote_folder,
+                            dest.dest_uidvalidity,
+                            dest.dest_uid,
+                            acct.as_str(),
+                            src,
+                            uv,
+                            uid,
+                            op_seq,
+                        ],
+                    )?;
+                }
                 return Ok(None);
             };
             let rfc_message_id: Option<Option<String>> = conn
@@ -291,10 +351,13 @@ impl SqliteStore {
 struct TakenOp {
     message_id: Option<String>,
     source_remote_folder: Option<String>,
+    expected_uidvalidity: Option<u32>,
+    source_uid: Option<u32>,
     op_type: String,
+    payload: String,
 }
 
-/// Deletes op `op_seq` of `account_id`, returning its message, source folder, and op type.
+/// Deletes op `op_seq` of `account_id`, returning its message, source coordinates, type, and payload.
 fn take_op_sync(
     conn: &SyncConnection,
     account_id: &AccountId,
@@ -302,14 +365,18 @@ fn take_op_sync(
 ) -> rusqlite::Result<Option<TakenOp>> {
     let row = conn
         .query_row(
-            "SELECT message_id, source_remote_folder, op_type FROM pending_ops \
+            "SELECT message_id, source_remote_folder, expected_uidvalidity, source_uid, \
+                    op_type, payload FROM pending_ops \
              WHERE account_id = ?1 AND op_seq = ?2",
             params![account_id.as_str(), op_seq],
             |row| {
                 Ok(TakenOp {
                     message_id: row.get(0)?,
                     source_remote_folder: row.get(1)?,
-                    op_type: row.get(2)?,
+                    expected_uidvalidity: row.get(2)?,
+                    source_uid: row.get(3)?,
+                    op_type: row.get(4)?,
+                    payload: row.get(5)?,
                 })
             },
         )

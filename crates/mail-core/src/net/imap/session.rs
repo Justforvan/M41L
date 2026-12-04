@@ -92,8 +92,12 @@ impl ImapSyncSession for RustlsImapSession {
                 "imap_select_transport_failed",
                 "imap_select_failed",
             )?;
+            let uidvalidity = mailbox
+                .uid_validity
+                .filter(|&v| v > 0)
+                .ok_or_else(|| self.map_err("imap_missing_uidvalidity"))?;
             Ok(SelectedMailbox {
-                uidvalidity: mailbox.uid_validity.unwrap_or(0),
+                uidvalidity,
                 exists: mailbox.exists,
             })
         })
@@ -286,8 +290,12 @@ impl ImapSyncSession for RustlsImapSession {
                 "imap_select_failed",
             )?;
 
+            let uidvalidity = mailbox
+                .uid_validity
+                .filter(|&v| v > 0)
+                .ok_or_else(|| self.map_err("imap_missing_uidvalidity"))?;
             Ok(SelectedMailbox {
-                uidvalidity: mailbox.uid_validity.unwrap_or(0),
+                uidvalidity,
                 exists: mailbox.exists,
             })
         })

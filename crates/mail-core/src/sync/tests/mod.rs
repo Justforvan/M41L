@@ -71,6 +71,8 @@ struct MockImapState {
     fail_next_moves: usize,
     /// Rejects the next N `UID MOVE` / `UID COPY` commands with `imap_command_rejected`.
     reject_next_moves: usize,
+    /// Rejects the next N `UID STORE` commands with `imap_command_rejected`.
+    reject_next_stores: usize,
     /// Rejects the next N `UID EXPUNGE` commands with `imap_command_rejected`.
     reject_next_expunges: usize,
     fetch_rfc822_uids: Vec<u32>,
@@ -271,6 +273,10 @@ impl ImapSyncSession for MockImapSession {
             let sign = if add { '+' } else { '-' };
             g.ops_log
                 .push(format!("UID STORE {uid} {sign}FLAGS.SILENT ({})", flag.as_imap()));
+            if g.reject_next_stores > 0 {
+                g.reject_next_stores -= 1;
+                return Err(mock_rejected());
+            }
             if flag == RemoteFlag::Deleted {
                 if add {
                     g.deleted.insert((key, uid));
