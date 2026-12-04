@@ -610,4 +610,6 @@ fn sample_add_request() -> AddAccountRequest {
 
 mod integration;
 mod replay;
+mod replay_edge_cases;
 mod unit;
+mod worker_lifecycle;

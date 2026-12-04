@@ -1,0 +1,298 @@
+//! Optimistic thread triage and row hover/keyboard-focus handlers for `MailboxList`.
+
+use std::sync::Arc;
+
+use iced::Task;
+use mail_core::domain::{
+    AccountId, StandardFolder, ThreadId, ThreadTriageAction, TriageOutcome,
+};
+
+use super::triage_controls_for_folder;
+use super::RowTriageControl;
+use crate::app::modal::{ConfirmationModal, FocusTarget};
+use crate::app::{ActiveSurface, AppState, Message, format_user_error};
+
+impl AppState {
+    pub(in crate::app) fn handle_thread_row_hovered(
+        &mut self,
+        thread_id: ThreadId,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        self.mailbox.hovered_thread = Some(thread_id);
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_thread_row_hover_exited(
+        &mut self,
+        thread_id: ThreadId,
+    ) -> Task<Message> {
+        if self.mailbox.hovered_thread.as_ref() == Some(&thread_id) {
+            self.mailbox.hovered_thread = None;
+        }
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_mailbox_focus_row_move(&mut self, delta: isize) -> Task<Message> {
+        if self.shutting_down
+            || self.modal.is_some()
+            || self.mailbox.floating_menu.is_some()
+            || self.mailbox.page.rows.is_empty()
+        {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        let len = self.mailbox.page.rows.len();
+        let next_idx = match self
+            .mailbox
+            .focused_thread_row
+            .as_ref()
+            .and_then(|id| self.mailbox.page.rows.iter().position(|r| &r.thread_id == id))
+        {
+            Some(cur) => ((cur as isize) + delta).rem_euclid(len as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        self.mailbox.focused_thread_row = Some(self.mailbox.page.rows[next_idx].thread_id.clone());
+        self.mailbox.focused_triage_control = None;
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_mailbox_focus_triage_move(
+        &mut self,
+        delta: isize,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        if self.mailbox.focused_thread_row.is_none() {
+            return Task::none();
+        }
+        let controls = triage_controls_for_folder(self.mailbox.folder);
+        if controls.is_empty() {
+            self.mailbox.focused_triage_control = None;
+            return Task::none();
+        }
+        self.restored_focus = None;
+        let next_idx = match self
+            .mailbox
+            .focused_triage_control
+            .and_then(|cur| controls.iter().position(|&c| c == cur))
+        {
+            Some(cur) => ((cur as isize) + delta).rem_euclid(controls.len() as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    controls.len() - 1
+                }
+            }
+        };
+        self.mailbox.focused_triage_control = Some(controls[next_idx]);
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_mailbox_activate_focused_triage(&mut self) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        let Some(thread_id) = self.mailbox.focused_thread_row.clone() else {
+            return Task::none();
+        };
+        let Some(ctrl) = self.mailbox.focused_triage_control else {
+            return Task::none();
+        };
+        let Some(row) = self
+            .mailbox
+            .page
+            .rows
+            .iter()
+            .find(|r| r.thread_id == thread_id)
+            .cloned()
+        else {
+            return Task::none();
+        };
+        match ctrl {
+            RowTriageControl::ToggleRead => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::SetRead(row.is_unread),
+            ),
+            RowTriageControl::ToggleStar => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::SetStarred(!row.is_starred),
+            ),
+            RowTriageControl::Archive => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::ArchiveThreadInboxOnly,
+            ),
+            RowTriageControl::MarkNotJunk => self.handle_thread_triage_requested(
+                row.account_id,
+                row.thread_id,
+                ThreadTriageAction::MarkNotJunk,
+            ),
+            RowTriageControl::Delete => {
+                if self.mailbox.folder == StandardFolder::Trash {
+                    self.handle_request_expunge_from_trash(row.account_id, row.thread_id, row.subject)
+                } else {
+                    self.handle_thread_triage_requested(
+                        row.account_id,
+                        row.thread_id,
+                        ThreadTriageAction::MoveToTrash,
+                    )
+                }
+            }
+        }
+    }
+
+    pub(in crate::app) fn handle_mailbox_clear_row_focus(&mut self) -> Task<Message> {
+        self.mailbox.focused_thread_row = None;
+        self.mailbox.focused_triage_control = None;
+        if matches!(self.restored_focus, Some(FocusTarget::ThreadDeleteButton(_))) {
+            self.restored_focus = None;
+        }
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_request_expunge_from_trash(
+        &mut self,
+        account_id: AccountId,
+        thread_id: ThreadId,
+        subject: String,
+    ) -> Task<Message> {
+        if self.surface != ActiveSurface::MailboxList
+            || self.shutting_down
+            || self.modal.is_some()
+            || self.mailbox.floating_menu.is_some()
+            || self.mailbox.folder != StandardFolder::Trash
+        {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        self.mailbox.hovered_thread = None;
+        self.modal = Some(ConfirmationModal::for_expunge_from_trash(
+            account_id, thread_id, subject,
+        ));
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_thread_triage_requested(
+        &mut self,
+        account_id: AccountId,
+        thread_id: ThreadId,
+        action: ThreadTriageAction,
+    ) -> Task<Message> {
+        if self.surface != ActiveSurface::MailboxList
+            || self.shutting_down
+            || self.modal.is_some()
+            || self.mailbox.floating_menu.is_some()
+        {
+            return Task::none();
+        }
+        let active_folder = self.mailbox.folder;
+        if active_folder == StandardFolder::Drafts
+            || (action == ThreadTriageAction::ArchiveThreadInboxOnly
+                && active_folder != StandardFolder::Inbox)
+            || (action == ThreadTriageAction::MarkNotJunk && active_folder != StandardFolder::Junk)
+        {
+            return Task::none();
+        }
+        if action == ThreadTriageAction::ExpungeFromTrash
+            || (action == ThreadTriageAction::MoveToTrash && active_folder == StandardFolder::Trash)
+        {
+            let subject = self
+                .mailbox
+                .page
+                .rows
+                .iter()
+                .find(|r| r.thread_id == thread_id)
+                .map(|r| r.subject.clone())
+                .unwrap_or_default();
+            return self.handle_request_expunge_from_trash(account_id, thread_id, subject);
+        }
+
+        // Invalidate any in-flight page load so it cannot overwrite the optimistic mutation.
+        self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+
+        // Optimistically update the visible slice immediately before async SQLite commit returns.
+        match action {
+            ThreadTriageAction::SetRead(read) => {
+                if let Some(row) = self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.thread_id == thread_id)
+                {
+                    row.is_unread = !read;
+                }
+            }
+            ThreadTriageAction::SetStarred(starred) => {
+                if let Some(row) = self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.thread_id == thread_id)
+                {
+                    row.is_starred = starred;
+                }
+            }
+            ThreadTriageAction::ArchiveThreadInboxOnly
+            | ThreadTriageAction::MoveToTrash
+            | ThreadTriageAction::MarkNotJunk => {
+                let before = self.mailbox.page.rows.len();
+                self.mailbox.page.rows.retain(|r| r.thread_id != thread_id);
+                if self.mailbox.page.rows.len() < before {
+                    self.mailbox.page.total_count = self.mailbox.page.total_count.saturating_sub(1);
+                }
+                if self.mailbox.hovered_thread.as_ref() == Some(&thread_id) {
+                    self.mailbox.hovered_thread = None;
+                }
+                if self.mailbox.focused_thread_row.as_ref() == Some(&thread_id) {
+                    self.mailbox.focused_thread_row = None;
+                    self.mailbox.focused_triage_control = None;
+                }
+            }
+            ThreadTriageAction::ExpungeFromTrash => unreachable!(),
+        }
+
+        self.mailbox.in_flight_triage = self.mailbox.in_flight_triage.saturating_add(1);
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.triage_thread(&account_id, &thread_id, active_folder, action)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            Message::ThreadTriageCompleted,
+        )
+    }
+
+    pub(in crate::app) fn handle_thread_triage_completed(
+        &mut self,
+        result: Result<TriageOutcome, String>,
+    ) -> Task<Message> {
+        self.mailbox.in_flight_triage = self.mailbox.in_flight_triage.saturating_sub(1);
+        if self.shutting_down {
+            return Task::none();
+        }
+        let is_err = result.is_err();
+        if let Err(err) = result {
+            self.error_banner = Some(err);
+        }
+        if self.mailbox.in_flight_triage == 0 || is_err {
+            self.reload_mailbox_data_task()
+        } else {
+            Task::none()
+        }
+    }
+}

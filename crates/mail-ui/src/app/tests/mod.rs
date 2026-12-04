@@ -5,6 +5,7 @@ mod modal;
 mod preferences;
 mod removal;
 mod sign_in;
+mod triage_ui;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
