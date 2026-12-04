@@ -162,6 +162,11 @@ pub enum Message {
         subject: String,
     },
     ExpungeFromTrashCompleted(ThreadId, Result<TriageOutcome, String>),
+    SearchQueryChanged(String),
+    ClearSearchQuery,
+    ToggleUnreadFilter,
+    ToggleStarredFilter,
+    ResetMailboxFilters,
 }
 
 impl AppState {
@@ -830,6 +835,11 @@ impl AppState {
             Message::ExpungeFromTrashCompleted(thread_id, result) => {
                 self.handle_expunge_from_trash_completed(thread_id, result)
             }
+            Message::SearchQueryChanged(query) => self.handle_search_query_changed(query),
+            Message::ClearSearchQuery => self.handle_clear_search_query(),
+            Message::ToggleUnreadFilter => self.handle_toggle_unread_filter(),
+            Message::ToggleStarredFilter => self.handle_toggle_starred_filter(),
+            Message::ResetMailboxFilters => self.handle_reset_mailbox_filters(),
         }
     }
 
@@ -855,7 +865,7 @@ impl AppState {
         } else if self.mailbox.floating_menu.is_some() {
             subs.push(event::listen_with(map_floating_menu_event));
         } else if self.surface == ActiveSurface::MailboxList
-            && !self.mailbox.page.rows.is_empty()
+            && (!self.mailbox.page.rows.is_empty() || !self.mailbox.search_query.is_empty())
             && matches!(
                 self.restored_focus,
                 None | Some(FocusTarget::ThreadDeleteButton(_))

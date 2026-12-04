@@ -621,6 +621,9 @@ async fn triage_thread_wakes_online_worker_and_ignores_manual_paused_and_backoff
         .list_threads_page(crate::domain::ThreadListQuery {
             scope: crate::domain::MailboxScope::Account(acct.account_id.clone()),
             folder: StandardFolder::Inbox,
+            unread_only: false,
+            starred_only: false,
+            search_query: None,
             offset: 0,
             limit: 10,
         })
@@ -848,6 +851,9 @@ async fn triage_thread_wakes_non_idle_polling_worker() {
         .list_threads_page(crate::domain::ThreadListQuery {
             scope: crate::domain::MailboxScope::Account(acct.account_id.clone()),
             folder: StandardFolder::Inbox,
+            unread_only: false,
+            starred_only: false,
+            search_query: None,
             offset: 0,
             limit: 10,
         })

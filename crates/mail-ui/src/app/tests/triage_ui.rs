@@ -80,6 +80,7 @@ fn thread_row_hover_keyboard_focus_parity_and_folder_triage_controls() {
     let tid2 = ThreadId::new_v7();
     state.mailbox.page = ThreadListPage {
         total_count: 2,
+        unread_count: 1,
         offset: 0,
         rows: vec![
             ThreadListRow {
@@ -220,6 +221,7 @@ fn triage_completion_stale_page_invalidation_and_folder_mismatch_guards() {
     };
     state.mailbox.page = ThreadListPage {
         total_count: 1,
+        unread_count: 1,
         offset: 0,
         rows: vec![row.clone()],
     };
@@ -262,6 +264,7 @@ fn triage_completion_stale_page_invalidation_and_folder_mismatch_guards() {
         inflight_seq,
         Ok(ThreadListPage {
             total_count: 1,
+            unread_count: 1,
             offset: 0,
             rows: vec![row],
         }),
@@ -306,6 +309,7 @@ async fn rapid_sequential_triage_defers_reload_until_all_in_flight_finish_and_gu
     state.mailbox.page_loaded = true;
     state.mailbox.page = ThreadListPage {
         total_count: 2,
+        unread_count: 1,
         offset: 0,
         rows: vec![
             ThreadListRow {

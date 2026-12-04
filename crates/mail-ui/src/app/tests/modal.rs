@@ -726,6 +726,9 @@ async fn trash_permanent_delete_modal_guards_sqlite_on_cancel_and_expunges_on_co
     let trash_query = ThreadListQuery {
         scope: MailboxScope::Account(acct.account_id.clone()),
         folder: StandardFolder::Trash,
+        unread_only: false,
+        starred_only: false,
+        search_query: None,
         offset: 0,
         limit: 10,
     };
@@ -869,6 +872,7 @@ async fn trash_modal_cancel_allows_immediate_arrow_navigation_and_error_shows_mo
     state.mailbox.page_loaded = true;
     state.mailbox.page = ThreadListPage {
         total_count: 2,
+        unread_count: 0,
         offset: 0,
         rows: vec![
             ThreadListRow {

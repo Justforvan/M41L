@@ -154,6 +154,12 @@ impl AppState {
     }
 
     pub(in crate::app) fn handle_mailbox_clear_row_focus(&mut self) -> Task<Message> {
+        if self.modal.is_none()
+            && self.mailbox.floating_menu.is_none()
+            && !self.mailbox.search_query.is_empty()
+        {
+            return self.handle_clear_search_query();
+        }
         self.mailbox.focused_thread_row = None;
         self.mailbox.focused_triage_control = None;
         if matches!(self.restored_focus, Some(FocusTarget::ThreadDeleteButton(_))) {

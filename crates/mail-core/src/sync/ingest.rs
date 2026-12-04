@@ -2,7 +2,7 @@
 
 use jiff::Timestamp;
 use mail_parser::{HeaderValue, MessageParser, MessagePart, PartKind};
-use mail_render::plain::normalize_preview_snippet;
+use mail_render::plain::{normalize_preview_snippet, strip_html_to_plain};
 use uuid::Uuid;
 
 use super::threading::{normalize_message_id, parse_reference_ids};
@@ -265,7 +265,7 @@ pub fn parse_imap_message(raw: &RawImapMessage, now_ms: i64) -> ParsedMessage {
             let snippet = if let Some(p) = plain.as_deref().filter(|s| !s.trim().is_empty()) {
                 normalize_preview_snippet(p, PREVIEW_SNIPPET_MAX_CHARS)
             } else if let Some(h) = html.as_deref() {
-                let stripped = strip_html_for_snippet(h);
+                let stripped = strip_html_to_plain(h);
                 normalize_preview_snippet(&stripped, PREVIEW_SNIPPET_MAX_CHARS)
             } else {
                 String::new()
@@ -308,89 +308,6 @@ pub fn parse_imap_message(raw: &RawImapMessage, now_ms: i64) -> ParsedMessage {
         raw_plain,
         attachments,
     }
-}
-
-/// Strips `<style>`/`<script>` blocks and HTML tags (decoding basic entities) for HTML-only preview snippets.
-fn strip_html_for_snippet(html: &str) -> String {
-    let mut out = String::with_capacity(html.len().min(1024));
-    let bytes = html.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let rest = &html[i..];
-            // Skip entire <style>...</style> or <script>...</script> blocks case-insensitively.
-            if let Some(skip_len) = skip_ignored_html_block(rest, "style")
-                .or_else(|| skip_ignored_html_block(rest, "script"))
-            {
-                i += skip_len;
-                out.push(' ');
-                continue;
-            }
-            if let Some(close) = rest.find('>') {
-                i += close + 1;
-                out.push(' ');
-                continue;
-            }
-            break;
-        }
-        let Some(ch) = html[i..].chars().next() else {
-            break;
-        };
-        if ch == '&'
-            && let Some((decoded, consumed)) = decode_basic_html_entity(&html[i..])
-        {
-            out.push_str(decoded);
-            i += consumed;
-            continue;
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn skip_ignored_html_block(rest: &str, tag: &str) -> Option<usize> {
-    let after_lt = rest.strip_prefix('<')?;
-    if after_lt
-        .as_bytes()
-        .get(..tag.len())
-        .is_none_or(|b| !b.eq_ignore_ascii_case(tag.as_bytes()))
-    {
-        return None;
-    }
-    let next_byte = after_lt.as_bytes().get(tag.len()).copied();
-    if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
-        return None;
-    }
-    let close_needle = format!("</{tag}");
-    let lower = rest.to_ascii_lowercase();
-    if let Some(pos) = lower.find(&close_needle)
-        && let Some(gt) = rest[pos..].find('>')
-    {
-        return Some(pos + gt + 1);
-    }
-    Some(rest.len())
-}
-
-fn decode_basic_html_entity(s: &str) -> Option<(&'static str, usize)> {
-    const ENTITIES: [(&str, &str); 6] = [
-        ("&nbsp;", " "),
-        ("&amp;", "&"),
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-    ];
-    for (pat, repl) in ENTITIES {
-        if s.as_bytes()
-            .get(..pat.len())
-            .is_some_and(|b| b.eq_ignore_ascii_case(pat.as_bytes()))
-        {
-            return Some((repl, pat.len()));
-        }
-    }
-    None
 }
 
 /// Traverses MIME parts with an explicit depth cap (`<= 32`) and attachment cap (`<= 200`),

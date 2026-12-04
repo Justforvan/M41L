@@ -13,6 +13,7 @@ use tokio_rusqlite::Connection as AsyncConnection;
 use crate::error::{CoreError, StorageErrorKind};
 use crate::storage_paths::AppPaths;
 
+pub mod fts;
 mod queries;
 pub(crate) mod sync;
 #[cfg(test)]
@@ -25,11 +26,15 @@ pub(crate) use queries::{
 };
 
 /// Current local SQLite schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 pub(crate) const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
-const MIGRATION_0002_MAILBOX_SYNC: &str = include_str!("migrations/0002_mailbox_sync.sql");
-const MIGRATION_0003_PENDING_OPS: &str = include_str!("migrations/0003_pending_ops.sql");
+pub(crate) const MIGRATION_0002_MAILBOX_SYNC: &str =
+    include_str!("migrations/0002_mailbox_sync.sql");
+pub(crate) const MIGRATION_0003_PENDING_OPS: &str =
+    include_str!("migrations/0003_pending_ops.sql");
+pub(crate) const MIGRATION_0004_MESSAGES_FTS: &str =
+    include_str!("migrations/0004_messages_fts.sql");
 const READ_POOL_MAX_CONNECTIONS: usize = 4;
 
 /// Bounded pool of read-only `rusqlite` connections (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
@@ -193,6 +198,7 @@ impl SqliteStore {
                     MIGRATION_0001_INIT,
                     MIGRATION_0002_MAILBOX_SYNC,
                     MIGRATION_0003_PENDING_OPS,
+                    MIGRATION_0004_MESSAGES_FTS,
                 )
             })
             .await
@@ -363,6 +369,7 @@ fn apply_migrations(
     v1_sql: &str,
     v2_sql: &str,
     v3_sql: &str,
+    v4_sql: &str,
 ) -> rusqlite::Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version >= LATEST_SCHEMA_VERSION {
@@ -388,6 +395,12 @@ fn apply_migrations(
         if version == 2 {
             conn.execute_batch(v3_sql)?;
             conn.execute_batch("PRAGMA user_version = 3;")?;
+            version = 3;
+        }
+        if version == 3 {
+            conn.execute_batch(v4_sql)?;
+            fts::backfill_messages_fts_sync(conn)?;
+            conn.execute_batch("PRAGMA user_version = 4;")?;
         }
         Ok(())
     })();

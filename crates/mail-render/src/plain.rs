@@ -51,9 +51,97 @@ fn is_bidi_or_zero_width(ch: char) -> bool {
     )
 }
 
+/// Strips `<style>`/`<script>` blocks and HTML tags (decoding basic entities) to plain text
+/// for preview snippets and local FTS5 indexing.
+pub fn strip_html_to_plain(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(1024));
+    let bytes = html.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &html[i..];
+            if let Some(skip_len) = skip_ignored_html_block(rest, "style")
+                .or_else(|| skip_ignored_html_block(rest, "script"))
+            {
+                i += skip_len;
+                out.push(' ');
+                continue;
+            }
+            if let Some(close) = rest.find('>') {
+                i += close + 1;
+                out.push(' ');
+                continue;
+            }
+            break;
+        }
+        let Some(ch) = html[i..].chars().next() else {
+            break;
+        };
+        if ch == '&'
+            && let Some((decoded, consumed)) = decode_basic_html_entity(&html[i..])
+        {
+            out.push_str(decoded);
+            i += consumed;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn skip_ignored_html_block(rest: &str, tag: &str) -> Option<usize> {
+    let after_lt = rest.strip_prefix('<')?;
+    if after_lt
+        .as_bytes()
+        .get(..tag.len())
+        .is_none_or(|b| !b.eq_ignore_ascii_case(tag.as_bytes()))
+    {
+        return None;
+    }
+    let next_byte = after_lt.as_bytes().get(tag.len()).copied();
+    if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+        return None;
+    }
+    if let Some(gt) = rest.find('>')
+        && rest[..gt].trim_end().ends_with('/')
+    {
+        return Some(gt + 1);
+    }
+    let close_needle = format!("</{tag}");
+    let lower = rest.to_ascii_lowercase();
+    if let Some(pos) = lower.find(&close_needle)
+        && let Some(gt) = rest[pos..].find('>')
+    {
+        return Some(pos + gt + 1);
+    }
+    Some(rest.len())
+}
+
+fn decode_basic_html_entity(s: &str) -> Option<(&'static str, usize)> {
+    const ENTITIES: [(&str, &str); 6] = [
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+    ];
+    for (pat, repl) in ENTITIES {
+        if s.as_bytes()
+            .get(..pat.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(pat.as_bytes()))
+        {
+            return Some((repl, pat.len()));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_preview_snippet;
+    use super::{normalize_preview_snippet, strip_html_to_plain};
 
     #[test]
     fn collapses_multiline_whitespace_and_trims() {
@@ -77,5 +165,19 @@ mod tests {
         assert_eq!(normalize_preview_snippet(raw, 6), "Café ☕");
         assert_eq!(normalize_preview_snippet(raw, 0), "");
         assert_eq!(normalize_preview_snippet("   \n\t ", 10), "");
+    }
+
+    #[test]
+    fn strips_html_tags_styles_scripts_and_basic_entities() {
+        let html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head>\
+                    <body><p>Hello&nbsp;<b>Alice &amp; Bob</b></p></body></html>";
+        let plain = strip_html_to_plain(html);
+        assert_eq!(normalize_preview_snippet(&plain, 120), "Hello Alice & Bob");
+
+        let self_closing = "<div><script src=\"app.js\"/><style/>Visible body</div>";
+        assert_eq!(
+            normalize_preview_snippet(&strip_html_to_plain(self_closing), 120),
+            "Visible body"
+        );
     }
 }

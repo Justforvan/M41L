@@ -110,6 +110,9 @@ pub(crate) const fn folder_icon(folder: StandardFolder) -> icons::IconKind {
 pub struct MailboxListState {
     pub scope: MailboxScope,
     pub folder: StandardFolder,
+    pub unread_only: bool,
+    pub starred_only: bool,
+    pub search_query: String,
     pub floating_menu: Option<FloatingMenu>,
     pub page: ThreadListPage,
     pub folder_counts: FolderCounts,
@@ -138,6 +141,9 @@ impl MailboxListState {
         Self {
             scope: MailboxScope::AllMailboxes,
             folder: StandardFolder::Inbox,
+            unread_only: false,
+            starred_only: false,
+            search_query: String::new(),
             floating_menu: None,
             page: ThreadListPage::default(),
             folder_counts: FolderCounts::default(),
@@ -154,6 +160,14 @@ impl MailboxListState {
             focused_triage_control: None,
             in_flight_triage: 0,
         }
+    }
+
+    pub fn has_active_search(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    pub fn has_active_filters(&self) -> bool {
+        self.unread_only || self.starred_only || self.has_active_search()
     }
 
     pub fn clear_row_interactions(&mut self) {
@@ -184,6 +198,9 @@ impl MailboxListState {
     pub fn reset_for_empty_accounts(&mut self) {
         self.scope = MailboxScope::AllMailboxes;
         self.folder = StandardFolder::Inbox;
+        self.unread_only = false;
+        self.starred_only = false;
+        self.search_query.clear();
         self.floating_menu = None;
         self.page = ThreadListPage::default();
         self.folder_counts = FolderCounts::default();
@@ -198,26 +215,22 @@ impl MailboxListState {
 
     /// Computes the current query window `(offset, limit)` for the active scroll offset.
     pub fn current_query_window(&self) -> (u64, u64) {
-        let total = if self.page.total_count > 0 {
-            self.page.total_count
-        } else {
-            // Before total_count is known, request an initial viewport + overscan page from offset 0.
-            let stride = tokens::THREAD_ROW_STRIDE;
-            let visible = (self.viewport_height.max(tokens::MIN_WINDOW_HEIGHT) / stride).ceil()
-                as u64
-                + 1;
-            let limit = visible
-                .saturating_add(VIRTUAL_OVERSCAN_ROWS.saturating_mul(2))
-                .max(30);
-            return (0, limit);
-        };
+        let stride = tokens::THREAD_ROW_STRIDE;
+        let visible =
+            (self.viewport_height.max(tokens::MIN_WINDOW_HEIGHT) / stride).ceil() as u64 + 1;
+        let viewport_limit = visible
+            .saturating_add(VIRTUAL_OVERSCAN_ROWS.saturating_mul(2))
+            .max(30);
+        if self.page.total_count == 0 {
+            return (0, viewport_limit);
+        }
         let win = compute_virtual_window(
             self.scroll_offset_y,
             self.viewport_height,
-            total,
+            self.page.total_count,
             VIRTUAL_OVERSCAN_ROWS,
         );
-        (win.offset, win.limit.max(20))
+        (win.offset, win.limit.max(viewport_limit))
     }
 
     /// Returns `true` when the loaded slice does not cover the visible viewport at `scroll_offset_y`.
@@ -245,6 +258,9 @@ impl AppState {
         }
         if !self.mailbox.page_loaded {
             return true;
+        }
+        if self.mailbox.has_active_filters() {
+            return false;
         }
         let scoped_accounts: Vec<_> = match &self.mailbox.scope {
             MailboxScope::AllMailboxes => self.snapshot.accounts.iter().collect(),
@@ -275,6 +291,7 @@ impl AppState {
     pub(crate) fn is_all_clear_visible(&self) -> bool {
         self.mailbox.page.total_count == 0
             && !self.is_initial_sync_skeleton_active()
+            && !self.mailbox.has_active_filters()
             && self.mailbox.folder == StandardFolder::Inbox
     }
 
@@ -322,6 +339,12 @@ impl AppState {
         let query = ThreadListQuery {
             scope: self.mailbox.scope.clone(),
             folder: self.mailbox.folder,
+            unread_only: self.mailbox.unread_only,
+            starred_only: self.mailbox.starred_only,
+            search_query: self
+                .mailbox
+                .has_active_search()
+                .then(|| self.mailbox.search_query.clone()),
             offset,
             limit,
         };
@@ -610,6 +633,68 @@ impl AppState {
         self.mailbox.compose_notice =
             Some(String::from("Composer is coming in an upcoming update."));
         Task::none()
+    }
+
+    pub(super) fn handle_search_query_changed(&mut self, query: String) -> Task<Message> {
+        if self.modal.is_some() || self.shutting_down {
+            return Task::none();
+        }
+        self.mailbox.floating_menu = None;
+        self.restored_focus = None;
+        self.mailbox.search_query = query;
+        self.reset_scroll_and_reload_page()
+    }
+
+    pub(super) fn handle_clear_search_query(&mut self) -> Task<Message> {
+        if self.modal.is_some() || self.shutting_down || self.mailbox.search_query.is_empty() {
+            return Task::none();
+        }
+        self.mailbox.floating_menu = None;
+        self.restored_focus = None;
+        self.mailbox.search_query.clear();
+        self.reset_scroll_and_reload_page()
+    }
+
+    pub(super) fn handle_toggle_unread_filter(&mut self) -> Task<Message> {
+        if self.modal.is_some() || self.shutting_down {
+            return Task::none();
+        }
+        self.mailbox.floating_menu = None;
+        self.restored_focus = None;
+        self.mailbox.unread_only = !self.mailbox.unread_only;
+        self.reset_scroll_and_reload_page()
+    }
+
+    pub(super) fn handle_toggle_starred_filter(&mut self) -> Task<Message> {
+        if self.modal.is_some() || self.shutting_down {
+            return Task::none();
+        }
+        self.mailbox.floating_menu = None;
+        self.restored_focus = None;
+        self.mailbox.starred_only = !self.mailbox.starred_only;
+        self.reset_scroll_and_reload_page()
+    }
+
+    pub(super) fn handle_reset_mailbox_filters(&mut self) -> Task<Message> {
+        if self.modal.is_some() || self.shutting_down {
+            return Task::none();
+        }
+        self.mailbox.floating_menu = None;
+        self.restored_focus = None;
+        self.mailbox.unread_only = false;
+        self.mailbox.starred_only = false;
+        self.mailbox.search_query.clear();
+        self.reset_scroll_and_reload_page()
+    }
+
+    fn reset_scroll_and_reload_page(&mut self) -> Task<Message> {
+        self.mailbox.scroll_offset_y = 0.0;
+        self.mailbox.clear_row_interactions();
+        let scroll_task = operation::scroll_to(
+            self.mailbox.scrollable_id.clone(),
+            AbsoluteOffset { x: 0.0, y: 0.0 },
+        );
+        Task::batch([scroll_task, self.reload_thread_page_task()])
     }
 }
 

@@ -10,6 +10,7 @@ use super::{IngestOutcome, ThreadMergeRecord};
 use crate::domain::{AccountId, MessageId};
 use crate::error::CoreError;
 use crate::store::SqliteStore;
+use crate::store::fts::{sanitize_fts_body, upsert_message_fts_sync};
 use crate::sync::ingest::{BodyState, ParsedMessage};
 use crate::sync::threading::resolve_thread_candidates;
 
@@ -32,9 +33,9 @@ impl SqliteStore {
             let mut outcome = IngestOutcome::default();
 
             for msg in messages {
-                let existing: Option<(String, String, String)> = conn
+                let existing: Option<(String, String, String, String, String, String)> = conn
                     .query_row(
-                        "SELECT message_id, thread_id, body_state \
+                        "SELECT message_id, thread_id, body_state, from_name, from_address, subject \
                          FROM messages \
                          WHERE account_id = ?1 AND remote_folder_name = ?2 \
                            AND uidvalidity = ?3 AND uid = ?4",
@@ -44,12 +45,29 @@ impl SqliteStore {
                             msg.uidvalidity,
                             msg.uid,
                         ],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        },
                     )
                     .optional()
                     .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
 
-                if let Some((existing_msg_id, existing_thread_id, existing_body_state)) = existing {
+                if let Some((
+                    existing_msg_id,
+                    existing_thread_id,
+                    existing_body_state,
+                    existing_from_name,
+                    existing_from_address,
+                    existing_subject,
+                )) = existing
+                {
                     // Idempotent update: refresh flags without duplicating rows.
                     // Never overwrite flags if a future Story 2.3 pending_ops row exists for this message.
                     let has_pending = has_pending_op_sync(conn, &existing_msg_id)
@@ -85,6 +103,17 @@ impl SqliteStore {
                             "INSERT OR REPLACE INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms) \
                              VALUES (?1, ?2, ?3, ?4)",
                             rusqlite::params![existing_msg_id, msg.raw_html, msg.raw_plain, now_ms],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                        let fts_body =
+                            sanitize_fts_body(msg.raw_plain.as_deref(), msg.raw_html.as_deref());
+                        upsert_message_fts_sync(
+                            conn,
+                            &existing_msg_id,
+                            &existing_from_name,
+                            &existing_from_address,
+                            &existing_subject,
+                            &fts_body,
                         )
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                         conn.execute(
@@ -241,7 +270,7 @@ impl SqliteStore {
                 )
                 .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
 
-                if msg.body_state == BodyState::Cached {
+                let fts_body = if msg.body_state == BodyState::Cached {
                     conn.execute(
                         "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms) \
                          VALUES (?1, ?2, ?3, ?4)",
@@ -253,7 +282,19 @@ impl SqliteStore {
                         ],
                     )
                     .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
-                }
+                    sanitize_fts_body(msg.raw_plain.as_deref(), msg.raw_html.as_deref())
+                } else {
+                    String::new()
+                };
+                upsert_message_fts_sync(
+                    conn,
+                    msg.message_id.as_str(),
+                    &msg.from_name,
+                    &msg.from_address,
+                    &msg.subject,
+                    &fts_body,
+                )
+                .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
 
                 for att in &msg.attachments {
                     conn.execute(

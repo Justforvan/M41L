@@ -9,8 +9,8 @@ use crate::domain::{
 };
 use crate::error::{CoreError, StorageErrorKind};
 use crate::store::{
-    LATEST_SCHEMA_VERSION, MIGRATION_0002_MAILBOX_SYNC, MIGRATION_0003_PENDING_OPS, SqliteStore,
-    apply_migrations, load_snapshot_sync,
+    LATEST_SCHEMA_VERSION, MIGRATION_0002_MAILBOX_SYNC, MIGRATION_0003_PENDING_OPS,
+    MIGRATION_0004_MESSAGES_FTS, SqliteStore, apply_migrations, load_snapshot_sync,
 };
 
 #[tokio::test]
@@ -49,6 +49,12 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
             "folder_mappings",
             "message_bodies",
             "messages",
+            "messages_fts",
+            "messages_fts_config",
+            "messages_fts_content",
+            "messages_fts_data",
+            "messages_fts_docsize",
+            "messages_fts_idx",
             "pending_ops",
             "remote_folders",
             "sender_identities",
@@ -104,6 +110,7 @@ async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
             "CREATE TABLE invalid_ok (id INT); THIS IS INVALID SQL;",
             MIGRATION_0002_MAILBOX_SYNC,
             MIGRATION_0003_PENDING_OPS,
+            MIGRATION_0004_MESSAGES_FTS,
         )
         .expect_err("broken SQL must fail");
         let _ = err;

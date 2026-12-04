@@ -179,6 +179,9 @@ async fn unified_all_mailboxes_merges_interleaved_accounts_and_handles_empty() {
                 &ThreadListQuery {
                     scope: MailboxScope::AllMailboxes,
                     folder: StandardFolder::Inbox,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 50,
                 },
@@ -207,6 +210,9 @@ async fn unified_all_mailboxes_merges_interleaved_accounts_and_handles_empty() {
                 &ThreadListQuery {
                     scope: MailboxScope::AllMailboxes,
                     folder: StandardFolder::Drafts,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 50,
                 },
@@ -229,6 +235,9 @@ async fn unified_all_mailboxes_merges_interleaved_accounts_and_handles_empty() {
                     &ThreadListQuery {
                         scope: MailboxScope::Account(acct_a),
                         folder: StandardFolder::Inbox,
+                        unread_only: false,
+                        starred_only: false,
+                        search_query: None,
                         offset: 0,
                         limit: 50,
                     },
@@ -252,6 +261,9 @@ async fn unified_all_mailboxes_merges_interleaved_accounts_and_handles_empty() {
                     &ThreadListQuery {
                         scope: MailboxScope::Account(acct_b),
                         folder: StandardFolder::Inbox,
+                        unread_only: false,
+                        starred_only: false,
+                        search_query: None,
                         offset: 0,
                         limit: 50,
                     },
@@ -459,6 +471,9 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
                 &ThreadListQuery {
                     scope: MailboxScope::Account(acct_for_inbox),
                     folder: StandardFolder::Inbox,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 50,
                 },
@@ -485,6 +500,9 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
                 &ThreadListQuery {
                     scope: MailboxScope::Account(acct_for_trash),
                     folder: StandardFolder::Trash,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 50,
                 },
@@ -511,6 +529,9 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
                 &ThreadListQuery {
                     scope: MailboxScope::Account(acct_for_junk),
                     folder: StandardFolder::Junk,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 50,
                 },
@@ -537,6 +558,9 @@ async fn non_disposal_and_disposal_views_isolate_aggregates_and_unread_counts() 
                 &ThreadListQuery {
                     scope: MailboxScope::Account(acct_for_drafts),
                     folder: StandardFolder::Drafts,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 50,
                 },
@@ -630,6 +654,9 @@ async fn virtualized_10000_threads_slice_is_accurate_clamped_and_fast() {
                 &ThreadListQuery {
                     scope: MailboxScope::AllMailboxes,
                     folder: StandardFolder::Inbox,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 4_155,
                     limit: 30,
                 },
@@ -659,6 +686,9 @@ async fn virtualized_10000_threads_slice_is_accurate_clamped_and_fast() {
                 &ThreadListQuery {
                     scope: MailboxScope::AllMailboxes,
                     folder: StandardFolder::Inbox,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 12_000,
                     limit: 25,
                 },

@@ -1,7 +1,7 @@
 //! `MailboxList` view builders: header chrome, virtualized thread stream, and empty states.
 
 use iced::widget::{
-    Svg, button, column, container, row, scrollable, space, stack, svg, text, tooltip,
+    Svg, button, column, container, row, scrollable, space, stack, svg, text, text_input, tooltip,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
 use mail_core::domain::{MailboxScope, StandardFolder, SyncConnectivity};
@@ -11,7 +11,8 @@ use super::thread_row::{ThreadRowViewState, view_skeleton_rows, view_thread_row}
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, inline_status_strip,
-    primary_pill_style, quiet_scrollbar_style, tooltip_icon_button, view_warning_banner,
+    primary_pill_style, quiet_scrollbar_style, secondary_button_style, tooltip_icon_button,
+    view_warning_banner,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -182,7 +183,8 @@ impl AppState {
             header = header.push(compose_pill_button(icon_btn_size));
         }
 
-        let mut body = column![header, hairline_rule()].spacing(tokens::SPACE_4);
+        let mut body = column![header, hairline_rule(), self.view_search_and_filter_bar()]
+            .spacing(tokens::SPACE_4);
 
         if let Some(banner) = self.view_error_banner() {
             body = body.push(banner);
@@ -250,6 +252,42 @@ impl AppState {
         }
 
         if self.mailbox.page.total_count == 0 {
+            if self.mailbox.has_active_filters() {
+                let reset_btn = button(
+                    text("Reset")
+                        .size(tokens::LABEL_LG.size)
+                        .line_height(tokens::LABEL_LG.line_height)
+                        .font(tokens::LABEL_LG.font)
+                        .color(tokens::INK_PRIMARY),
+                )
+                .padding(Padding {
+                    top: tokens::SPACE_2,
+                    bottom: tokens::SPACE_2,
+                    left: tokens::SPACE_4,
+                    right: tokens::SPACE_4,
+                })
+                .style(|_theme, status| secondary_button_style(status))
+                .on_press(Message::ResetMailboxFilters);
+
+                return container(
+                    column![
+                        text("Empty")
+                            .size(tokens::HEADLINE_MD.size)
+                            .line_height(tokens::HEADLINE_MD.line_height)
+                            .font(tokens::HEADLINE_MD.font)
+                            .color(tokens::INK_MUTED),
+                        reset_btn,
+                    ]
+                    .spacing(tokens::SPACE_4)
+                    .align_x(Alignment::Center),
+                )
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .into();
+            }
+
             if self.mailbox.folder == StandardFolder::Inbox {
                 let quiet_sync = tooltip_icon_button(
                     icons::IconKind::Sync,
@@ -362,6 +400,245 @@ impl AppState {
             .style(|_theme, status| quiet_scrollbar_style(status))
             .on_scroll(Message::MailboxScrolled)
             .into()
+    }
+
+    fn view_search_and_filter_bar(&self) -> Element<'_, Message> {
+        let has_raw_query = !self.mailbox.search_query.is_empty();
+        let search_input = text_input("Search", &self.mailbox.search_query)
+            .on_input(Message::SearchQueryChanged)
+            .size(tokens::BODY_MD.size)
+            .line_height(tokens::BODY_MD.line_height)
+            .font(tokens::BODY_MD.font)
+            .padding(Padding {
+                top: 10.0,
+                bottom: 10.0,
+                left: 38.0,
+                right: if has_raw_query { 38.0 } else { tokens::SPACE_3 },
+            })
+            .width(Fill)
+            .style(|_theme, status| search_input_style(status));
+
+        let leading_icon = container(icons::icon(
+            icons::IconKind::Search,
+            icons::ICON_SIZE_SM,
+            tokens::INK_MUTED,
+        ))
+        .height(tokens::INPUT_HEIGHT)
+        .center_y(tokens::INPUT_HEIGHT)
+        .padding(Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: tokens::SPACE_3,
+            right: 0.0,
+        });
+
+        let mut search_stack = stack![search_input, leading_icon].width(Fill);
+        if has_raw_query {
+            let clear_btn = tooltip_icon_button(
+                icons::IconKind::Close,
+                icons::ICON_SIZE_SM,
+                tokens::AVATAR_HEADER_SIZE,
+                "Clear search",
+                IconButtonStyle::Normal { active: false },
+                Some(Message::ClearSearchQuery),
+                tooltip::Position::Bottom,
+            );
+            let trailing_clear = container(clear_btn)
+                .width(Fill)
+                .height(tokens::INPUT_HEIGHT)
+                .align_right(Fill)
+                .center_y(tokens::INPUT_HEIGHT)
+                .padding(Padding {
+                    top: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                    right: tokens::SPACE_1,
+                });
+            search_stack = search_stack.push(trailing_clear);
+        }
+
+        let unread_active = self.mailbox.unread_only;
+        let unread_ink = if unread_active {
+            tokens::PRIMARY_STRONG
+        } else {
+            tokens::INK_SECONDARY
+        };
+        let unread_font = if unread_active {
+            tokens::FONT_SANS_SEMI_BOLD
+        } else {
+            tokens::LABEL_LG.font
+        };
+        let unread_dot = container(space())
+            .width(tokens::UNREAD_DOT_SIZE)
+            .height(tokens::UNREAD_DOT_SIZE)
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(if unread_active {
+                    tokens::PRIMARY_STRONG
+                } else {
+                    tokens::PRIMARY
+                })),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: tokens::RADIUS_FULL.into(),
+                },
+                ..container::Style::default()
+            });
+
+        let unread_chip = button(
+            row![
+                unread_dot,
+                text(format!("Unread {}", self.mailbox.page.unread_count))
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(unread_font)
+                    .color(unread_ink),
+            ]
+            .height(Fill)
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center),
+        )
+        .height(tokens::INPUT_HEIGHT)
+        .padding(Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: tokens::SPACE_4,
+            right: tokens::SPACE_4,
+        })
+        .style(move |_theme, status| filter_chip_style(unread_active, status))
+        .on_press(Message::ToggleUnreadFilter);
+
+        let starred_active = self.mailbox.starred_only;
+        let starred_ink = if starred_active {
+            tokens::PRIMARY_STRONG
+        } else {
+            tokens::INK_SECONDARY
+        };
+        let starred_font = if starred_active {
+            tokens::FONT_SANS_SEMI_BOLD
+        } else {
+            tokens::LABEL_LG.font
+        };
+        let starred_chip = button(
+            row![
+                icons::icon(icons::IconKind::Star, icons::ICON_SIZE_SM, starred_ink),
+                text("Starred")
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(starred_font)
+                    .color(starred_ink),
+            ]
+            .height(Fill)
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center),
+        )
+        .height(tokens::INPUT_HEIGHT)
+        .padding(Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: tokens::SPACE_4,
+            right: tokens::SPACE_4,
+        })
+        .style(move |_theme, status| filter_chip_style(starred_active, status))
+        .on_press(Message::ToggleStarredFilter);
+
+        let control_row = row![search_stack, unread_chip, starred_chip]
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center)
+            .width(Fill);
+
+        if self.mailbox.has_active_search() {
+            column![
+                control_row,
+                text("90d bodies · all headers")
+                    .size(tokens::LABEL_MD.size)
+                    .line_height(tokens::LABEL_MD.line_height)
+                    .font(tokens::LABEL_MD.font)
+                    .color(tokens::INK_MUTED),
+            ]
+            .spacing(tokens::SPACE_1)
+            .width(Fill)
+            .into()
+        } else {
+            control_row.into()
+        }
+    }
+}
+
+fn search_input_style(status: text_input::Status) -> text_input::Style {
+    let (bg, border_color, border_width) = match status {
+        text_input::Status::Focused { .. } => (
+            tokens::SURFACE_PURE,
+            tokens::PRIMARY,
+            tokens::FOCUS_RING_WIDTH,
+        ),
+        text_input::Status::Hovered | text_input::Status::Active => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+        ),
+        text_input::Status::Disabled => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_HAIRLINE,
+            tokens::HAIRLINE_WIDTH,
+        ),
+    };
+
+    text_input::Style {
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        icon: tokens::INK_MUTED,
+        placeholder: tokens::INK_MUTED,
+        value: tokens::INK_PRIMARY,
+        selection: tokens::PRIMARY_SOFT,
+    }
+}
+
+fn filter_chip_style(active: bool, status: button::Status) -> button::Style {
+    let (background, border_color, border_width, text_color) = if active {
+        (
+            Some(Background::Color(tokens::PRIMARY_SOFT)),
+            Color::TRANSPARENT,
+            0.0,
+            tokens::PRIMARY_STRONG,
+        )
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => (
+                Some(Background::Color(tokens::SURFACE_WELL)),
+                tokens::BORDER_CONTROL,
+                tokens::HAIRLINE_WIDTH,
+                tokens::INK_PRIMARY,
+            ),
+            button::Status::Active => (
+                None,
+                tokens::BORDER_CONTROL,
+                tokens::HAIRLINE_WIDTH,
+                tokens::INK_SECONDARY,
+            ),
+            button::Status::Disabled => (
+                None,
+                tokens::BORDER_HAIRLINE,
+                tokens::HAIRLINE_WIDTH,
+                tokens::INK_MUTED,
+            ),
+        }
+    };
+
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
     }
 }
 

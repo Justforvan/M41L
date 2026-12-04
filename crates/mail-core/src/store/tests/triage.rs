@@ -187,7 +187,6 @@ async fn migration_v2_to_v3_creates_backup_and_pending_ops_table() {
         .expect("verify v3");
 
     assert_eq!(user_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(user_version, 3);
     assert_eq!(msg_count, 1);
 
     store.shutdown().await.expect("shutdown");
@@ -271,6 +270,9 @@ async fn archive_and_move_to_trash_preserve_inline_sent_replies_and_validate_fol
                 &ThreadListQuery {
                     scope: MailboxScope::AllMailboxes,
                     folder: StandardFolder::Inbox,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 10,
                 },
@@ -288,6 +290,9 @@ async fn archive_and_move_to_trash_preserve_inline_sent_replies_and_validate_fol
                 &ThreadListQuery {
                     scope: MailboxScope::AllMailboxes,
                     folder: StandardFolder::Archive,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
                     offset: 0,
                     limit: 10,
                 },

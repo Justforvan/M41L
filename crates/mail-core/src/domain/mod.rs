@@ -484,6 +484,9 @@ pub enum MailboxScope {
 pub struct ThreadListQuery {
     pub scope: MailboxScope,
     pub folder: StandardFolder,
+    pub unread_only: bool,
+    pub starred_only: bool,
+    pub search_query: Option<String>,
     pub offset: u64,
     pub limit: u64,
 }
@@ -510,6 +513,7 @@ pub struct ThreadListRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadListPage {
     pub total_count: u64,
+    pub unread_count: u64,
     pub offset: u64,
     pub rows: Vec<ThreadListRow>,
 }
