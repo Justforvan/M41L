@@ -1,7 +1,7 @@
 //! Flat 2-line hairline-divided Thread Row with sibling hover/focus triage controls and static skeletons.
 
 use iced::widget::{column, container, mouse_area, row, space, text, tooltip};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding};
 use mail_core::domain::{StandardFolder, ThreadListRow, ThreadTriageAction};
 
 use super::super::Message;
@@ -219,11 +219,12 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
         } else {
             tokens::INK_MUTED
         })
+        .width(Fill)
         .wrapping(text::Wrapping::None);
 
-    let text_col = column![line_1, line_2]
-        .spacing(tokens::SPACE_1)
-        .width(Fill);
+    let text_col = container(column![line_1, line_2].spacing(tokens::SPACE_1).width(Fill))
+        .width(Fill)
+        .clip(true);
 
     let right_sibling: Element<'a, Message> = if reveal_triage {
         let mut strip = row![]
@@ -288,8 +289,22 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
     let show_row_focus_ring =
         state.row_focused && state.focused_control.is_none() && state.interactions_enabled;
 
+    // 3/4 left content + 1/4 right icons/timestamp so long snippets never overlap triage actions.
+    let left_region = container(
+        row![unread_dot, avatar, text_col]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill),
+    )
+    .width(Length::FillPortion(3))
+    .clip(true);
+
+    let right_region = container(right_sibling)
+        .width(Length::FillPortion(1))
+        .align_x(iced::alignment::Horizontal::Right);
+
     let band = container(
-        row![unread_dot, avatar, text_col, right_sibling]
+        row![left_region, right_region]
             .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)
             .width(Fill),
