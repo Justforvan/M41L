@@ -73,7 +73,9 @@ pub fn strip_html_to_plain(html: &str) -> String {
                 out.push(' ');
                 continue;
             }
-            break;
+            out.push('<');
+            i += 1;
+            continue;
         }
         let Some(ch) = html[i..].chars().next() else {
             break;
@@ -109,12 +111,23 @@ fn skip_ignored_html_block(rest: &str, tag: &str) -> Option<usize> {
     {
         return Some(gt + 1);
     }
-    let close_needle = format!("</{tag}");
-    let lower = rest.to_ascii_lowercase();
-    if let Some(pos) = lower.find(&close_needle)
-        && let Some(gt) = rest[pos..].find('>')
-    {
-        return Some(pos + gt + 1);
+    let bytes = rest.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let needle_len = 2 + tag_bytes.len();
+    let mut pos = 1 + tag_bytes.len();
+    while pos + needle_len <= bytes.len() {
+        if bytes[pos] == b'<'
+            && bytes[pos + 1] == b'/'
+            && bytes[pos + 2..pos + needle_len].eq_ignore_ascii_case(tag_bytes)
+            && matches!(
+                bytes.get(pos + needle_len).copied(),
+                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+            && let Some(gt) = rest[pos + needle_len..].find('>')
+        {
+            return Some(pos + needle_len + gt + 1);
+        }
+        pos += 1;
     }
     Some(rest.len())
 }
@@ -178,6 +191,18 @@ mod tests {
         assert_eq!(
             normalize_preview_snippet(&strip_html_to_plain(self_closing), 120),
             "Visible body"
+        );
+
+        let false_close = "<style>/* </stylesheet> */ .a{color:blue}</style><script>const s = \"</scripture>\";</script>Real text";
+        assert_eq!(
+            normalize_preview_snippet(&strip_html_to_plain(false_close), 120),
+            "Real text"
+        );
+
+        let unclosed_lt = "<p>Price < $50 today";
+        assert_eq!(
+            normalize_preview_snippet(&strip_html_to_plain(unclosed_lt), 120),
+            "Price < $50 today"
         );
     }
 }

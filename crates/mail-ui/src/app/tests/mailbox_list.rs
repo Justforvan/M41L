@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use iced::event::{self, Event};
+use iced::futures::{StreamExt, stream};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::window;
+use iced_runtime::futures::subscription;
 use mail_core::domain::{
     MailboxScope, StandardFolder, SyncConnectivity, SyncStatus, ThreadId, ThreadListPage,
     ThreadListRow,
@@ -590,13 +592,21 @@ fn live_sync_events_logo_scroll_and_stale_scope_or_empty_reset_guards() {
     )));
     assert_eq!(state.mailbox.scope, MailboxScope::AllMailboxes);
 
-    // 5. Removing the last account bumps page_seq/counts_seq so in-flight responses are ignored.
+    // 5. Removing the last account clears active filters/search and bumps page_seq/counts_seq so in-flight responses are ignored.
+    let _ = state.update(Message::SearchQueryChanged(String::from("invoice")));
+    let _ = state.update(Message::ToggleUnreadFilter);
+    let _ = state.update(Message::ToggleStarredFilter);
+    assert!(state.mailbox.has_active_filters());
     let inflight_page_seq = state.mailbox.page_seq;
     let inflight_counts_seq = state.mailbox.counts_seq;
     let mut empty_snap = snap;
     empty_snap.accounts.clear();
     let snap_seq = state.snapshot_seq;
     let _ = state.update(Message::SnapshotLoaded(snap_seq, Ok(empty_snap)));
+    assert!(state.mailbox.search_query.is_empty());
+    assert!(!state.mailbox.unread_only);
+    assert!(!state.mailbox.starred_only);
+    assert!(!state.mailbox.has_active_filters());
     let _ = state.update(Message::ThreadPageLoaded(
         inflight_page_seq,
         Ok(ThreadListPage {
@@ -745,23 +755,34 @@ fn search_filters_scope_line_esc_clear_and_reset_empty_state() {
     let _ = state.update(Message::MailboxClearRowFocus);
     assert_eq!(state.mailbox.search_query, "foo");
     let _ = state.update(Message::CloseFloatingMenu);
+    assert!(state.restored_focus.is_some());
+    let _ = state.update(Message::ClearRestoredFocus);
 
-    // Pressing Esc when no modal/menu is open clears non-empty search query even when page.rows is empty.
-    let esc_msg = crate::app::mailbox_list::map_mailbox_row_key_event(
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: Key::Named(Named::Escape),
-            modified_key: Key::Named(Named::Escape),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: Modifiers::empty(),
-            text: None,
-            repeat: false,
-        }),
-        event::Status::Ignored,
-        window::Id::unique(),
-    );
-    assert!(matches!(esc_msg, Some(Message::MailboxClearRowFocus)));
-    let _ = state.update(esc_msg.unwrap());
+    // Pressing Esc when no modal/menu/restored-focus is active routes through AppState::subscription() even when page.rows is empty.
+    let win_id = window::Id::unique();
+    let esc_event = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Escape),
+        modified_key: Key::Named(Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let sub_msgs = rt.block_on(async {
+        let mut recipes = subscription::into_recipes(state.subscription());
+        assert_eq!(recipes.len(), 4, "Esc listener must attach for non-empty search on empty rows");
+        let listener = recipes.pop().expect("keyboard listener recipe");
+        let input = stream::iter([subscription::Event::Interaction {
+            window: win_id,
+            event: esc_event,
+            status: event::Status::Ignored,
+        }])
+        .boxed();
+        listener.stream(input).collect::<Vec<_>>().await
+    });
+    assert!(matches!(sub_msgs.as_slice(), [Message::MailboxClearRowFocus]));
+    let _ = state.update(sub_msgs.into_iter().next().unwrap());
     assert!(state.mailbox.search_query.is_empty());
     assert!(state.mailbox.unread_only);
     assert!(state.mailbox.starred_only);
@@ -769,13 +790,20 @@ fn search_filters_scope_line_esc_clear_and_reset_empty_state() {
     assert!(!state.is_all_clear_visible());
     drop(state.view());
 
-    // Re-type query, then Reset clears query + both chips and restores All Clear on empty Inbox.
+    // Re-type query, then Reset clears query + both chips; page_loaded resets so All Clear does not flash before reload finishes.
     let _ = state.update(Message::SearchQueryChanged(String::from("bar")));
     let _ = state.update(Message::ResetMailboxFilters);
     assert!(state.mailbox.search_query.is_empty());
     assert!(!state.mailbox.unread_only);
     assert!(!state.mailbox.starred_only);
     assert!(!state.mailbox.has_active_filters());
+    assert!(!state.mailbox.page_loaded);
+    assert!(!state.is_all_clear_visible());
+    let page_seq = state.mailbox.page_seq;
+    let _ = state.update(Message::ThreadPageLoaded(
+        page_seq,
+        Ok(ThreadListPage::default()),
+    ));
     assert!(state.is_all_clear_visible());
     drop(state.view());
 

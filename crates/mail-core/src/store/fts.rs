@@ -85,6 +85,7 @@ pub(crate) fn upsert_message_fts_sync(
 }
 
 struct BackfillRow {
+    rowid: i64,
     message_id: String,
     from_name: String,
     from_address: String,
@@ -94,43 +95,58 @@ struct BackfillRow {
     raw_html: Option<String>,
 }
 
+const BACKFILL_BATCH_SIZE: i64 = 256;
+
 /// Backfills `messages_fts` for all existing rows during the `v3 -> v4` migration transaction.
 pub(crate) fn backfill_messages_fts_sync(conn: &SyncConnection) -> rusqlite::Result<()> {
-    let rows: Vec<BackfillRow> = {
-        let mut stmt = conn.prepare(
-            "SELECT m.message_id, m.from_name, m.from_address, m.subject, m.body_state, \
-                    b.raw_plain, b.raw_html \
-             FROM messages m \
-             LEFT JOIN message_bodies b ON b.message_id = m.message_id",
-        )?;
-        stmt.query_map([], |row| {
-            Ok(BackfillRow {
-                message_id: row.get(0)?,
-                from_name: row.get(1)?,
-                from_address: row.get(2)?,
-                subject: row.get(3)?,
-                body_state: row.get(4)?,
-                raw_plain: row.get(5)?,
-                raw_html: row.get(6)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let mut last_rowid: i64 = 0;
 
-    for row in rows {
-        let body_plain = if row.body_state == "Cached" {
-            sanitize_fts_body(row.raw_plain.as_deref(), row.raw_html.as_deref())
-        } else {
-            String::new()
+    loop {
+        let rows: Vec<BackfillRow> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.rowid, m.message_id, m.from_name, m.from_address, m.subject, \
+                        m.body_state, b.raw_plain, b.raw_html \
+                 FROM messages m \
+                 LEFT JOIN message_bodies b ON b.message_id = m.message_id \
+                 WHERE m.rowid > ?1 \
+                 ORDER BY m.rowid ASC \
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![last_rowid, BACKFILL_BATCH_SIZE], |row| {
+                Ok(BackfillRow {
+                    rowid: row.get(0)?,
+                    message_id: row.get(1)?,
+                    from_name: row.get(2)?,
+                    from_address: row.get(3)?,
+                    subject: row.get(4)?,
+                    body_state: row.get(5)?,
+                    raw_plain: row.get(6)?,
+                    raw_html: row.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        upsert_message_fts_sync(
-            conn,
-            &row.message_id,
-            &row.from_name,
-            &row.from_address,
-            &row.subject,
-            &body_plain,
-        )?;
+
+        if rows.is_empty() {
+            break;
+        }
+
+        for row in rows {
+            last_rowid = row.rowid;
+            let body_plain = if row.body_state == "Cached" {
+                sanitize_fts_body(row.raw_plain.as_deref(), row.raw_html.as_deref())
+            } else {
+                String::new()
+            };
+            upsert_message_fts_sync(
+                conn,
+                &row.message_id,
+                &row.from_name,
+                &row.from_address,
+                &row.subject,
+                &body_plain,
+            )?;
+        }
     }
 
     Ok(())

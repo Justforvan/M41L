@@ -639,55 +639,64 @@ impl AppState {
         if self.modal.is_some() || self.shutting_down {
             return Task::none();
         }
+        let was_filtered = self.mailbox.has_active_filters();
         self.mailbox.floating_menu = None;
         self.restored_focus = None;
         self.mailbox.search_query = query;
-        self.reset_scroll_and_reload_page()
+        self.reset_scroll_and_reload_page(was_filtered)
     }
 
     pub(super) fn handle_clear_search_query(&mut self) -> Task<Message> {
         if self.modal.is_some() || self.shutting_down || self.mailbox.search_query.is_empty() {
             return Task::none();
         }
+        let was_filtered = self.mailbox.has_active_filters();
         self.mailbox.floating_menu = None;
         self.restored_focus = None;
         self.mailbox.search_query.clear();
-        self.reset_scroll_and_reload_page()
+        self.reset_scroll_and_reload_page(was_filtered)
     }
 
     pub(super) fn handle_toggle_unread_filter(&mut self) -> Task<Message> {
         if self.modal.is_some() || self.shutting_down {
             return Task::none();
         }
+        let was_filtered = self.mailbox.has_active_filters();
         self.mailbox.floating_menu = None;
         self.restored_focus = None;
         self.mailbox.unread_only = !self.mailbox.unread_only;
-        self.reset_scroll_and_reload_page()
+        self.reset_scroll_and_reload_page(was_filtered)
     }
 
     pub(super) fn handle_toggle_starred_filter(&mut self) -> Task<Message> {
         if self.modal.is_some() || self.shutting_down {
             return Task::none();
         }
+        let was_filtered = self.mailbox.has_active_filters();
         self.mailbox.floating_menu = None;
         self.restored_focus = None;
         self.mailbox.starred_only = !self.mailbox.starred_only;
-        self.reset_scroll_and_reload_page()
+        self.reset_scroll_and_reload_page(was_filtered)
     }
 
     pub(super) fn handle_reset_mailbox_filters(&mut self) -> Task<Message> {
         if self.modal.is_some() || self.shutting_down {
             return Task::none();
         }
+        let was_filtered = self.mailbox.has_active_filters();
         self.mailbox.floating_menu = None;
         self.restored_focus = None;
         self.mailbox.unread_only = false;
         self.mailbox.starred_only = false;
         self.mailbox.search_query.clear();
-        self.reset_scroll_and_reload_page()
+        self.reset_scroll_and_reload_page(was_filtered)
     }
 
-    fn reset_scroll_and_reload_page(&mut self) -> Task<Message> {
+    fn reset_scroll_and_reload_page(&mut self, was_filtered: bool) -> Task<Message> {
+        if was_filtered && !self.mailbox.has_active_filters() && self.mailbox.page.total_count == 0
+        {
+            self.mailbox.page_loaded = false;
+        }
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(
