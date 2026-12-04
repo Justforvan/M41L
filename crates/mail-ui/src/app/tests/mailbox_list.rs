@@ -1016,3 +1016,77 @@ async fn rapid_sequential_triage_defers_reload_until_all_in_flight_finish_and_gu
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn offline_banner_is_scoped_counts_pending_ops_and_hides_for_online_syncing_and_manual() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("ui-offline-banner", Ok(()), Ok(())));
+    let work = dummy_account();
+    let mut home = dummy_account();
+    home.display_name = String::from("Home");
+    let (work_id, home_id) = (work.account_id.clone(), home.account_id.clone());
+
+    let mut snap = rt.block_on(core.snapshot()).expect("snapshot");
+    snap.accounts = vec![work, home];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    state.mailbox.page_loaded = true;
+
+    let status = |id: &mail_core::domain::AccountId, connectivity, pending_ops_count, missing| {
+        Message::CoreRefresh(RefreshSignal::SyncStatusChanged(SyncStatus {
+            account_id: id.clone(),
+            connectivity,
+            pending_ops_count,
+            initial_sync_completed: true,
+            missing_credentials: missing,
+        }))
+    };
+
+    assert_eq!(state.offline_banner_label(), None, "no status yet: hidden");
+    let _ = state.view();
+
+    // Offline with an empty queue shows the bare label (missing credentials counts as Offline).
+    let _ = state.update(status(&work_id, SyncConnectivity::Offline, 0, true));
+    assert_eq!(state.offline_banner_label().as_deref(), Some("Offline"));
+    let _ = state.view();
+
+    // A triage while offline re-emits the count: label updates without a sync.
+    let _ = state.update(status(&work_id, SyncConnectivity::Offline, 2, false));
+    assert_eq!(state.offline_banner_label().as_deref(), Some("Offline · 2"));
+    let _ = state.view();
+
+    // All sums only offline accounts; an online account with queued ops adds nothing.
+    let _ = state.update(status(&home_id, SyncConnectivity::Online, 5, false));
+    assert_eq!(state.offline_banner_label().as_deref(), Some("Offline · 2"));
+
+    // Single-account scope of the online account hides the banner; the offline one shows it.
+    state.mailbox.scope = MailboxScope::Account(home_id.clone());
+    assert_eq!(state.offline_banner_label(), None);
+    let _ = state.view();
+    state.mailbox.scope = MailboxScope::Account(work_id.clone());
+    assert_eq!(state.offline_banner_label().as_deref(), Some("Offline · 2"));
+
+    // Syncing, Online, and ManualPaused never show the banner.
+    for connectivity in [
+        SyncConnectivity::Syncing,
+        SyncConnectivity::Online,
+        SyncConnectivity::ManualPaused,
+    ] {
+        let _ = state.update(status(&work_id, connectivity, 1, false));
+        assert_eq!(state.offline_banner_label(), None, "{connectivity:?} hides the banner");
+    }
+    state.mailbox.scope = MailboxScope::AllMailboxes;
+    assert_eq!(state.offline_banner_label(), None);
+
+    // Two offline accounts in All sum their queues.
+    let _ = state.update(status(&work_id, SyncConnectivity::Offline, 1, false));
+    let _ = state.update(status(&home_id, SyncConnectivity::Offline, 3, false));
+    assert_eq!(state.offline_banner_label().as_deref(), Some("Offline · 4"));
+    let _ = state.view();
+
+    rt.block_on(core.shutdown()).expect("shutdown");
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -9,7 +9,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{FULL_FETCH_CHUNK, HEADER_FETCH_CHUNK, WorkerContext, format_imap_since_date};
 use crate::credentials::CredentialSlot;
-use crate::domain::{AccountSummary, SyncInterval};
+use crate::domain::{AccountSummary, MessageId, SyncInterval};
 use crate::error::CoreError;
 use crate::net::{ConnectionParams, ImapSyncSession};
 use crate::service::{CoreEvent, RefreshSignal};
@@ -116,9 +116,13 @@ pub(super) async fn execute_sync_cycle(
         }
     };
 
+    // 3b. Replay durable offline triage ops in `op_seq` order before fetching so local rows are
+    //     rebound to confirmed remote coordinates first. Transport errors abort the cycle.
+    let replay = super::replay::replay_pending_ops(ctx, session.as_mut(), &cursors).await?;
+
     let now_ms = Timestamp::now().as_millisecond();
     let since_imap = format_imap_since_date(now_ms.saturating_sub(SYNC_WINDOW_MS));
-    let mut any_changes = false;
+    let mut any_changes = replay.local_changed;
     let mut inbox_synced = false;
 
     // 4. Sync each of the five resolved Standard Folders (never remote Drafts).
@@ -159,15 +163,28 @@ pub(super) async fn execute_sync_cycle(
         let uidvalidity_changed =
             cursor.uidvalidity.is_some() && cursor.uidvalidity != Some(selected.uidvalidity);
         if uidvalidity_changed {
-            let guard = ctx.store.lock().await;
-            if let Some(store) = guard.as_ref() {
-                store
-                    .clear_folder_messages_for_uidvalidity_reset(
-                        &ctx.account_id,
-                        &cursor.remote_folder_name,
-                    )
-                    .await?;
-            }
+            let deleted = {
+                let guard = ctx.store.lock().await;
+                match guard.as_ref() {
+                    Some(store) => {
+                        let _ = store
+                            .cancel_stale_epoch_ops(
+                                &ctx.account_id,
+                                &cursor.remote_folder_name,
+                                selected.uidvalidity,
+                            )
+                            .await?;
+                        store
+                            .clear_folder_messages_for_uidvalidity_reset(
+                                &ctx.account_id,
+                                &cursor.remote_folder_name,
+                            )
+                            .await?
+                    }
+                    None => Vec::new(),
+                }
+            };
+            purge_blob_dirs(ctx, deleted).await;
             any_changes = true;
         }
 
@@ -314,7 +331,26 @@ pub(super) async fn execute_sync_cycle(
             }
         }
 
-        // 4c. Persist folder cursor.
+        // 4c. After a reset folder's fetch, drop rows still detached (not rebound by rfc_message_id).
+        if uidvalidity_changed {
+            let purged = {
+                let guard = ctx.store.lock().await;
+                match guard.as_ref() {
+                    Some(store) => {
+                        store
+                            .purge_detached_folder_messages(
+                                &ctx.account_id,
+                                &cursor.remote_folder_name,
+                            )
+                            .await?
+                    }
+                    None => Vec::new(),
+                }
+            };
+            purge_blob_dirs(ctx, purged).await;
+        }
+
+        // 4d. Persist folder cursor.
         let guard = ctx.store.lock().await;
         if let Some(store) = guard.as_ref() {
             store
@@ -481,6 +517,7 @@ async fn ingest_batch_with_blobs(
                     merged_thread_ids: merge.merged_thread_ids,
                 });
             }
+            purge_blob_dirs(ctx, outcome.orphaned_parsed_ids).await;
             Ok(())
         }
         Err(err) => {
@@ -495,4 +532,27 @@ async fn ingest_batch_with_blobs(
             Err(err)
         }
     }
+}
+
+/// Best-effort post-commit removal of blob directories for deleted (or orphaned) message ids.
+pub(super) async fn purge_blob_dirs(ctx: &WorkerContext, message_ids: Vec<MessageId>) {
+    if message_ids.is_empty() {
+        return;
+    }
+    let paths = ctx.paths.clone();
+    let acct = ctx.account_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for message_id in message_ids {
+            if let Err(err) = paths.purge_message_blobs(&acct, &message_id) {
+                tracing::warn!(
+                    target: "mail_core::sync",
+                    account_id = %acct,
+                    message_id = %message_id,
+                    error = %err,
+                    "blob_cleanup_failed"
+                );
+            }
+        }
+    })
+    .await;
 }

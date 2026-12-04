@@ -4,6 +4,7 @@ use crate::storage_paths::AppPaths;
 
 mod accounts_and_removal;
 mod mailbox_queries;
+mod replay;
 mod storage_and_migrations;
 mod triage;
 

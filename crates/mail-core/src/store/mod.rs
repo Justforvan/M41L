@@ -18,7 +18,7 @@ pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 
-pub use queries::{NewAccountRecord, UpdateAccountConnectionRecord};
+pub use queries::{ConfirmedMove, NewAccountRecord, PendingOpRecord, UpdateAccountConnectionRecord};
 pub(crate) use queries::{
     inspect_account_removal_sync, load_account_summary_sync, load_snapshot_sync,
     query_account_unread_counts_sync, query_folder_counts_sync, query_thread_list_page_sync,

@@ -12,7 +12,8 @@ use super::MAX_IDLE_CYCLE_SECS;
 use crate::domain::canonical_remote_folder_name;
 use crate::error::CoreError;
 use crate::net::{
-    BoxFuture, FetchedFullMessage, FetchedHeader, IdleOutcome, ImapSyncSession, SelectedMailbox,
+    BoxFuture, FetchedFullMessage, FetchedHeader, IdleOutcome, ImapSyncSession, RemoteFlag,
+    SelectedMailbox, imap_quoted_message_id,
 };
 use crate::sync::folders::{RemoteMailbox, SpecialUse};
 
@@ -23,6 +24,8 @@ pub(super) struct RustlsImapSession {
     pub(super) port: u16,
     pub(super) watchdog: Duration,
     pub(super) supports_idle: bool,
+    pub(super) supports_move: bool,
+    pub(super) supports_uidplus: bool,
     pub(super) session: Option<LiveSession>,
 }
 
@@ -42,11 +45,175 @@ impl RustlsImapSession {
             reason,
         }
     }
+
+    /// Maps a watchdog-bounded replay command result: server `NO`/`BAD`/validation failures map to
+    /// `rejected`, everything else (I/O, parse, lost connection) to `failed`.
+    fn command_result<T>(
+        &self,
+        res: Result<async_imap::error::Result<T>, tokio::time::error::Elapsed>,
+        timeout: &'static str,
+        failed: &'static str,
+        rejected: &'static str,
+    ) -> Result<T, CoreError> {
+        use async_imap::error::Error;
+        match res {
+            Err(_) => Err(self.map_err(timeout)),
+            Ok(Err(Error::No(_) | Error::Bad(_) | Error::Validate(_))) => Err(self.map_err(rejected)),
+            Ok(Err(_)) => Err(self.map_err(failed)),
+            Ok(Ok(value)) => Ok(value),
+        }
+    }
 }
 
 impl ImapSyncSession for RustlsImapSession {
     fn supports_idle(&self) -> bool {
         self.supports_idle
+    }
+
+    fn supports_move(&self) -> bool {
+        self.supports_move
+    }
+
+    fn supports_uidplus(&self) -> bool {
+        self.supports_uidplus
+    }
+
+    fn select_mailbox_rw<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<SelectedMailbox, CoreError>> {
+        Box::pin(async move {
+            let watchdog = self.watchdog;
+            let session = self.session_mut()?;
+            let res = tokio::time::timeout(watchdog, session.select(name)).await;
+            let mailbox = self.command_result(
+                res,
+                "imap_select_timeout",
+                "imap_select_transport_failed",
+                "imap_select_failed",
+            )?;
+            Ok(SelectedMailbox {
+                uidvalidity: mailbox.uid_validity.unwrap_or(0),
+                exists: mailbox.exists,
+            })
+        })
+    }
+
+    fn uid_exists(&mut self, uid: u32) -> BoxFuture<'_, Result<bool, CoreError>> {
+        Box::pin(async move {
+            let watchdog = self.watchdog;
+            let query = format!("UID {uid}");
+            let session = self.session_mut()?;
+            let res = tokio::time::timeout(watchdog, session.uid_search(&query)).await;
+            let set = self.command_result(
+                res,
+                "imap_search_timeout",
+                "imap_search_failed",
+                "imap_search_failed",
+            )?;
+            Ok(set.contains(&uid))
+        })
+    }
+
+    fn uid_store_flag(
+        &mut self,
+        uid: u32,
+        flag: RemoteFlag,
+        add: bool,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            let watchdog = self.watchdog;
+            let sign = if add { '+' } else { '-' };
+            // `uid_store`'s stream drops the tagged status; check_ok surfaces a NO/BAD.
+            let command = format!("UID STORE {uid} {sign}FLAGS.SILENT ({})", flag.as_imap());
+            let session = self.session_mut()?;
+            let res =
+                tokio::time::timeout(watchdog, session.run_command_and_check_ok(&command)).await;
+            self.command_result(
+                res,
+                "imap_store_timeout",
+                "imap_store_failed",
+                "imap_command_rejected",
+            )
+        })
+    }
+
+    fn uid_move<'a>(&'a mut self, uid: u32, dest: &'a str) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let watchdog = self.watchdog;
+            let uid_set = uid.to_string();
+            let session = self.session_mut()?;
+            let res = tokio::time::timeout(watchdog, session.uid_mv(&uid_set, dest)).await;
+            self.command_result(
+                res,
+                "imap_move_timeout",
+                "imap_move_failed",
+                "imap_command_rejected",
+            )
+        })
+    }
+
+    fn uid_copy<'a>(&'a mut self, uid: u32, dest: &'a str) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let watchdog = self.watchdog;
+            let uid_set = uid.to_string();
+            let session = self.session_mut()?;
+            let res = tokio::time::timeout(watchdog, session.uid_copy(&uid_set, dest)).await;
+            self.command_result(
+                res,
+                "imap_copy_timeout",
+                "imap_copy_failed",
+                "imap_command_rejected",
+            )
+        })
+    }
+
+    fn uid_expunge(&mut self, uid: u32) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            let watchdog = self.watchdog;
+            let command = format!("UID EXPUNGE {uid}");
+            let session = self.session_mut()?;
+            let res =
+                tokio::time::timeout(watchdog, session.run_command_and_check_ok(&command)).await;
+            self.command_result(
+                res,
+                "imap_expunge_timeout",
+                "imap_expunge_failed",
+                "imap_command_rejected",
+            )
+        })
+    }
+
+    fn uid_search_message_id<'a>(
+        &'a mut self,
+        rfc_message_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u32>, CoreError>> {
+        Box::pin(async move {
+            let Some(quoted) = imap_quoted_message_id(rfc_message_id) else {
+                return Ok(Vec::new());
+            };
+            let watchdog = self.watchdog;
+            let query = format!("HEADER Message-ID {quoted}");
+            let session = self.session_mut()?;
+            let res = tokio::time::timeout(watchdog, session.uid_search(&query)).await;
+            match self.command_result(
+                res,
+                "imap_search_timeout",
+                "imap_search_failed",
+                "imap_command_rejected",
+            ) {
+                Ok(set) => {
+                    let mut uids: Vec<u32> = set.into_iter().collect();
+                    uids.sort_unstable();
+                    Ok(uids)
+                }
+                Err(CoreError::ConnectionFailed {
+                    reason: "imap_command_rejected",
+                    ..
+                }) => Ok(Vec::new()),
+                Err(err) => Err(err),
+            }
+        })
     }
 
     fn list_mailboxes(&mut self) -> BoxFuture<'_, Result<Vec<RemoteMailbox>, CoreError>> {
@@ -110,22 +277,14 @@ impl ImapSyncSession for RustlsImapSession {
     ) -> BoxFuture<'a, Result<SelectedMailbox, CoreError>> {
         Box::pin(async move {
             let watchdog = self.watchdog;
-            let host = self.host.clone();
-            let port = self.port;
             let session = self.session_mut()?;
-
-            let mailbox = tokio::time::timeout(watchdog, session.examine(name))
-                .await
-                .map_err(|_| CoreError::ConnectionFailed {
-                    host: host.clone(),
-                    port,
-                    reason: "imap_select_timeout",
-                })?
-                .map_err(|_| CoreError::ConnectionFailed {
-                    host,
-                    port,
-                    reason: "imap_select_failed",
-                })?;
+            let res = tokio::time::timeout(watchdog, session.examine(name)).await;
+            let mailbox = self.command_result(
+                res,
+                "imap_select_timeout",
+                "imap_select_transport_failed",
+                "imap_select_failed",
+            )?;
 
             Ok(SelectedMailbox {
                 uidvalidity: mailbox.uid_validity.unwrap_or(0),

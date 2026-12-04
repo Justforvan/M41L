@@ -981,11 +981,17 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
         assert_eq!(is_starred, 1);
     }
 
-    // Clear SentOld (e.g., on remap or UIDVALIDITY reset) -> surviving thread must recompute to count=1, is_starred=0.
+    // Clear SentOld (e.g., on remap or UIDVALIDITY reset): rows with an rfc_message_id are detached,
+    // then the post-fetch purge drops unrebound rows -> surviving thread recomputes to count=1, is_starred=0.
     store
         .clear_folder_messages_for_uidvalidity_reset(&acct_id, "SentOld")
         .await
         .expect("clear SentOld");
+    let purged = store
+        .purge_detached_folder_messages(&acct_id, "SentOld")
+        .await
+        .expect("purge detached SentOld");
+    assert_eq!(purged.len(), 1, "unrebound detached SentOld row must be purged");
     {
         let conn = SyncConnection::open(paths.db_path()).expect("open db");
         let (msg_count, is_starred): (i64, i64) = conn

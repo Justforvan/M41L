@@ -284,6 +284,29 @@ impl AppState {
             && self.mailbox.folder == StandardFolder::Inbox
     }
 
+    /// Offline banner label for the active scope: `Offline` or `Offline · N` (summed queued ops
+    /// of offline accounts), `None` when no scoped account reports `Offline`.
+    pub(crate) fn offline_banner_label(&self) -> Option<String> {
+        let offline: Vec<_> = self
+            .sync_statuses
+            .values()
+            .filter(|s| match &self.mailbox.scope {
+                MailboxScope::AllMailboxes => true,
+                MailboxScope::Account(id) => &s.account_id == id,
+            })
+            .filter(|s| s.connectivity == SyncConnectivity::Offline)
+            .collect();
+        if offline.is_empty() {
+            return None;
+        }
+        let n: u64 = offline.iter().map(|s| s.pending_ops_count).sum();
+        Some(if n == 0 {
+            String::from("Offline")
+        } else {
+            format!("Offline · {n}")
+        })
+    }
+
     /// Dispatches parallel `ReadPool` queries for the current virtualized slice and folder/account counts.
     pub(crate) fn reload_mailbox_data_task(&mut self) -> Task<Message> {
         if self.shutting_down || self.snapshot.accounts.is_empty() {
@@ -1038,6 +1061,10 @@ impl AppState {
 
         if let Some(banner) = self.view_error_banner() {
             body = body.push(banner);
+        }
+
+        if let Some(label) = self.offline_banner_label() {
+            body = body.push(super::widgets::view_warning_banner(label));
         }
 
         if let Some(notice) = self.mailbox.compose_notice.as_deref() {

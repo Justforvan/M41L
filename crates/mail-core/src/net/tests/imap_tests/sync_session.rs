@@ -334,3 +334,147 @@ async fn rustls_imap_sync_session_idle_cycle_elapsed_and_interrupted_preserve_se
     session.logout().await.expect("logout");
     let _ = srv.await;
 }
+
+#[tokio::test]
+async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() {
+    use std::sync::Mutex as StdMutex;
+
+    use crate::error::CoreError;
+    use crate::net::RemoteFlag;
+
+    let acceptor = test_tls_acceptor();
+    let backend = RustlsImapBackend::with_test_tls_config(
+        Duration::from_secs(5),
+        test_trusted_client_config(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let received: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let received_srv = Arc::clone(&received);
+
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let tls = acceptor.accept(tcp).await.expect("tls accept");
+        let mut reader = BufReader::new(tls);
+        let _ = reader.get_mut().write_all(b"* OK ready\r\n").await;
+        let _ = reader.get_mut().flush().await;
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+            line.clear();
+            let (tag, cmd) = trimmed.split_once(' ').unwrap_or(("t", ""));
+            let upper = cmd.to_ascii_uppercase();
+            if !upper.starts_with("LOGIN ") {
+                received_srv.lock().unwrap().push(cmd.to_owned());
+            }
+            let resp = if upper.starts_with("CAPABILITY") {
+                format!("* CAPABILITY IMAP4rev1 IDLE MOVE UIDPLUS\r\n{tag} OK CAPABILITY\r\n")
+            } else if upper.starts_with("LOGIN ") {
+                format!("{tag} OK LOGIN\r\n")
+            } else if upper.starts_with("SELECT \"MISSING\"") {
+                format!("{tag} NO [NONEXISTENT] no such mailbox\r\n")
+            } else if upper.starts_with("SELECT ") {
+                format!("* 3 EXISTS\r\n* OK [UIDVALIDITY 9001]\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+            } else if upper == "UID SEARCH UID 10" {
+                format!("* SEARCH 10\r\n{tag} OK SEARCH\r\n")
+            } else if upper == "UID SEARCH UID 99" {
+                format!("* SEARCH\r\n{tag} OK SEARCH\r\n")
+            } else if upper.starts_with("UID SEARCH HEADER MESSAGE-ID \"<GONE@X>\"") {
+                format!("{tag} NO search rejected\r\n")
+            } else if upper.starts_with("UID SEARCH HEADER MESSAGE-ID") {
+                format!("* SEARCH 31 30\r\n{tag} OK SEARCH\r\n")
+            } else if upper.starts_with("UID STORE 10 +FLAGS.SILENT (\\SEEN)")
+                || upper.starts_with("UID STORE 10 -FLAGS.SILENT (\\FLAGGED)")
+                || upper.starts_with("UID STORE 10 +FLAGS.SILENT (\\DELETED)")
+            {
+                format!("{tag} OK STORE\r\n")
+            } else if upper.starts_with("UID STORE 11 ") {
+                format!("{tag} NO [CANNOT] store refused\r\n")
+            } else if upper.starts_with("UID MOVE 10 \"ARCHIVE\"") {
+                format!("* OK [COPYUID 7 10 30]\r\n* 1 EXPUNGE\r\n{tag} OK MOVE\r\n")
+            } else if upper.starts_with("UID COPY 10 \"ARCHIVE\"") {
+                format!("{tag} OK [COPYUID 7 10 31] COPY\r\n")
+            } else if upper.starts_with("UID EXPUNGE 10") {
+                format!("* 1 EXPUNGE\r\n{tag} OK EXPUNGE\r\n")
+            } else if upper == "LOGOUT" {
+                let _ = reader
+                    .get_mut()
+                    .write_all(format!("* BYE bye\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                    .await;
+                let _ = reader.get_mut().flush().await;
+                break;
+            } else {
+                format!("{tag} BAD unexpected\r\n")
+            };
+            let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+            let _ = reader.get_mut().flush().await;
+        }
+    });
+
+    let mut session = backend
+        .open_sync_session(&ConnectionParams {
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice"),
+            password: SecretString::new("secret"),
+        })
+        .await
+        .expect("open sync session");
+    assert!(session.supports_idle() && session.supports_move() && session.supports_uidplus());
+
+    let sel = session.select_mailbox_rw("INBOX").await.expect("SELECT");
+    assert_eq!(sel.uidvalidity, 9001);
+    assert!(session.uid_exists(10).await.expect("search uid 10"));
+    assert!(!session.uid_exists(99).await.expect("search uid 99"));
+    session.uid_store_flag(10, RemoteFlag::Seen, true).await.expect("store seen");
+    session.uid_store_flag(10, RemoteFlag::Flagged, false).await.expect("unstore flagged");
+    session.uid_move(10, "Archive").await.expect("move");
+    session.uid_copy(10, "Archive").await.expect("copy");
+    session.uid_store_flag(10, RemoteFlag::Deleted, true).await.expect("store deleted");
+    session.uid_expunge(10).await.expect("uid expunge");
+    assert_eq!(
+        session.uid_search_message_id("id\"q@x").await.expect("search header"),
+        vec![30, 31]
+    );
+    assert!(session.uid_search_message_id("gone@x").await.expect("rejected search").is_empty());
+    assert!(
+        session.uid_search_message_id("bad\r\nid").await.expect("invalid id").is_empty(),
+        "CR/LF ids are never sent"
+    );
+
+    let rejected = session.uid_store_flag(11, RemoteFlag::Seen, true).await;
+    assert!(matches!(
+        rejected,
+        Err(CoreError::ConnectionFailed { reason: "imap_command_rejected", .. })
+    ));
+    let missing = session.select_mailbox_rw("Missing").await;
+    assert!(matches!(
+        missing,
+        Err(CoreError::ConnectionFailed { reason: "imap_select_failed", .. })
+    ));
+    session.logout().await.expect("logout");
+    let _ = srv.await;
+
+    let log = received.lock().unwrap().clone();
+    let expected = [
+        "SELECT \"INBOX\"",
+        "UID SEARCH UID 10",
+        "UID SEARCH UID 99",
+        "UID STORE 10 +FLAGS.SILENT (\\Seen)",
+        "UID STORE 10 -FLAGS.SILENT (\\Flagged)",
+        "UID MOVE 10 \"Archive\"",
+        "UID COPY 10 \"Archive\"",
+        "UID STORE 10 +FLAGS.SILENT (\\Deleted)",
+        "UID EXPUNGE 10",
+        "UID SEARCH HEADER Message-ID \"<id\\\"q@x>\"",
+        "UID SEARCH HEADER Message-ID \"<gone@x>\"",
+        "UID STORE 11 +FLAGS.SILENT (\\Seen)",
+        "SELECT \"Missing\"",
+    ];
+    for cmd in expected {
+        assert!(log.iter().any(|l| l == cmd), "missing {cmd:?} in {log:?}");
+    }
+    assert!(!log.iter().any(|l| l.eq_ignore_ascii_case("EXPUNGE")), "never a plain EXPUNGE");
+    assert!(!log.iter().any(|l| l.contains("bad")), "invalid Message-ID never sent");
+}

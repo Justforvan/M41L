@@ -2,6 +2,7 @@
 //! `<= 25m` IDLE cycling, polling fallback, `Manual` pause, `5s -> 60s` backoff, and `NoEntry` pause.
 
 mod cycle;
+mod replay;
 mod wait;
 
 use std::collections::HashMap;
@@ -188,8 +189,9 @@ impl SyncSupervisor {
         }
     }
 
-    /// Wakes an online `AccountWorker` after optimistic triage enqueues `pending_ops`.
-    /// Workers that are offline (in backoff), manual-paused, or missing credentials ignore this wake.
+    /// Wakes an `AccountWorker` after optimistic triage enqueues `pending_ops`. Online workers
+    /// sync (and replay) immediately; offline (backoff), manual-paused, or missing-credentials
+    /// workers only re-emit their current status with a fresh `pending_ops_count`.
     pub async fn wake_account(&self, account_id: &AccountId) {
         let guard = self.workers.lock().await;
         if let Some(entry) = guard.get(account_id) {
@@ -275,19 +277,40 @@ struct WorkerContext {
 }
 
 impl WorkerContext {
-    fn emit_status(
+    /// Emits `SyncStatusChanged` carrying the real queued `pending_ops` count (`0` on read error).
+    async fn emit_status(
         &self,
         connectivity: SyncConnectivity,
         initial_sync_completed: bool,
         missing_credentials: bool,
     ) {
+        let pending_ops_count = self.pending_ops_count().await;
         let _ = self.refresh_tx.send(RefreshSignal::SyncStatusChanged(SyncStatus {
             account_id: self.account_id.clone(),
             connectivity,
-            pending_ops_count: 0,
+            pending_ops_count,
             initial_sync_completed,
             missing_credentials,
         }));
+    }
+
+    async fn pending_ops_count(&self) -> u64 {
+        let guard = self.store.lock().await;
+        let Some(store) = guard.as_ref() else {
+            return 0;
+        };
+        match store.count_pending_ops(&self.account_id).await {
+            Ok(count) => count,
+            Err(err) => {
+                tracing::warn!(
+                    target: "mail_core::sync",
+                    account_id = %self.account_id,
+                    error = %err,
+                    "count_pending_ops_failed"
+                );
+                0
+            }
+        }
     }
 
     async fn load_account_and_init_flag(&self) -> Result<Option<(AccountSummary, bool)>, CoreError> {

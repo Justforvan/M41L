@@ -20,7 +20,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
     let mut wake_pending = false;
     let mut missing_credentials_paused = false;
 
-    loop {
+    'worker: loop {
         if ctx.cancelled.load(Ordering::SeqCst) {
             break;
         }
@@ -63,7 +63,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
             Ok(Some(pair)) => pair,
             Ok(None) => break,
             Err(_) => {
-                match wait_for_backoff_or_command(&mut cmd_rx, backoff).await {
+                match wait_for_backoff_or_command(&ctx, &mut cmd_rx, backoff, None).await {
                     BackoffWake::Shutdown => break,
                     BackoffWake::Elapsed => {
                         backoff = (backoff * 2).min(ctx.timing.max_backoff);
@@ -94,22 +94,30 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
         }
 
         // If paused on missing credentials, wait indefinitely for ReloadConfig / ManualSync / Shutdown.
+        // Triage wakes only re-emit the current status with a fresh pending count.
         if missing_credentials_paused {
-            match cmd_rx.recv().await {
-                Some(WorkerCommand::Shutdown) | None => break,
-                Some(WorkerCommand::ManualSync) => {
-                    backoff = ctx.timing.initial_backoff;
-                    missing_credentials_paused = false;
-                    run_sync_immediately = true;
-                }
-                Some(WorkerCommand::WakePendingOps) => {}
-                Some(WorkerCommand::ReloadConfig { sync_now }) => {
-                    backoff = ctx.timing.initial_backoff;
-                    missing_credentials_paused = false;
-                    if sync_now {
+            loop {
+                match cmd_rx.recv().await {
+                    Some(WorkerCommand::Shutdown) | None => break 'worker,
+                    Some(WorkerCommand::ManualSync) => {
+                        backoff = ctx.timing.initial_backoff;
+                        missing_credentials_paused = false;
                         run_sync_immediately = true;
                     }
+                    Some(WorkerCommand::WakePendingOps) => {
+                        ctx.emit_status(SyncConnectivity::Offline, initial_done, true)
+                            .await;
+                        continue;
+                    }
+                    Some(WorkerCommand::ReloadConfig { sync_now }) => {
+                        backoff = ctx.timing.initial_backoff;
+                        missing_credentials_paused = false;
+                        if sync_now {
+                            run_sync_immediately = true;
+                        }
+                    }
                 }
+                break;
             }
             continue;
         }
@@ -120,25 +128,34 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                 let _ = sess.logout().await;
                 drop(permit);
             }
-            ctx.emit_status(SyncConnectivity::ManualPaused, initial_done, false);
-            match cmd_rx.recv().await {
-                Some(WorkerCommand::Shutdown) | None => break,
-                Some(WorkerCommand::ManualSync) => {
-                    backoff = ctx.timing.initial_backoff;
-                    run_sync_immediately = true;
+            ctx.emit_status(SyncConnectivity::ManualPaused, initial_done, false)
+                .await;
+            loop {
+                match cmd_rx.recv().await {
+                    Some(WorkerCommand::Shutdown) | None => break 'worker,
+                    Some(WorkerCommand::ManualSync) => {
+                        backoff = ctx.timing.initial_backoff;
+                        run_sync_immediately = true;
+                    }
+                    Some(WorkerCommand::WakePendingOps) => {
+                        ctx.emit_status(SyncConnectivity::ManualPaused, initial_done, false)
+                            .await;
+                        continue;
+                    }
+                    Some(WorkerCommand::ReloadConfig { sync_now }) => {
+                        backoff = ctx.timing.initial_backoff;
+                        run_sync_immediately = sync_now;
+                    }
                 }
-                Some(WorkerCommand::WakePendingOps) => {}
-                Some(WorkerCommand::ReloadConfig { sync_now }) => {
-                    backoff = ctx.timing.initial_backoff;
-                    run_sync_immediately = sync_now;
-                }
+                break;
             }
             continue;
         }
 
         if run_sync_immediately {
             run_sync_immediately = false;
-            ctx.emit_status(SyncConnectivity::Syncing, initial_done, false);
+            ctx.emit_status(SyncConnectivity::Syncing, initial_done, false)
+                .await;
 
             match execute_sync_cycle(&ctx, &summary).await {
                 Ok(cycle) => {
@@ -148,7 +165,8 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                     } else {
                         SyncConnectivity::Online
                     };
-                    ctx.emit_status(final_conn, cycle.initial_sync_completed, false);
+                    ctx.emit_status(final_conn, cycle.initial_sync_completed, false)
+                        .await;
 
                     // Coalesce any commands that arrived while this sync was in-flight.
                     let mut coalesced_resync = false;
@@ -227,7 +245,8 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                         drop(permit);
                     }
                     missing_credentials_paused = true;
-                    ctx.emit_status(SyncConnectivity::Offline, initial_done, true);
+                    ctx.emit_status(SyncConnectivity::Offline, initial_done, true)
+                        .await;
                     continue;
                 }
                 Err(err) => {
@@ -242,24 +261,33 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                         let _ = sess.logout().await;
                         drop(permit);
                     }
-                    ctx.emit_status(SyncConnectivity::Offline, initial_done, false);
+                    ctx.emit_status(SyncConnectivity::Offline, initial_done, false)
+                        .await;
 
                     if summary.sync_interval == SyncInterval::Manual {
                         backoff = ctx.timing.initial_backoff;
-                        match cmd_rx.recv().await {
-                            Some(WorkerCommand::Shutdown) | None => break,
-                            Some(WorkerCommand::ManualSync) => {
-                                run_sync_immediately = true;
+                        loop {
+                            match cmd_rx.recv().await {
+                                Some(WorkerCommand::Shutdown) | None => break 'worker,
+                                Some(WorkerCommand::ManualSync) => {
+                                    run_sync_immediately = true;
+                                }
+                                Some(WorkerCommand::WakePendingOps) => {
+                                    ctx.emit_status(SyncConnectivity::Offline, initial_done, false)
+                                        .await;
+                                    continue;
+                                }
+                                Some(WorkerCommand::ReloadConfig { sync_now }) => {
+                                    run_sync_immediately = sync_now;
+                                }
                             }
-                            Some(WorkerCommand::WakePendingOps) => {}
-                            Some(WorkerCommand::ReloadConfig { sync_now }) => {
-                                run_sync_immediately = sync_now;
-                            }
+                            break;
                         }
                         continue;
                     }
 
-                    match wait_for_backoff_or_command(&mut cmd_rx, backoff).await {
+                    let offline = Some((SyncConnectivity::Offline, initial_done));
+                    match wait_for_backoff_or_command(&ctx, &mut cmd_rx, backoff, offline).await {
                         BackoffWake::Shutdown => break,
                         BackoffWake::Elapsed => {
                             backoff = (backoff * 2).min(ctx.timing.max_backoff);
@@ -310,8 +338,10 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                     );
                     let _ = sess.logout().await;
                     drop(permit);
-                    ctx.emit_status(SyncConnectivity::Offline, initial_done, false);
-                    match wait_for_backoff_or_command(&mut cmd_rx, backoff).await {
+                    ctx.emit_status(SyncConnectivity::Offline, initial_done, false)
+                        .await;
+                    let offline = Some((SyncConnectivity::Offline, initial_done));
+                    match wait_for_backoff_or_command(&ctx, &mut cmd_rx, backoff, offline).await {
                         BackoffWake::Shutdown => break,
                         BackoffWake::Elapsed => {
                             backoff = (backoff * 2).min(ctx.timing.max_backoff);
@@ -377,9 +407,13 @@ enum BackoffWake {
     ReloadOnly,
 }
 
+/// Waits out `backoff` without resetting it. A `WakePendingOps` re-emits `status` (the current
+/// connectivity) with a fresh `pending_ops_count` and keeps waiting on the same deadline.
 async fn wait_for_backoff_or_command(
+    ctx: &WorkerContext,
     cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
     backoff: Duration,
+    status: Option<(SyncConnectivity, bool)>,
 ) -> BackoffWake {
     let sleep = tokio::time::sleep(backoff);
     tokio::pin!(sleep);
@@ -389,7 +423,11 @@ async fn wait_for_backoff_or_command(
             cmd = cmd_rx.recv() => match cmd {
                 Some(WorkerCommand::Shutdown) | None => return BackoffWake::Shutdown,
                 Some(WorkerCommand::ManualSync) => return BackoffWake::SyncNow,
-                Some(WorkerCommand::WakePendingOps) => {}
+                Some(WorkerCommand::WakePendingOps) => {
+                    if let Some((connectivity, initial_done)) = status {
+                        ctx.emit_status(connectivity, initial_done, false).await;
+                    }
+                }
                 Some(WorkerCommand::ReloadConfig { sync_now: true }) => return BackoffWake::SyncNow,
                 Some(WorkerCommand::ReloadConfig { sync_now: false }) => return BackoffWake::ReloadOnly,
             }

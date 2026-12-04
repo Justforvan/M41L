@@ -104,6 +104,39 @@ pub(super) fn view_error_banner(error_text: &str) -> Element<'_, Message> {
     .into()
 }
 
+/// Progressive Status Banner: flat full-width warning strip (`Offline` / `Offline · N`), no controls.
+pub(super) fn view_warning_banner<'a>(label: String) -> Element<'a, Message> {
+    container(
+        row![
+            icons::icon(icons::IconKind::Alert, icons::ICON_SIZE, tokens::WARNING),
+            text(label)
+                .size(tokens::BODY_MD.size)
+                .line_height(tokens::BODY_MD.line_height)
+                .font(tokens::BODY_MD.font)
+                .color(tokens::WARNING),
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center),
+    )
+    .width(Fill)
+    .padding(Padding {
+        top: tokens::SPACE_3,
+        bottom: tokens::SPACE_3,
+        left: tokens::SPACE_4,
+        right: tokens::SPACE_4,
+    })
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(tokens::WARNING_SOFT)),
+        border: Border {
+            color: tokens::WARNING,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_MD.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
 pub(super) fn account_monogram(display_name: &str) -> String {
     display_name
         .trim()

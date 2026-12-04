@@ -208,17 +208,19 @@ impl ImapBackend for RustlsImapBackend {
                     reason: "timeout",
                 })??;
 
-            let supports_idle = tokio::time::timeout(watchdog, session.capabilities())
+            let caps = tokio::time::timeout(watchdog, session.capabilities())
                 .await
                 .ok()
-                .and_then(|res| res.ok())
-                .is_some_and(|caps| caps.has_str("IDLE"));
+                .and_then(|res| res.ok());
+            let has_cap = |name: &str| caps.as_ref().is_some_and(|c| c.has_str(name));
 
             Ok(Box::new(RustlsImapSession {
                 host: params.host.clone(),
                 port: params.port,
                 watchdog,
-                supports_idle,
+                supports_idle: has_cap("IDLE"),
+                supports_move: has_cap("MOVE"),
+                supports_uidplus: has_cap("UIDPLUS"),
                 session: Some(session),
             }) as Box<dyn ImapSyncSession>)
         })

@@ -43,6 +43,8 @@ pub struct IngestOutcome {
     pub inserted: usize,
     pub updated: usize,
     pub merges: Vec<ThreadMergeRecord>,
+    /// Parsed `message_id`s rebound onto detached rows; inline blobs written under them are orphans.
+    pub orphaned_parsed_ids: Vec<MessageId>,
 }
 
 impl SqliteStore {
@@ -294,16 +296,32 @@ impl SqliteStore {
         .await
     }
 
-    /// Clears non-pending local messages for `(account_id, remote_folder_name)` when `UIDVALIDITY` resets.
+    /// `UIDVALIDITY` reset: detaches non-pending rows of `(account_id, remote_folder_name)` that
+    /// carry an `rfc_message_id` (rebound by ingest) and deletes the rest. Returns deleted ids.
     pub async fn clear_folder_messages_for_uidvalidity_reset(
         &self,
         account_id: &AccountId,
         remote_folder_name: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<MessageId>, CoreError> {
         let acct_id = account_id.clone();
         let remote = canonical_remote_folder_name(remote_folder_name);
         self.write_immediate("clear_folder_messages_uidvalidity", move |conn| {
-            clear_non_pending_folder_messages_sync(conn, &acct_id, &remote)
+            ingest::detach_folder_messages_for_reset_sync(conn, &acct_id, &remote)
+        })
+        .await
+    }
+
+    /// Deletes rows of `(account_id, remote_folder)` still detached after that folder's fetch
+    /// and not referenced by `pending_ops`. Returns deleted ids for blob cleanup.
+    pub async fn purge_detached_folder_messages(
+        &self,
+        account_id: &AccountId,
+        remote_folder: &str,
+    ) -> Result<Vec<MessageId>, CoreError> {
+        let acct_id = account_id.clone();
+        let remote = canonical_remote_folder_name(remote_folder);
+        self.write_immediate("purge_detached_folder_messages", move |conn| {
+            ingest::purge_detached_folder_messages_sync(conn, &acct_id, &remote)
         })
         .await
     }

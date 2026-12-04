@@ -63,10 +63,65 @@ struct MockFolder {
 struct MockImapState {
     folders: HashMap<String, MockFolder>,
     supports_idle: bool,
+    supports_move: bool,
+    supports_uidplus: bool,
     session_opens: usize,
     fail_next_opens: usize,
+    /// Applies the next N moves remotely, then fails the response (lost-connection-after-MOVE).
+    fail_next_moves: usize,
+    /// Rejects the next N `UID MOVE` / `UID COPY` commands with `imap_command_rejected`.
+    reject_next_moves: usize,
+    /// Rejects the next N `UID EXPUNGE` commands with `imap_command_rejected`.
+    reject_next_expunges: usize,
     fetch_rfc822_uids: Vec<u32>,
     fetch_header_uids: Vec<u32>,
+    /// Per-folder next UID override (defaults to `max(uid) + 1`).
+    uidnext: HashMap<String, u32>,
+    /// `(folder, uid)` pairs carrying `\Deleted`.
+    deleted: HashSet<(String, u32)>,
+    /// Replay command log (`SELECT`, `EXAMINE`, `UID STORE`, `UID MOVE`, ...).
+    ops_log: Vec<String>,
+    /// Makes `SEARCH HEADER Message-ID` return nothing (unresolved destination UID).
+    hide_header_search: bool,
+}
+
+impl MockImapState {
+    fn folder_key(&self, name: &str) -> Option<String> {
+        self.folders
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    fn append_copy(&mut self, dest: &str, mut msg: MockMessage) -> Option<u32> {
+        let key = self.folder_key(dest)?;
+        let folder = self.folders.get_mut(&key)?;
+        let max_uid = folder.messages.iter().map(|m| m.uid).max().unwrap_or(0);
+        let next = self.uidnext.get(&key).copied().unwrap_or(0).max(max_uid + 1);
+        self.uidnext.insert(key, next + 1);
+        msg.uid = next;
+        folder.messages.push(msg);
+        Some(next)
+    }
+}
+
+fn mock_rejected() -> CoreError {
+    CoreError::ConnectionFailed {
+        host: String::from("mock.imap"),
+        port: 993,
+        reason: "imap_command_rejected",
+    }
+}
+
+fn mock_header_message_id(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("Message-ID")
+            .then(|| normalize_message_id(value))
+            .flatten()
+    })
 }
 
 struct MockImapBackend {
@@ -99,7 +154,7 @@ impl ImapBackend for MockImapBackend {
     ) -> BoxFuture<'a, Result<Box<dyn ImapSyncSession>, CoreError>> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
-            let supports_idle = {
+            let caps = {
                 let mut g = state.lock().unwrap();
                 g.session_opens += 1;
                 if g.fail_next_opens > 0 {
@@ -110,12 +165,14 @@ impl ImapBackend for MockImapBackend {
                         reason: "mock_transient_open_failure",
                     });
                 }
-                g.supports_idle
+                (g.supports_idle, g.supports_move, g.supports_uidplus)
             };
             Ok(Box::new(MockImapSession {
                 state,
                 selected: None,
-                supports_idle,
+                supports_idle: caps.0,
+                supports_move: caps.1,
+                supports_uidplus: caps.2,
             }) as Box<dyn ImapSyncSession>)
         })
     }
@@ -125,11 +182,217 @@ struct MockImapSession {
     state: Arc<StdMutex<MockImapState>>,
     selected: Option<String>,
     supports_idle: bool,
+    supports_move: bool,
+    supports_uidplus: bool,
+}
+
+impl MockImapSession {
+    fn select_inner(&mut self, name: &str, verb: &str) -> Result<SelectedMailbox, CoreError> {
+        let mut g = self.state.lock().unwrap();
+        g.ops_log.push(format!("{verb} {name}"));
+        let Some(key) = g.folder_key(name) else {
+            return Err(CoreError::ConnectionFailed {
+                host: String::from("mock.imap"),
+                port: 993,
+                reason: if verb == "SELECT" {
+                    "imap_select_failed"
+                } else {
+                    "folder_not_found"
+                },
+            });
+        };
+        let folder = &g.folders[&key];
+        let selected = SelectedMailbox {
+            uidvalidity: folder.uidvalidity,
+            exists: folder.messages.len() as u32,
+        };
+        drop(g);
+        self.selected = Some(key);
+        Ok(selected)
+    }
+
+    fn selected_key(&self) -> Result<String, CoreError> {
+        self.selected.clone().ok_or(CoreError::ConnectionFailed {
+            host: String::from("mock.imap"),
+            port: 993,
+            reason: "imap_no_mailbox_selected",
+        })
+    }
+
+    fn take_message(&self, folder: &str, uid: u32) -> Option<MockMessage> {
+        let mut g = self.state.lock().unwrap();
+        let f = g.folders.get_mut(folder)?;
+        let idx = f.messages.iter().position(|m| m.uid == uid)?;
+        Some(f.messages.remove(idx))
+    }
 }
 
 impl ImapSyncSession for MockImapSession {
     fn supports_idle(&self) -> bool {
         self.supports_idle
+    }
+
+    fn supports_move(&self) -> bool {
+        self.supports_move
+    }
+
+    fn supports_uidplus(&self) -> bool {
+        self.supports_uidplus
+    }
+
+    fn select_mailbox_rw<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<SelectedMailbox, CoreError>> {
+        Box::pin(async move { self.select_inner(name, "SELECT") })
+    }
+
+    fn uid_exists(&mut self, uid: u32) -> BoxFuture<'_, Result<bool, CoreError>> {
+        Box::pin(async move {
+            let key = self.selected_key()?;
+            let mut g = self.state.lock().unwrap();
+            g.ops_log.push(format!("UID SEARCH UID {uid}"));
+            Ok(g.folders
+                .get(&key)
+                .is_some_and(|f| f.messages.iter().any(|m| m.uid == uid)))
+        })
+    }
+
+    fn uid_store_flag(
+        &mut self,
+        uid: u32,
+        flag: crate::net::RemoteFlag,
+        add: bool,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            use crate::net::RemoteFlag;
+            let key = self.selected_key()?;
+            let mut g = self.state.lock().unwrap();
+            let sign = if add { '+' } else { '-' };
+            g.ops_log
+                .push(format!("UID STORE {uid} {sign}FLAGS.SILENT ({})", flag.as_imap()));
+            if flag == RemoteFlag::Deleted {
+                if add {
+                    g.deleted.insert((key, uid));
+                } else {
+                    g.deleted.remove(&(key, uid));
+                }
+                return Ok(());
+            }
+            if let Some(msg) = g
+                .folders
+                .get_mut(&key)
+                .and_then(|f| f.messages.iter_mut().find(|m| m.uid == uid))
+            {
+                match flag {
+                    RemoteFlag::Seen => msg.is_unread = !add,
+                    RemoteFlag::Flagged => msg.is_starred = add,
+                    RemoteFlag::Deleted => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn uid_move<'a>(&'a mut self, uid: u32, dest: &'a str) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let key = self.selected_key()?;
+            {
+                let mut g = self.state.lock().unwrap();
+                g.ops_log.push(format!("UID MOVE {uid} {dest}"));
+                if g.reject_next_moves > 0 {
+                    g.reject_next_moves -= 1;
+                    return Err(mock_rejected());
+                }
+                if g.folder_key(dest).is_none() {
+                    return Err(mock_rejected());
+                }
+            }
+            if let Some(msg) = self.take_message(&key, uid) {
+                self.state.lock().unwrap().append_copy(dest, msg);
+            }
+            let mut g = self.state.lock().unwrap();
+            if g.fail_next_moves > 0 {
+                g.fail_next_moves -= 1;
+                return Err(CoreError::ConnectionFailed {
+                    host: String::from("mock.imap"),
+                    port: 993,
+                    reason: "mock_move_response_lost",
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn uid_copy<'a>(&'a mut self, uid: u32, dest: &'a str) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let key = self.selected_key()?;
+            let mut g = self.state.lock().unwrap();
+            g.ops_log.push(format!("UID COPY {uid} {dest}"));
+            if g.folder_key(dest).is_none() {
+                return Err(mock_rejected());
+            }
+            let msg = g
+                .folders
+                .get(&key)
+                .and_then(|f| f.messages.iter().find(|m| m.uid == uid))
+                .cloned();
+            if let Some(msg) = msg {
+                g.append_copy(dest, msg);
+            }
+            Ok(())
+        })
+    }
+
+    fn uid_expunge(&mut self, uid: u32) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            let key = self.selected_key()?;
+            let mut g = self.state.lock().unwrap();
+            g.ops_log.push(format!("UID EXPUNGE {uid}"));
+            if g.reject_next_expunges > 0 {
+                g.reject_next_expunges -= 1;
+                return Err(mock_rejected());
+            }
+            if g.deleted.remove(&(key.clone(), uid))
+                && let Some(f) = g.folders.get_mut(&key)
+            {
+                f.messages.retain(|m| m.uid != uid);
+            }
+            Ok(())
+        })
+    }
+
+    fn uid_search_message_id<'a>(
+        &'a mut self,
+        rfc_message_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u32>, CoreError>> {
+        Box::pin(async move {
+            let key = self.selected_key()?;
+            let mut g = self.state.lock().unwrap();
+            let Some(quoted) = crate::net::imap_quoted_message_id(rfc_message_id) else {
+                return Ok(Vec::new());
+            };
+            g.ops_log.push(format!("UID SEARCH HEADER Message-ID {quoted}"));
+            if g.hide_header_search {
+                return Ok(Vec::new());
+            }
+            let mut uids: Vec<u32> = g
+                .folders
+                .get(&key)
+                .map(|f| {
+                    f.messages
+                        .iter()
+                        .filter(|m| {
+                            mock_header_message_id(&m.header_bytes)
+                                .is_some_and(|id| id.eq_ignore_ascii_case(rfc_message_id))
+                        })
+                        .map(|m| m.uid)
+                        .collect()
+                })
+                .unwrap_or_default();
+            uids.sort_unstable();
+            Ok(uids)
+        })
     }
 
     fn list_mailboxes(&mut self) -> BoxFuture<'_, Result<Vec<RemoteMailbox>, CoreError>> {
@@ -154,31 +417,7 @@ impl ImapSyncSession for MockImapSession {
         &'a mut self,
         name: &'a str,
     ) -> BoxFuture<'a, Result<SelectedMailbox, CoreError>> {
-        let state = Arc::clone(&self.state);
-        let name_owned = name.to_owned();
-        Box::pin(async move {
-            let g = state.lock().unwrap();
-            let found = g
-                .folders
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&name_owned));
-            let Some((actual_name, folder)) = found else {
-                return Err(CoreError::ConnectionFailed {
-                    host: String::from("mock.imap"),
-                    port: 993,
-                    reason: "folder_not_found",
-                });
-            };
-            let uv = folder.uidvalidity;
-            let exists = folder.messages.len() as u32;
-            let actual = actual_name.clone();
-            drop(g);
-            self.selected = Some(actual);
-            Ok(SelectedMailbox {
-                uidvalidity: uv,
-                exists,
-            })
-        })
+        Box::pin(async move { self.select_inner(name, "EXAMINE") })
     }
 
     fn uid_search_since<'a>(
@@ -364,4 +603,5 @@ fn sample_add_request() -> AddAccountRequest {
 
 
 mod integration;
+mod replay;
 mod unit;
