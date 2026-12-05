@@ -9,7 +9,8 @@ mod thread;
 mod triage;
 
 pub(crate) use drafts::{
-    DraftSeedSource, expected_draft_blob_path, load_local_draft_sync, load_thread_account_sync,
+    DraftSeedSource, expected_draft_blob_path, load_local_draft_sync,
+    load_quick_reply_for_thread_sync, load_thread_account_sync,
     load_thread_messages_for_draft_seed_sync, query_draft_list_page_sync,
 };
 

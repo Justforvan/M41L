@@ -118,6 +118,19 @@ async fn drive_single_task(task_val: iced::Task<Message>) -> Action<Message> {
     stream.next().await.expect("task stream must yield action")
 }
 
+async fn drive_all_tasks(task_val: iced::Task<Message>) -> Vec<Message> {
+    let Some(mut stream) = task::into_stream(task_val) else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    while let Some(action) = stream.next().await {
+        if let Action::Output(msg) = action {
+            messages.push(msg);
+        }
+    }
+    messages
+}
+
 async fn drive_output(task_val: iced::Task<Message>) -> Message {
     match drive_single_task(task_val).await {
         Action::Output(msg) => msg,

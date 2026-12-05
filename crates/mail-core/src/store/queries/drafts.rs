@@ -117,17 +117,80 @@ pub(crate) fn load_local_draft_sync(
     conn: &SyncConnection,
     draft_id: &DraftId,
 ) -> rusqlite::Result<Option<LocalDraft>> {
+    with_read_txn(conn, |conn| load_local_draft_inner(conn, draft_id))
+}
+
+fn load_local_draft_inner(
+    conn: &SyncConnection,
+    draft_id: &DraftId,
+) -> rusqlite::Result<Option<LocalDraft>> {
+    conn.query_row(
+        "SELECT draft_id, account_id, thread_id, draft_kind, sender_identity_id, \
+                to_addrs, cc_addrs, bcc_addrs, subject, body_text, in_reply_to, \
+                references_header, attachments_json, updated_at, updated_at_ms \
+         FROM local_drafts WHERE draft_id = ?1",
+        params![draft_id.as_str()],
+        decode_local_draft_row,
+    )
+    .optional()
+}
+
+/// Loads the single QuickReply draft belonging to `(account, thread)`, if any.
+pub(crate) fn load_quick_reply_for_thread_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<LocalDraft>> {
     with_read_txn(conn, |conn| {
-        conn.query_row(
-            "SELECT draft_id, account_id, thread_id, draft_kind, sender_identity_id, \
-                    to_addrs, cc_addrs, bcc_addrs, subject, body_text, in_reply_to, \
-                    references_header, attachments_json, updated_at, updated_at_ms \
-             FROM local_drafts WHERE draft_id = ?1",
-            params![draft_id.as_str()],
-            decode_local_draft_row,
-        )
-        .optional()
+        load_quick_reply_inner(conn, account_id, thread_id)
     })
+}
+
+fn load_quick_reply_inner(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<LocalDraft>> {
+    conn.query_row(
+        "SELECT draft_id, account_id, thread_id, draft_kind, sender_identity_id, \
+                to_addrs, cc_addrs, bcc_addrs, subject, body_text, in_reply_to, \
+                references_header, attachments_json, updated_at, updated_at_ms \
+         FROM local_drafts \
+         WHERE account_id = ?1 AND thread_id = ?2 AND draft_kind = 'QuickReply'",
+        params![account_id.as_str(), thread_id.as_str()],
+        decode_local_draft_row,
+    )
+    .optional()
+}
+
+fn insert_local_draft_row(conn: &SyncConnection, draft: &LocalDraft) -> rusqlite::Result<()> {
+    let attachments_json =
+        serde_json::to_string(&draft.attachments).unwrap_or_else(|_| String::from("[]"));
+    conn.execute(
+        "INSERT INTO local_drafts ( \
+            draft_id, account_id, thread_id, draft_kind, sender_identity_id, \
+            to_addrs, cc_addrs, bcc_addrs, subject, body_text, in_reply_to, \
+            references_header, attachments_json, updated_at, updated_at_ms \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            draft.draft_id.as_str(),
+            draft.account_id.as_str(),
+            draft.thread_id.as_ref().map(ThreadId::as_str),
+            draft.draft_kind.as_db_str(),
+            draft.sender_identity_id.as_ref().map(SenderIdentityId::as_str),
+            encode_json_string_list(&draft.to_addrs),
+            encode_json_string_list(&draft.cc_addrs),
+            encode_json_string_list(&draft.bcc_addrs),
+            draft.subject,
+            draft.body_text,
+            draft.in_reply_to,
+            draft.references_header,
+            attachments_json,
+            draft.updated_at,
+            draft.updated_at_ms,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Queries a virtualized local Drafts page strictly on `ReadPool`.
@@ -334,35 +397,72 @@ impl SqliteStore {
 
     /// Inserts a new local draft row inside one `BEGIN IMMEDIATE` transaction.
     pub async fn insert_local_draft(&self, draft: LocalDraft) -> Result<(), CoreError> {
-        let attachments_json =
-            serde_json::to_string(&draft.attachments).unwrap_or_else(|_| String::from("[]"));
         self.write_immediate_core("insert_local_draft", move |conn| {
-            conn.execute(
-                "INSERT INTO local_drafts ( \
-                    draft_id, account_id, thread_id, draft_kind, sender_identity_id, \
-                    to_addrs, cc_addrs, bcc_addrs, subject, body_text, in_reply_to, \
-                    references_header, attachments_json, updated_at, updated_at_ms \
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![
-                    draft.draft_id.as_str(),
-                    draft.account_id.as_str(),
-                    draft.thread_id.as_ref().map(ThreadId::as_str),
-                    draft.draft_kind.as_db_str(),
-                    draft.sender_identity_id.as_ref().map(SenderIdentityId::as_str),
-                    encode_json_string_list(&draft.to_addrs),
-                    encode_json_string_list(&draft.cc_addrs),
-                    encode_json_string_list(&draft.bcc_addrs),
-                    draft.subject,
-                    draft.body_text,
-                    draft.in_reply_to,
-                    draft.references_header,
-                    attachments_json,
-                    draft.updated_at,
-                    draft.updated_at_ms,
-                ],
-            )
-            .map_err(|err| CoreError::from_rusqlite("insert_local_draft", &err))?;
-            Ok(())
+            insert_local_draft_row(conn, &draft)
+                .map_err(|err| CoreError::from_rusqlite("insert_local_draft", &err))
+        })
+        .await
+    }
+
+    /// Inserts a QuickReply unless `(account, thread)` already owns one, then returns the winner.
+    pub async fn get_or_create_local_quick_reply_draft(
+        &self,
+        draft: LocalDraft,
+    ) -> Result<LocalDraft, CoreError> {
+        self.write_immediate_core("get_or_create_local_quick_reply_draft", move |conn| {
+            let Some(thread_id) = draft.thread_id.as_ref() else {
+                return Err(CoreError::Validation("Quick reply requires a thread"));
+            };
+            if let Some(existing) = load_quick_reply_inner(conn, &draft.account_id, thread_id)
+                .map_err(|err| {
+                    CoreError::from_rusqlite("get_or_create_local_quick_reply_draft", &err)
+                })?
+            {
+                return Ok(existing);
+            }
+            if let Err(err) = insert_local_draft_row(conn, &draft) {
+                // A concurrent writer may have won the partial unique index. Return its row.
+                if let Some(existing) =
+                    load_quick_reply_inner(conn, &draft.account_id, thread_id).map_err(|load_err| {
+                        CoreError::from_rusqlite("get_or_create_local_quick_reply_draft", &load_err)
+                    })?
+                {
+                    return Ok(existing);
+                }
+                return Err(CoreError::from_rusqlite(
+                    "get_or_create_local_quick_reply_draft",
+                    &err,
+                ));
+            }
+            Ok(draft)
+        })
+        .await
+    }
+
+    /// Atomically promotes a QuickReply to Composer, returning the row unchanged when already Composer.
+    pub async fn promote_quick_reply_to_composer(
+        &self,
+        draft_id: &DraftId,
+    ) -> Result<LocalDraft, CoreError> {
+        let id = draft_id.clone();
+        self.write_immediate_core("promote_quick_reply_to_composer", move |conn| {
+            let existing = load_local_draft_inner(conn, &id)
+                .map_err(|err| CoreError::from_rusqlite("promote_quick_reply_to_composer", &err))?
+                .ok_or(CoreError::Validation("Draft not found"))?;
+            if existing.draft_kind == DraftKind::QuickReply {
+                let now = Timestamp::now();
+                conn.execute(
+                    "UPDATE local_drafts SET draft_kind = 'Composer', updated_at = ?1, \
+                            updated_at_ms = ?2 WHERE draft_id = ?3",
+                    params![now.to_string(), now.as_millisecond(), id.as_str()],
+                )
+                .map_err(|err| {
+                    CoreError::from_rusqlite("promote_quick_reply_to_composer", &err)
+                })?;
+            }
+            load_local_draft_inner(conn, &id)
+                .map_err(|err| CoreError::from_rusqlite("promote_quick_reply_to_composer", &err))?
+                .ok_or(CoreError::Validation("Draft not found"))
         })
         .await
     }

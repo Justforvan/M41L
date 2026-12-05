@@ -6,7 +6,9 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding}
 use mail_core::domain::{DraftSummary, StandardFolder, ThreadListRow, ThreadTriageAction};
 
 use super::super::Message;
-use super::super::widgets::{IconButtonStyle, account_monogram, hairline_rule, tooltip_icon_button};
+use super::super::widgets::{
+    IconButtonStyle, account_monogram, hairline_rule, tooltip_icon_button,
+};
 use crate::theme::{icons, tokens};
 
 const SKELETON_ROW_COUNT: usize = 6;
@@ -493,10 +495,7 @@ pub(super) fn view_draft_row<'a>(state: DraftRowViewState<'a>) -> Element<'a, Me
                 .height(Fill)
                 .center_y(tokens::THREAD_ROW_HEIGHT),
         )
-        .on_press(Message::OpenDraft {
-            account_id: item.account_id.clone(),
-            draft_id: item.draft_id.clone(),
-        })
+        .on_press(Message::ActivateDraft(item.draft_id.clone()))
         .interaction(mouse::Interaction::Pointer)
         .into()
     } else {

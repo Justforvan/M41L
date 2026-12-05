@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use iced::Task;
-use mail_core::domain::DraftId;
+use mail_core::domain::{DraftId, DraftKind};
 
 use crate::app::{AppState, Message, format_user_error};
 
@@ -15,6 +15,14 @@ impl AppState {
         if self.mailbox.focused_draft_discard {
             return self.handle_discard_draft_requested(draft_id);
         }
+        self.handle_activate_draft_row(draft_id)
+    }
+
+    /// Single Drafts row activation path for pointer and keyboard, resolved from the loaded row.
+    pub(in crate::app) fn handle_activate_draft_row(&mut self, draft_id: DraftId) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
         let Some(row) = self
             .mailbox
             .draft_page
@@ -25,7 +33,12 @@ impl AppState {
         else {
             return Task::none();
         };
-        self.open_draft(row.account_id, row.draft_id)
+        match row.draft_kind {
+            DraftKind::Composer => self.open_draft(row.account_id, row.draft_id),
+            DraftKind::QuickReply => {
+                self.handle_open_quick_reply_draft(row.account_id, row.thread_id, row.draft_id)
+            }
+        }
     }
 
     pub(in crate::app) fn handle_discard_draft_requested(

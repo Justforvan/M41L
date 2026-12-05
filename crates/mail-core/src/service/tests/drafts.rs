@@ -1034,3 +1034,254 @@ async fn forward_copies_cached_attachments_and_fails_cleanly_when_remote_only_is
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn quick_reply_seeds_reply_headers_stays_isolated_and_promotes() {
+    let (root, _paths, core) = boot("quick-reply-service").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let default_identity = account
+        .sender_identities
+        .iter()
+        .find(|identity| identity.is_default)
+        .expect("default identity")
+        .identity_id
+        .clone();
+    let (thread_id, source_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Quick source",
+        None,
+        "[\"hello@m41domain.example\"]",
+        "[]",
+        false,
+        false,
+    )
+    .await;
+
+    // A newer Sent message must not become the QuickReply source.
+    let newer_sent_id = MessageId::new_v7();
+    let acct = account_id.as_str().to_owned();
+    let tid = thread_id.as_str().to_owned();
+    let mid = newer_sent_id.as_str().to_owned();
+    let guard = core.store.lock().await;
+    guard
+        .as_ref()
+        .expect("store")
+        .write_immediate("seed_newer_sent_for_quick_reply", move |conn| {
+            conn.execute(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    remote_folder_name, uidvalidity, uid,
+                    rfc_message_id, in_reply_to, references_json,
+                    from_name, from_address, to_json, cc_json,
+                    delivered_to, reply_to, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, 'sent',
+                    'Sent', 1, 8,
+                    'newer-sent@example.com', NULL, '[]',
+                    'Me', 'hello@m41domain.example', '[]', '[]',
+                    NULL, NULL, 'Newer sent subject', '',
+                    '2026-12-02T00:00:00Z', 2000, 64,
+                    0, 0, 0, 'Cached',
+                    2000, 2000
+                 )",
+                rusqlite::params![&mid, &acct, &tid],
+            )?;
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms)
+                 VALUES (?1, NULL, 'Newer sent body.', 2000)",
+                rusqlite::params![mid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed newer Sent message");
+    drop(guard);
+
+    let created = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), thread_id.clone())
+        .await
+        .expect("quick reply");
+    assert_eq!(created.draft_kind, DraftKind::QuickReply);
+    assert_eq!(created.thread_id, Some(thread_id.clone()));
+    assert_eq!(created.sender_identity_id, Some(default_identity));
+    assert_eq!(created.to_addrs, vec!["alice@example.com"]);
+    assert_eq!(created.subject, "Re: Quick source subject");
+    assert_eq!(created.in_reply_to.as_deref(), Some("source@example.com"));
+    assert_ne!(
+        created.in_reply_to.as_deref(),
+        Some("newer-sent@example.com"),
+        "a newer Sent message must not seed the QuickReply"
+    );
+    assert!(
+        created
+            .references_header
+            .as_deref()
+            .is_some_and(|refs| refs.contains("root@example.com")),
+        "reply references must carry the thread root"
+    );
+    assert!(created.body_text.is_empty());
+
+    let again = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), thread_id.clone())
+        .await
+        .expect("idempotent quick reply");
+    assert_eq!(again.draft_id, created.draft_id);
+
+    let composer = core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(account_id.clone()),
+            DraftPrefill::Reply {
+                thread_id: thread_id.clone(),
+                source_message_id: Some(source_id),
+            },
+        )
+        .await
+        .expect("composer reply draft");
+    assert_eq!(composer.draft_kind, DraftKind::Composer);
+    assert_ne!(composer.draft_id, created.draft_id);
+
+    let saved = core
+        .save_draft(SaveDraftRequest {
+            draft_id: created.draft_id.clone(),
+            account_id: account_id.clone(),
+            sender_identity_id: created.sender_identity_id.clone(),
+            to_addrs: created.to_addrs.clone(),
+            cc_addrs: created.cc_addrs.clone(),
+            bcc_addrs: created.bcc_addrs.clone(),
+            subject: created.subject.clone(),
+            body_text: String::from("Quick body"),
+        })
+        .await
+        .expect("save quick reply");
+    assert_eq!(saved.body_text, "Quick body");
+    let composer_after = core
+        .load_draft(&composer.draft_id)
+        .await
+        .expect("load composer")
+        .expect("composer survives");
+    assert!(composer_after.body_text.is_empty());
+    assert_eq!(composer_after.draft_kind, DraftKind::Composer);
+
+    let promoted = core
+        .promote_quick_reply_to_composer(&created.draft_id)
+        .await
+        .expect("promote quick reply");
+    assert_eq!(promoted.draft_kind, DraftKind::Composer);
+    assert_eq!(promoted.thread_id, Some(thread_id));
+    assert_eq!(promoted.body_text, "Quick body");
+    assert_eq!(promoted.to_addrs, created.to_addrs);
+    assert_eq!(promoted.cc_addrs, created.cc_addrs);
+    assert_eq!(promoted.subject, created.subject);
+    assert_eq!(promoted.in_reply_to, created.in_reply_to);
+    assert_eq!(promoted.references_header, created.references_header);
+    assert_eq!(promoted.sender_identity_id, created.sender_identity_id);
+
+    let promoted_again = core
+        .promote_quick_reply_to_composer(&created.draft_id)
+        .await
+        .expect("promote is idempotent");
+    assert_eq!(promoted_again.draft_kind, DraftKind::Composer);
+    assert_eq!(promoted_again.draft_id, created.draft_id);
+
+    let composer_promoted = core
+        .promote_quick_reply_to_composer(&composer.draft_id)
+        .await
+        .expect("a Composer draft is returned unchanged");
+    assert_eq!(composer_promoted.draft_kind, DraftKind::Composer);
+    assert_eq!(composer_promoted.draft_id, composer.draft_id);
+
+    let page = core
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(account_id.clone()),
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("list drafts");
+    assert_eq!(page.total_count, 2);
+    assert!(page.rows.iter().all(|row| row.draft_kind == DraftKind::Composer));
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn quick_reply_requires_a_received_message_and_existing_thread() {
+    let (root, _paths, core) = boot("quick-reply-no-source").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    let acct = account_id.as_str().to_owned();
+    let tid = thread_id.as_str().to_owned();
+    let mid = message_id.as_str().to_owned();
+    let guard = core.store.lock().await;
+    guard
+        .as_ref()
+        .expect("store")
+        .write_immediate("seed_sent_only_thread", move |conn| {
+            conn.execute(
+                "INSERT INTO threads (
+                    thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                    is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, 'Sent only', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+                rusqlite::params![&tid, &acct],
+            )?;
+            conn.execute(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    remote_folder_name, uidvalidity, uid,
+                    rfc_message_id, in_reply_to, references_json,
+                    from_name, from_address, to_json, cc_json,
+                    delivered_to, reply_to, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, 'sent',
+                    NULL, NULL, NULL,
+                    'sent@example.com', NULL, '[]',
+                    'Me', 'hello@m41domain.example', '[]', '[]',
+                    NULL, NULL, 'Sent only', '',
+                    '2026-12-01T00:00:00Z', 1000, 32,
+                    0, 0, 0, 'Cached',
+                    1000, 1000
+                 )",
+                rusqlite::params![&mid, &acct, &tid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed sent thread");
+    drop(guard);
+
+    let err = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), thread_id.clone())
+        .await
+        .expect_err("Sent-only thread has no reply source");
+    assert_eq!(err, CoreError::Validation("No received message"));
+    let page = core
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(account_id),
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("list drafts");
+    assert_eq!(page.total_count, 0);
+
+    let missing = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), ThreadId::new_v7())
+        .await
+        .expect_err("missing thread");
+    assert_eq!(missing, CoreError::Validation("Thread not found"));
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -157,6 +157,53 @@ impl SqliteStore {
                     )
                     .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                 } else if !resolution.merged_thread_ids.is_empty() {
+                    // The partial unique index allows one QuickReply per account+thread. Demote
+                    // older duplicates before the reparent so the merge never aborts ingestion.
+                    let mut merge_threads = Vec::with_capacity(resolution.merged_thread_ids.len() + 1);
+                    merge_threads.push(resolution.surviving_thread_id.clone());
+                    merge_threads.extend(resolution.merged_thread_ids.iter().cloned());
+                    let mut seen_threads = std::collections::HashSet::new();
+                    merge_threads.retain(|tid| seen_threads.insert(tid.clone()));
+                    let mut quick_replies: Vec<(String, i64)> = Vec::new();
+                    {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT draft_id, updated_at_ms FROM local_drafts \
+                                 WHERE account_id = ?1 AND thread_id = ?2 \
+                                   AND draft_kind = 'QuickReply'",
+                            )
+                            .map_err(|e| {
+                                CoreError::from_rusqlite("ingest_parsed_messages", &e)
+                            })?;
+                        for tid in &merge_threads {
+                            let rows = stmt
+                                .query_map(rusqlite::params![acct_id.as_str(), tid.as_str()], |row| {
+                                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                                })
+                                .map_err(|e| {
+                                    CoreError::from_rusqlite("ingest_parsed_messages", &e)
+                                })?;
+                            quick_replies.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(
+                                |e| CoreError::from_rusqlite("ingest_parsed_messages", &e),
+                            )?);
+                        }
+                    }
+                    // Newest wins: updated_at_ms DESC, then draft_id DESC.
+                    quick_replies.sort_by(|a, b| {
+                        a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    if quick_replies.len() > 1 {
+                        for (draft_id, _) in &quick_replies[..quick_replies.len() - 1] {
+                            conn.execute(
+                                "UPDATE local_drafts SET draft_kind = 'Composer' \
+                                 WHERE draft_id = ?1",
+                                rusqlite::params![draft_id],
+                            )
+                            .map_err(|e| {
+                                CoreError::from_rusqlite("ingest_parsed_messages", &e)
+                            })?;
+                        }
+                    }
                     for merged_id in &resolution.merged_thread_ids {
                         conn.execute(
                             "UPDATE messages SET thread_id = ?1, updated_at_ms = ?2 \

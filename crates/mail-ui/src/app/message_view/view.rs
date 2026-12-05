@@ -1,20 +1,22 @@
 //! Light Calm single-canvas focused thread reading view renderer.
 
-use iced::widget::{column, container, row, scrollable, space, text, tooltip};
+use iced::widget::{column, container, row, scrollable, space, text, text_editor, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
 use mail_core::domain::{
-    MessageBodyState, StandardFolder, ThreadDetail, ThreadMessageDetail, ThreadTriageAction,
+    LocalDraft, MessageBodyState, StandardFolder, ThreadDetail, ThreadMessageDetail,
+    ThreadTriageAction,
 };
 
 use super::html_view::{
     view_html_paper_frame, view_load_remote_images_button, view_selectable_plain_body,
 };
-use super::{MessageBodyFetchStatus, MessageHtmlState};
+use super::{MessageBodyFetchStatus, MessageHtmlState, QuickReplyFocus};
+use crate::app::composer::ComposerSaveStatus;
 use crate::app::mailbox_list::{
     RowTriageControl, format_row_timestamp, triage_controls_for_folder,
 };
 use crate::app::widgets::{
-    IconButtonStyle, account_monogram, hairline_rule, tooltip_icon_button,
+    IconButtonStyle, account_monogram, disabled_send_pill, hairline_rule, tooltip_icon_button,
     view_info_banner_with_action,
 };
 use crate::app::{AppState, Message};
@@ -210,6 +212,10 @@ impl AppState {
         }
 
         content = content.push(messages_col);
+        if self.message_view.quick_reply.preparing || self.message_view.quick_reply.draft.is_some()
+        {
+            content = content.push(self.view_quick_reply_dock(button_size));
+        }
         content.into()
     }
 
@@ -454,6 +460,190 @@ impl AppState {
             ));
         }
         entry.into()
+    }
+
+    /// Quiet plain-text reply dock below the final message with Expand and the sole Send pill.
+    fn view_quick_reply_dock(&self, button_size: f32) -> Element<'_, Message> {
+        let quick = &self.message_view.quick_reply;
+        let draft = quick.draft.as_ref();
+        let from_email = draft
+            .map(|draft| self.quick_reply_identity_email(draft))
+            .unwrap_or("");
+        let preparing_without_draft = quick.preparing && draft.is_none();
+        let busy = quick.preparing || quick.expand_pending || quick.promoting;
+        let enabled = !self.shutting_down && self.modal.is_none() && !busy;
+        let focus = quick.focus;
+
+        let mut editor = text_editor(&quick.body)
+            .id(quick.body_id.clone())
+            .placeholder("Reply")
+            .font(tokens::BODY_LG.font)
+            .size(tokens::BODY_LG.size)
+            .line_height(iced::widget::text::LineHeight::Absolute(
+                tokens::BODY_LG.line_height,
+            ))
+            .padding(Padding {
+                top: tokens::SPACE_3,
+                bottom: tokens::SPACE_3,
+                left: tokens::SPACE_3,
+                right: tokens::SPACE_3,
+            })
+            .min_height(120.0)
+            .style(quick_reply_body_style);
+        if enabled && draft.is_some() {
+            editor = editor.on_action(Message::QuickReplyBodyAction);
+        }
+
+        let reply_box: Element<'_, Message> = if preparing_without_draft {
+            container(
+                text("Opening reply")
+                    .size(tokens::BODY_SM.size)
+                    .line_height(tokens::BODY_SM.line_height)
+                    .font(tokens::BODY_SM.font)
+                    .color(tokens::INK_MUTED),
+            )
+            .width(Fill)
+            .height(120.0)
+            .padding(Padding {
+                top: tokens::SPACE_3,
+                bottom: tokens::SPACE_3,
+                left: tokens::SPACE_3,
+                right: tokens::SPACE_3,
+            })
+            .style(quick_reply_loading_style)
+            .into()
+        } else {
+            column![
+                text(from_email)
+                    .size(tokens::BODY_SM.size)
+                    .line_height(tokens::BODY_SM.line_height)
+                    .font(tokens::BODY_SM.font)
+                    .color(tokens::INK_MUTED)
+                    .width(Fill),
+                editor,
+            ]
+            .spacing(tokens::SPACE_2)
+            .width(Fill)
+            .into()
+        };
+
+        let expand = tooltip_icon_button(
+            icons::IconKind::Expand,
+            icons::ICON_SIZE,
+            button_size,
+            "Expand to full composer",
+            IconButtonStyle::Triage {
+                active: false,
+                focused: focus == Some(QuickReplyFocus::Expand),
+                warning_tint: false,
+            },
+            (enabled && draft.is_some()).then_some(Message::QuickReplyExpand),
+            tooltip::Position::Top,
+        );
+
+        let saved: Element<'_, Message> =
+            if quick.save_status == ComposerSaveStatus::Saved && !quick.dirty && !quick.preparing {
+                text("Saved")
+                    .size(tokens::LABEL_MD.size)
+                    .line_height(tokens::LABEL_MD.line_height)
+                    .font(tokens::LABEL_MD.font)
+                    .color(tokens::INK_MUTED)
+                    .into()
+            } else {
+                space().into()
+            };
+
+        let bottom_bar = row![expand, saved, space::horizontal(), disabled_send_pill(),]
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center)
+            .width(Fill);
+
+        column![reply_box, bottom_bar]
+            .spacing(tokens::SPACE_2)
+            .width(Fill)
+            .into()
+    }
+
+    /// Resolves the dock's matched Sender Identity email, falling back to the account default.
+    fn quick_reply_identity_email<'a>(&'a self, draft: &'a LocalDraft) -> &'a str {
+        let Some(account) = self
+            .snapshot
+            .accounts
+            .iter()
+            .find(|account| account.account_id == draft.account_id)
+        else {
+            return "";
+        };
+        let identity = draft
+            .sender_identity_id
+            .as_ref()
+            .and_then(|identity_id| {
+                account
+                    .sender_identities
+                    .iter()
+                    .find(|identity| &identity.identity_id == identity_id)
+            })
+            .or_else(|| {
+                account
+                    .sender_identities
+                    .iter()
+                    .find(|identity| identity.is_default)
+                    .or_else(|| account.sender_identities.first())
+            });
+        identity
+            .map(|identity| identity.email_address.as_str())
+            .unwrap_or("")
+    }
+}
+
+/// `surface-well` reply box with a `12px` radius; focus turns it white with a `2px` primary ring.
+fn quick_reply_body_style(_theme: &iced::Theme, status: text_editor::Status) -> text_editor::Style {
+    let (background, border_color, border_width) = match status {
+        text_editor::Status::Focused { .. } => (
+            tokens::SURFACE_PURE,
+            tokens::PRIMARY,
+            tokens::FOCUS_RING_WIDTH,
+        ),
+        text_editor::Status::Hovered => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+        ),
+        text_editor::Status::Active => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+        ),
+        text_editor::Status::Disabled => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_HAIRLINE,
+            tokens::HAIRLINE_WIDTH,
+        ),
+    };
+
+    text_editor::Style {
+        background: Background::Color(background),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: tokens::RADIUS_MD.into(),
+        },
+        placeholder: tokens::INK_MUTED,
+        value: tokens::INK_PRIMARY,
+        selection: tokens::PRIMARY_SOFT,
+    }
+}
+
+/// Quiet placeholder box shown while the QuickReply row is being created or loaded.
+fn quick_reply_loading_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(tokens::SURFACE_WELL)),
+        border: Border {
+            color: tokens::BORDER_HAIRLINE,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_MD.into(),
+        },
+        ..container::Style::default()
     }
 }
 

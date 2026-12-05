@@ -72,6 +72,56 @@ pub(super) fn tooltip_icon_button<'a>(
         .into()
 }
 
+/// Disabled Send pill shared by the Composer and the inline Quick Reply dock.
+pub(super) fn disabled_send_pill<'a>() -> Element<'a, Message> {
+    tooltip(
+        button(
+            row![
+                icons::icon(icons::IconKind::Send, icons::ICON_SIZE_SM, tokens::INK_MUTED),
+                text("Send")
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(tokens::LABEL_LG.font)
+                    .color(tokens::INK_MUTED),
+            ]
+            .height(Fill)
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center),
+        )
+        .height(tokens::MIN_TAP_TARGET)
+        .padding(Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: tokens::SPACE_4,
+            right: tokens::SPACE_4,
+        })
+        .style(|_theme, status| send_pill_style(status))
+        .on_press_maybe(None),
+        text("Send will be available when the Outbox is ready")
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::LABEL_MD.font)
+            .color(tokens::INK_PRIMARY),
+        tooltip::Position::Top,
+    )
+    .style(|_theme| icon_tooltip_style())
+    .into()
+}
+
+fn send_pill_style(_status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(tokens::SURFACE_WELL)),
+        text_color: tokens::INK_MUTED,
+        border: Border {
+            color: tokens::BORDER_HAIRLINE,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub(super) fn view_error_banner(error_text: &str) -> Element<'_, Message> {
     container(
         row![

@@ -3,17 +3,16 @@
 use std::fmt;
 
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input,
-    tooltip, Id,
+    button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input, Id,
 };
-use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
 use mail_core::domain::{DraftAttachment, SenderIdentity, SenderIdentityId};
 use mail_render::attachments::format_attachment_size;
 
 use super::{ComposerField, ComposerFocus, ComposerSaveStatus, ComposerState};
 use crate::app::widgets::{
-    IconButtonStyle, field_label, hairline_rule, input_style, pick_list_menu_style,
-    pick_list_style, quiet_scrollbar_style, tooltip_icon_button,
+    IconButtonStyle, disabled_send_pill, field_label, hairline_rule, input_style,
+    pick_list_menu_style, pick_list_style, quiet_scrollbar_style, tooltip_icon_button,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -468,38 +467,7 @@ impl AppState {
             iced::widget::tooltip::Position::Top,
         );
 
-        let send_disabled = true;
-        let send_pill = tooltip(
-            button(
-                row![
-                    icons::icon(icons::IconKind::Send, icons::ICON_SIZE_SM, tokens::INK_MUTED),
-                    text("Send")
-                        .size(tokens::LABEL_LG.size)
-                        .line_height(tokens::LABEL_LG.line_height)
-                        .font(tokens::LABEL_LG.font)
-                        .color(tokens::INK_MUTED),
-                ]
-                .height(Fill)
-                .spacing(tokens::SPACE_2)
-                .align_y(Alignment::Center),
-            )
-            .height(tokens::MIN_TAP_TARGET)
-            .padding(Padding {
-                top: 0.0,
-                bottom: 0.0,
-                left: tokens::SPACE_4,
-                right: tokens::SPACE_4,
-            })
-            .style(move |_theme, status| send_pill_style(send_disabled, status))
-            .on_press_maybe(None),
-            text("Send will be available when the Outbox is ready")
-                .size(tokens::LABEL_MD.size)
-                .line_height(tokens::LABEL_MD.line_height)
-                .font(tokens::LABEL_MD.font)
-                .color(tokens::INK_PRIMARY),
-            iced::widget::tooltip::Position::Top,
-        )
-        .style(|_theme| crate::app::widgets::icon_tooltip_style());
+        let send_pill = disabled_send_pill();
 
         row![
             attach,
@@ -606,23 +574,6 @@ fn composer_body_style(_theme: &iced::Theme, status: text_editor::Status) -> tex
         value: tokens::INK_PRIMARY,
         selection: tokens::PRIMARY_SOFT,
     }
-}
-
-fn send_pill_style(disabled: bool, status: button::Status) -> button::Style {
-    if disabled {
-        return button::Style {
-            background: Some(Background::Color(tokens::SURFACE_WELL)),
-            text_color: tokens::INK_MUTED,
-            border: Border {
-                color: tokens::BORDER_HAIRLINE,
-                width: tokens::HAIRLINE_WIDTH,
-                radius: tokens::RADIUS_FULL.into(),
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        };
-    }
-    crate::app::widgets::primary_pill_style(status)
 }
 
 

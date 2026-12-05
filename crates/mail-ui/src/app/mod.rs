@@ -23,9 +23,9 @@ use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
     AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail,
-    FolderCounts, MailboxScope, MessageId, ProviderKind, SaveDraftRequest, SenderIdentityId,
-    StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId, ThreadListPage,
-    ThreadTriageAction, TlsMode, TriageOutcome,
+    FolderCounts, LocalDraft, MailboxScope, MessageId, ProviderKind, SaveDraftRequest,
+    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId,
+    ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -38,7 +38,9 @@ use self::composer::{
 #[cfg(test)]
 use self::events::{CoreSubKey, core_event_stream};
 use self::mailbox_list::MailboxListState;
-use self::message_view::{AttachmentActionError, BodyFetchError, MessageViewState};
+use self::message_view::{
+    AttachmentActionError, BodyFetchError, MessageViewState, QuickReplyOrigin,
+};
 use self::modal::{ConfirmationModal, FocusTarget};
 use self::preferences::{AccountRowStatus, IdentityDraft};
 use self::sign_in::SignInForm;
@@ -164,10 +166,7 @@ pub enum Message {
     LogoScrollToTop,
     ComposeRequested,
     ComposerStaleDiscardFinished,
-    OpenDraft {
-        account_id: AccountId,
-        draft_id: DraftId,
-    },
+    ActivateDraft(DraftId),
     ComposerBodyAction(text_editor::Action),
     ComposerFieldChanged(ComposerField, String),
     ComposerIdentitySelected(SenderIdentityId),
@@ -221,6 +220,19 @@ pub enum Message {
     },
     BackFromMessageView,
     ThreadDetailLoaded(u64, Result<Option<ThreadDetail>, String>),
+    QuickReplyBodyAction(text_editor::Action),
+    QuickReplyAutoSaveDue(DraftId, u64),
+    QuickReplyDraftCreated(u64, DraftId, Result<LocalDraft, String>),
+    QuickReplyDraftLoaded(u64, DraftId, Result<Option<LocalDraft>, String>),
+    QuickReplySaved(DraftId, u64, Result<LocalDraft, String>),
+    QuickReplyExpand,
+    QuickReplyExpanded(DraftId, Result<LocalDraft, String>),
+    QuickReplyOrphanPromoted(DraftId, Result<LocalDraft, String>),
+    QuickReplyDiscarded(DraftId, Result<(), String>),
+    QuickReplyStaleDiscardFinished,
+    QuickReplyFocusMove(isize),
+    QuickReplyActivateFocus,
+    QuickReplyClearFocus,
     FetchMessageBody {
         account_id: AccountId,
         message_id: MessageId,
@@ -367,11 +379,12 @@ impl AppState {
                     return Task::none();
                 }
                 self.shutting_down = true;
-                let plan = self.composer_close_plan();
+                let (composer_plan, quick_reply_plan) = self.editor_close_plans();
                 let core = Arc::clone(&self.core);
-                Task::perform(flush_composer_and_shutdown(core, plan), move |res| {
-                    Message::ShutdownCompleted(window_id, res)
-                })
+                Task::perform(
+                    flush_editors_and_shutdown(core, composer_plan, quick_reply_plan),
+                    move |res| Message::ShutdownCompleted(window_id, res),
+                )
             }
             Message::ShutdownCompleted(window_id, result) => {
                 if let Err(err) = result {
@@ -627,10 +640,7 @@ impl AppState {
             Message::LogoScrollToTop => self.handle_logo_scroll_to_top(),
             Message::ComposeRequested => self.handle_compose_requested(),
             Message::ComposerStaleDiscardFinished => Task::none(),
-            Message::OpenDraft {
-                account_id,
-                draft_id,
-            } => self.open_draft(account_id, draft_id),
+            Message::ActivateDraft(draft_id) => self.handle_activate_draft_row(draft_id),
             Message::ComposerBodyAction(action) => self.handle_composer_body_action(action),
             Message::ComposerFieldChanged(field, value) => {
                 self.handle_composer_field_changed(field, value)
@@ -719,6 +729,33 @@ impl AppState {
             Message::ThreadDetailLoaded(seq, result) => {
                 self.handle_thread_detail_loaded(seq, result)
             }
+            Message::QuickReplyBodyAction(action) => self.handle_quick_reply_body_action(action),
+            Message::QuickReplyAutoSaveDue(draft_id, seq) => {
+                self.handle_quick_reply_auto_save_due(draft_id, seq)
+            }
+            Message::QuickReplyDraftCreated(seq, minted_id, result) => {
+                self.handle_quick_reply_draft_created(seq, minted_id, result)
+            }
+            Message::QuickReplyStaleDiscardFinished => Task::none(),
+            Message::QuickReplyDraftLoaded(seq, draft_id, result) => {
+                self.handle_quick_reply_draft_loaded(seq, draft_id, result)
+            }
+            Message::QuickReplySaved(draft_id, seq, result) => {
+                self.handle_quick_reply_saved(draft_id, seq, result)
+            }
+            Message::QuickReplyExpand => self.handle_quick_reply_expand(),
+            Message::QuickReplyExpanded(draft_id, result) => {
+                self.handle_quick_reply_expanded(draft_id, result)
+            }
+            Message::QuickReplyOrphanPromoted(draft_id, result) => {
+                self.handle_quick_reply_orphan_promoted(draft_id, result)
+            }
+            Message::QuickReplyDiscarded(draft_id, result) => {
+                self.handle_quick_reply_discarded(draft_id, result)
+            }
+            Message::QuickReplyFocusMove(delta) => self.handle_quick_reply_focus_move(delta),
+            Message::QuickReplyActivateFocus => self.handle_quick_reply_activate_focus(),
+            Message::QuickReplyClearFocus => self.handle_quick_reply_clear_focus(),
             Message::FetchMessageBody {
                 account_id,
                 message_id,
@@ -859,6 +896,10 @@ enum ComposerClosePlan {
 }
 
 impl AppState {
+    fn editor_close_plans(&self) -> (ComposerClosePlan, ComposerClosePlan) {
+        (self.composer_close_plan(), self.quick_reply_close_plan())
+    }
+
     fn composer_close_plan(&self) -> ComposerClosePlan {
         let Some(composer) = self.composer.as_ref() else {
             return ComposerClosePlan::None;
@@ -874,31 +915,73 @@ impl AppState {
             None => ComposerClosePlan::None,
         }
     }
+
+    fn quick_reply_close_plan(&self) -> ComposerClosePlan {
+        let quick = &self.message_view.quick_reply;
+        if quick.preparing && !quick.user_edited {
+            // A find-or-create may land just after this plan; discard it with the close retry.
+            if let Some(draft_id) = quick
+                .draft_id()
+                .or(quick.pending_draft_id.as_ref())
+                .cloned()
+            {
+                return ComposerClosePlan::Discard(draft_id);
+            }
+            return ComposerClosePlan::None;
+        }
+        let Some(draft) = quick.draft.as_ref() else {
+            return ComposerClosePlan::None;
+        };
+        if quick.origin == QuickReplyOrigin::New && !quick.user_edited {
+            return ComposerClosePlan::Discard(draft.draft_id.clone());
+        }
+        if !quick.dirty {
+            return ComposerClosePlan::None;
+        }
+        match crate::app::message_view::quick_reply_save_request(quick) {
+            Some(request) => ComposerClosePlan::Save(request),
+            None => ComposerClosePlan::None,
+        }
+    }
 }
 
-async fn flush_composer_and_shutdown(
-    core: Arc<CoreHandle>,
+async fn apply_editor_close_plan(
+    core: &CoreHandle,
     plan: ComposerClosePlan,
-) -> Result<(), String> {
+    editor: &'static str,
+) {
     match plan {
         ComposerClosePlan::Discard(draft_id) => {
             if let Err(err) = core.discard_draft(&draft_id).await {
-                tracing::warn!(target: "mail_ui::composer", "close_discard_failed={err}");
+                tracing::warn!(
+                    target: "mail_ui::editor",
+                    editor,
+                    "close_discard_failed={err}"
+                );
             }
             // Let an in-flight create finish, then sweep once more before the store closes.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             if let Err(err) = core.discard_draft(&draft_id).await {
-                tracing::warn!(target: "mail_ui::composer", "close_discard_retry_failed={err}");
+                tracing::warn!(
+                    target: "mail_ui::editor",
+                    editor,
+                    "close_discard_retry_failed={err}"
+                );
             }
         }
         ComposerClosePlan::Save(request) => {
             if let Err(err) = core.save_draft(request.clone()).await {
-                tracing::warn!(target: "mail_ui::composer", "close_flush_failed={err}");
+                tracing::warn!(
+                    target: "mail_ui::editor",
+                    editor,
+                    "close_flush_failed={err}"
+                );
                 // An in-flight create may insert the row just after the first save attempt.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 if let Err(retry_err) = core.save_draft(request).await {
                     tracing::warn!(
-                        target: "mail_ui::composer",
+                        target: "mail_ui::editor",
+                        editor,
                         "close_flush_retry_failed={retry_err}"
                     );
                 }
@@ -906,6 +989,15 @@ async fn flush_composer_and_shutdown(
         }
         ComposerClosePlan::None => {}
     }
+}
+
+async fn flush_editors_and_shutdown(
+    core: Arc<CoreHandle>,
+    composer_plan: ComposerClosePlan,
+    quick_reply_plan: ComposerClosePlan,
+) -> Result<(), String> {
+    apply_editor_close_plan(&core, composer_plan, "composer").await;
+    apply_editor_close_plan(&core, quick_reply_plan, "quick_reply").await;
     core.shutdown().await.map_err(|err| err.to_string())
 }
 

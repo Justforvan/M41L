@@ -13,6 +13,7 @@ use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
 use super::composer::map_composer_key_event;
 use super::mailbox_list::{self, map_floating_menu_event, map_mailbox_row_key_event};
+use super::message_view::map_quick_reply_key_event;
 use super::modal::{
     ConfirmationAction, FocusTarget, map_modal_event, map_restored_focus_event,
 };
@@ -186,10 +187,7 @@ impl AppState {
                     })
                 {
                     self.message_view.thread_id = Some(surviving_thread_id);
-                    return Task::batch([
-                        self.reload_thread_detail_task(),
-                        self.reload_mailbox_data_task(),
-                    ]);
+                    return self.handle_quick_reply_thread_merged();
                 }
                 self.reload_mailbox_data_task()
             }
@@ -440,6 +438,11 @@ impl AppState {
             subs.push(event::listen_with(map_floating_menu_event));
         } else if self.surface == ActiveSurface::Composer && self.composer.is_some() {
             subs.push(event::listen_with(map_composer_key_event));
+        } else if self.surface == ActiveSurface::MessageView
+            && (self.message_view.quick_reply.draft.is_some()
+                || self.message_view.quick_reply.preparing)
+        {
+            subs.push(event::listen_with(map_quick_reply_key_event));
         } else if self.surface == ActiveSurface::MailboxList
             && (!self.mailbox.page.rows.is_empty()
                 || !self.mailbox.draft_page.rows.is_empty()

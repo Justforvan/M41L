@@ -196,6 +196,15 @@ impl AppState {
         account_id: AccountId,
         draft_id: DraftId,
     ) -> Task<Message> {
+        self.open_draft_with_return(account_id, draft_id, ActiveSurface::MailboxList)
+    }
+
+    pub(in crate::app) fn open_draft_with_return(
+        &mut self,
+        account_id: AccountId,
+        draft_id: DraftId,
+        return_to: ActiveSurface,
+    ) -> Task<Message> {
         if self.shutting_down || self.modal.is_some() {
             return Task::none();
         }
@@ -203,7 +212,7 @@ impl AppState {
         self.composer = Some(ComposerState::new(
             draft_id.clone(),
             account_id,
-            ActiveSurface::MailboxList,
+            return_to,
             ComposerOrigin::Reopened,
         ));
         self.surface = ActiveSurface::Composer;

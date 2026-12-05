@@ -279,11 +279,7 @@ async fn drafts_folder_lists_reopens_and_discards_local_drafts() {
     assert_eq!(row.draft_id, draft_id);
     let _ = state.view();
 
-    let account_id = row.account_id.clone();
-    let task = state.update(Message::OpenDraft {
-        account_id,
-        draft_id: draft_id.clone(),
-    });
+    let task = state.update(Message::ActivateDraft(draft_id.clone()));
     let loaded = drive_output(task).await;
     let _ = state.update(loaded);
     assert_eq!(state.surface, ActiveSurface::Composer);

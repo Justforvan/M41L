@@ -872,3 +872,145 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn quick_reply_thread_merge_demotes_older_draft_without_unique_index_failure() {
+    let (root, paths) = temp_paths("quick-reply-merge");
+    let store = crate::store::SqliteStore::open(paths.clone())
+        .await
+        .expect("open store");
+    let now_ms = Timestamp::now().as_millisecond();
+    let acct_id = AccountId::new_v7();
+    store
+        .insert_account_with_default_identity(crate::store::NewAccountRecord {
+            account_id: acct_id.clone(),
+            default_identity_id: crate::domain::SenderIdentityId::new_v7(),
+            display_name: String::from("Merge"),
+            identity_display_name: String::from("Merge"),
+            from_email: String::from("merge@example.com"),
+            provider_kind: ProviderKind::Custom,
+            imap_host: String::from("imap.example.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("merge@example.com"),
+            smtp_host: String::from("smtp.example.com"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("merge@example.com"),
+            auto_saves_sent: false,
+            envelope_from_mode: crate::domain::EnvelopeFromMode::SenderIdentity,
+            sync_interval: SyncInterval::Minutes5,
+            notifications_enabled: true,
+        })
+        .await
+        .expect("insert account");
+
+    let raw_a = b"From: a@example.com\r\nSubject: Re: Merge\r\nMessage-ID: <qr-a@example.com>\r\nReferences: <qr-root@example.com>\r\n\r\nA";
+    let raw_b = b"From: b@example.com\r\nSubject: Re: Merge\r\nMessage-ID: <qr-b@example.com>\r\nReferences: <qr-root@example.com>\r\n\r\nB";
+    let raw_root = b"From: r@example.com\r\nSubject: Merge\r\nMessage-ID: <qr-root@example.com>\r\n\r\nRoot";
+    let parse_msg = |remote: &str, uid: u32, raw: &[u8]| {
+        parse_imap_message(
+            &RawImapMessage {
+                standard_folder: StandardFolder::Inbox,
+                remote_folder_name: String::from(remote),
+                uidvalidity: 1,
+                uid,
+                internal_date_ms: Some(now_ms),
+                size_bytes: raw.len() as u64,
+                is_unread: false,
+                is_starred: false,
+                bodystructure_json: None,
+                raw_bytes: raw.to_vec(),
+                header_only: false,
+            },
+            now_ms,
+        )
+    };
+
+    store
+        .ingest_parsed_messages(
+            &acct_id,
+            vec![parse_msg("INBOX", 1, raw_a), parse_msg("INBOX", 2, raw_b)],
+        )
+        .await
+        .expect("ingest split threads");
+
+    let older_id = crate::domain::DraftId::new_v7();
+    let newer_id = crate::domain::DraftId::new_v7();
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        let thread_a: String = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE rfc_message_id = 'qr-a@example.com'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("thread a");
+        let thread_b: String = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE rfc_message_id = 'qr-b@example.com'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("thread b");
+        assert_ne!(thread_a, thread_b, "split threads must start apart");
+        for (draft_id, thread_id, updated_at_ms, body) in [
+            (&older_id, &thread_a, 1000_i64, "older"),
+            (&newer_id, &thread_b, 2000_i64, "newer"),
+        ] {
+            conn.execute(
+                "INSERT INTO local_drafts (
+                    draft_id, account_id, thread_id, draft_kind, subject, body_text,
+                    updated_at, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, 'QuickReply', 'Re: Merge', ?4, '2026-12-01T00:00:00Z', ?5)",
+                rusqlite::params![
+                    draft_id.as_str(),
+                    acct_id.as_str(),
+                    thread_id,
+                    body,
+                    updated_at_ms,
+                ],
+            )
+            .expect("insert quick reply");
+        }
+    }
+
+    let outcome = store
+        .ingest_parsed_messages(&acct_id, vec![parse_msg("INBOX", 3, raw_root)])
+        .await
+        .expect("late parent merge must not hit the unique index");
+    assert_eq!(outcome.merges.len(), 1);
+
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        let survivor: String = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE rfc_message_id = 'qr-a@example.com'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("survivor thread");
+        let rows: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT draft_id, draft_kind, thread_id FROM local_drafts \
+                 ORDER BY updated_at_ms",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "both drafts must survive the merge");
+        assert!(
+            rows.iter().all(|(_, _, thread_id)| thread_id == &survivor),
+            "every draft must move to the surviving thread"
+        );
+        assert_eq!(rows[0].0, older_id.as_str());
+        assert_eq!(rows[0].1, "Composer", "older QuickReply must be demoted");
+        assert_eq!(rows[1].0, newer_id.as_str());
+        assert_eq!(rows[1].1, "QuickReply", "newest QuickReply must win");
+    }
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

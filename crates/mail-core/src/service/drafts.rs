@@ -18,7 +18,8 @@ use crate::drafts::{
 use crate::error::CoreError;
 use crate::store::{
     DraftSeedSource, expected_draft_blob_path, load_account_summary_sync, load_local_draft_sync,
-    load_thread_account_sync, load_thread_messages_for_draft_seed_sync, query_draft_list_page_sync,
+    load_quick_reply_for_thread_sync, load_thread_account_sync,
+    load_thread_messages_for_draft_seed_sync, query_draft_list_page_sync,
 };
 
 impl CoreHandle {
@@ -28,6 +29,22 @@ impl CoreHandle {
         draft_id: DraftId,
         requested_account: Option<AccountId>,
         prefill: DraftPrefill,
+    ) -> Result<LocalDraft, CoreError> {
+        self.create_draft_with_kind(
+            draft_id,
+            requested_account,
+            prefill,
+            DraftKind::Composer,
+        )
+        .await
+    }
+
+    async fn create_draft_with_kind(
+        &self,
+        draft_id: DraftId,
+        requested_account: Option<AccountId>,
+        prefill: DraftPrefill,
+        draft_kind: DraftKind,
     ) -> Result<LocalDraft, CoreError> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(CoreError::Runtime {
@@ -65,7 +82,7 @@ impl CoreHandle {
             draft_id: draft_id.clone(),
             account_id: account_id.clone(),
             thread_id,
-            draft_kind: DraftKind::Composer,
+            draft_kind,
             sender_identity_id: seed.sender_identity_id,
             to_addrs: seed.to_addrs,
             cc_addrs: seed.cc_addrs,
@@ -107,6 +124,117 @@ impl CoreHandle {
             return Err(err);
         }
         Ok(draft)
+    }
+
+    /// Returns the thread's QuickReply draft, creating one seeded from the latest received message.
+    pub async fn get_or_create_quick_reply_draft(
+        &self,
+        draft_id: DraftId,
+        thread_id: ThreadId,
+    ) -> Result<LocalDraft, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "get_or_create_quick_reply_draft",
+                reason: "core_shut_down",
+            });
+        }
+
+        let existing = self
+            .read_pool
+            .read("get_or_create_quick_reply_draft_exists", {
+                let tid = thread_id.clone();
+                move |conn| {
+                    let account = load_thread_account_sync(conn, &tid)?;
+                    match account {
+                        Some(account_id) => {
+                            load_quick_reply_for_thread_sync(conn, &account_id, &tid)
+                        }
+                        None => Ok(None),
+                    }
+                }
+            })
+            .await?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+
+        let thread_account = self
+            .read_pool
+            .read("load_thread_account_for_quick_reply", {
+                let tid = thread_id.clone();
+                move |conn| load_thread_account_sync(conn, &tid)
+            })
+            .await?
+            .ok_or(CoreError::Validation("Thread not found"))?;
+        self.ensure_not_fenced(&thread_account)?;
+        let account = self.load_account_summary(&thread_account).await?;
+        let messages = self
+            .read_pool
+            .read("load_thread_for_quick_reply", {
+                let acct = thread_account.clone();
+                let tid = thread_id.clone();
+                move |conn| load_thread_messages_for_draft_seed_sync(conn, &acct, &tid)
+            })
+            .await?;
+        let source = messages
+            .iter()
+            .find(|msg| msg.standard_folder != crate::domain::StandardFolder::Sent)
+            .ok_or(CoreError::Validation("No received message"))?;
+        let seed = reply_seed(source, &account.sender_identities, false);
+        let now = Timestamp::now();
+        let draft = LocalDraft {
+            draft_id,
+            account_id: thread_account,
+            thread_id: Some(thread_id),
+            draft_kind: DraftKind::QuickReply,
+            sender_identity_id: seed.sender_identity_id,
+            to_addrs: seed.to_addrs,
+            cc_addrs: seed.cc_addrs,
+            bcc_addrs: seed.bcc_addrs,
+            subject: seed.subject,
+            body_text: seed.body_text,
+            in_reply_to: seed.in_reply_to,
+            references_header: seed.references_header,
+            attachments: Vec::new(),
+            updated_at: now.to_string(),
+            updated_at_ms: now.as_millisecond(),
+        };
+
+        let guard = self.store.lock().await;
+        let Some(store) = guard.as_ref() else {
+            return Err(CoreError::Runtime {
+                op: "get_or_create_quick_reply_draft",
+                reason: "core_shut_down",
+            });
+        };
+        store.get_or_create_local_quick_reply_draft(draft).await
+    }
+
+    /// Promotes one QuickReply row to Composer without moving headers or attachments.
+    pub async fn promote_quick_reply_to_composer(
+        &self,
+        draft_id: &DraftId,
+    ) -> Result<LocalDraft, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "promote_quick_reply_to_composer",
+                reason: "core_shut_down",
+            });
+        }
+        let draft = self
+            .load_draft(draft_id)
+            .await?
+            .ok_or(CoreError::Validation("Draft not found"))?;
+        self.ensure_not_fenced(&draft.account_id)?;
+
+        let guard = self.store.lock().await;
+        let Some(store) = guard.as_ref() else {
+            return Err(CoreError::Runtime {
+                op: "promote_quick_reply_to_composer",
+                reason: "core_shut_down",
+            });
+        };
+        store.promote_quick_reply_to_composer(draft_id).await
     }
 
     /// Idempotently saves mutable draft fields, rejecting an account mismatch.

@@ -365,3 +365,97 @@ async fn local_draft_thread_detach_and_attachment_record_updates_work() {
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn quick_reply_find_or_insert_and_promote_are_idempotent() {
+    let (root, paths) = temp_paths("drafts-quick-reply");
+    let store = SqliteStore::open(paths.clone()).await.expect("open store");
+    let acct = AccountId::new_v7();
+    let thread = ThreadId::new_v7();
+    let acct_str = acct.as_str().to_owned();
+    let thread_str = thread.as_str().to_owned();
+    store
+        .write_immediate("seed_quick_reply_thread", move |conn| {
+            insert_test_account(conn, &acct_str)?;
+            conn.execute(
+                "INSERT INTO threads (
+                    thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                    is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, 'T', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 0, 1000, 1000)",
+                rusqlite::params![thread_str, acct_str],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed thread");
+
+    let mut first = new_draft(&acct, Some(thread.clone()));
+    first.draft_kind = DraftKind::QuickReply;
+    first.body_text = String::from("first body");
+    let first_id = first.draft_id.clone();
+    let created = store
+        .get_or_create_local_quick_reply_draft(first.clone())
+        .await
+        .expect("create quick reply");
+    assert_eq!(created.draft_id, first_id);
+    assert_eq!(created.draft_kind, DraftKind::QuickReply);
+
+    let mut second = new_draft(&acct, Some(thread.clone()));
+    second.draft_kind = DraftKind::QuickReply;
+    second.body_text = String::from("second body");
+    let second_id = second.draft_id.clone();
+    let existing = store
+        .get_or_create_local_quick_reply_draft(second)
+        .await
+        .expect("return existing quick reply");
+    assert_eq!(existing.draft_id, first_id);
+    assert_eq!(existing.body_text, "first body");
+    assert_ne!(existing.draft_id, second_id);
+    let count: i64 = store
+        .read_pool()
+        .read("count_quick_replies", |conn| {
+            conn.query_row("SELECT COUNT(*) FROM local_drafts", [], |row| row.get(0))
+        })
+        .await
+        .expect("count");
+    assert_eq!(count, 1, "only one QuickReply row may exist per thread");
+
+    let promoted = store
+        .promote_quick_reply_to_composer(&first_id)
+        .await
+        .expect("promote");
+    assert_eq!(promoted.draft_kind, DraftKind::Composer);
+    assert_eq!(promoted.thread_id, Some(thread));
+    assert_eq!(promoted.body_text, "first body");
+    assert_eq!(promoted.subject, "Hello");
+    assert_eq!(promoted.to_addrs, vec!["bob@example.com"]);
+
+    let again = store
+        .promote_quick_reply_to_composer(&first_id)
+        .await
+        .expect("already composer");
+    assert_eq!(again.draft_kind, DraftKind::Composer);
+    assert_eq!(again.draft_id, first_id);
+
+    let composer = new_draft(&acct, None);
+    let composer_id = composer.draft_id.clone();
+    store
+        .insert_local_draft(composer)
+        .await
+        .expect("insert composer");
+    let unchanged = store
+        .promote_quick_reply_to_composer(&composer_id)
+        .await
+        .expect("promote composer");
+    assert_eq!(unchanged.draft_kind, DraftKind::Composer);
+    assert_eq!(unchanged.draft_id, composer_id);
+
+    let missing = store
+        .promote_quick_reply_to_composer(&DraftId::new_v7())
+        .await
+        .expect_err("missing draft");
+    assert_eq!(missing, CoreError::Validation("Draft not found"));
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
