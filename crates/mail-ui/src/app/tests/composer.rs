@@ -240,6 +240,15 @@ fn draft_subject(paths: &AppPaths, draft_id: &DraftId) -> Option<String> {
 #[tokio::test]
 async fn drafts_folder_lists_reopens_and_discards_local_drafts() {
     let (root, _paths, core, mut state) = state_with_account("ui-drafts-folder").await;
+    let identity_id = state
+        .active_account()
+        .expect("account")
+        .sender_identities
+        .iter()
+        .find(|identity| identity.is_default)
+        .expect("default identity")
+        .identity_id
+        .clone();
     let draft_id = open_and_create(&mut state).await;
     let _ = state.update(Message::ComposerFieldChanged(
         crate::app::ComposerField::Subject,
@@ -281,6 +290,7 @@ async fn drafts_folder_lists_reopens_and_discards_local_drafts() {
     let composer = state.composer.as_ref().expect("composer");
     assert!(!composer.preparing);
     assert_eq!(composer.origin, ComposerOrigin::Reopened);
+    assert_eq!(composer.from_identity.as_ref(), Some(&identity_id));
     assert_eq!(composer.to_text, "you@example.com");
     assert_eq!(composer.subject, "Draft subject");
     assert_eq!(composer.body.text(), "B");
@@ -379,6 +389,7 @@ async fn message_view_reply_reply_all_and_forward_drive_real_prefill() {
     let own_address = account.sender_identities[0].email_address.clone();
     let thread_id = ThreadId::new_v7();
     let message_id = MessageId::new_v7();
+    let sent_message_id = MessageId::new_v7();
     let to_json = format!("[\"{own_address}\", \"team@example.com\"]");
 
     {
@@ -426,6 +437,40 @@ async fn message_view_reply_reply_all_and_forward_drive_real_prefill() {
             rusqlite::params![message_id.as_str()],
         )
         .expect("insert body");
+        conn.execute(
+            "INSERT INTO messages (
+                message_id, account_id, thread_id, standard_folder,
+                remote_folder_name, uidvalidity, uid,
+                rfc_message_id, in_reply_to, references_json,
+                from_name, from_address, to_json, cc_json,
+                delivered_to, reply_to, subject, snippet,
+                received_at, received_at_ms, size_bytes,
+                is_unread, is_starred, has_attachments, body_state,
+                created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, 'sent',
+                'Sent', 1, 10,
+                'ui-sent@example.com', NULL, '[]',
+                'Me', ?4, '[\"sent-target@example.com\"]', '[]',
+                NULL, NULL, 'Sent newer subject', 'Sent newer snippet',
+                '2026-12-01T00:00:02Z', 2000, 512,
+                0, 0, 0, 'Cached',
+                2000, 2000
+             )",
+            rusqlite::params![
+                sent_message_id.as_str(),
+                account_id.as_str(),
+                thread_id.as_str(),
+                &own_address,
+            ],
+        )
+        .expect("insert sent message");
+        conn.execute(
+            "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms)
+             VALUES (?1, NULL, 'Sent newer body.', 2000)",
+            rusqlite::params![sent_message_id.as_str()],
+        )
+        .expect("insert sent body");
     }
 
     state.surface = ActiveSurface::MessageView;
@@ -456,6 +501,26 @@ async fn message_view_reply_reply_all_and_forward_drive_real_prefill() {
             body_state: MessageBodyState::Cached,
             body_plain: String::from("Thread body."),
             raw_plain: Some(String::from("Thread body.")),
+            raw_html: None,
+            attachments: Vec::new(),
+        }, ThreadMessageDetail {
+            message_id: sent_message_id.clone(),
+            account_id: account_id.clone(),
+            standard_folder: StandardFolder::Sent,
+            from_name: String::from("Me"),
+            from_address: own_address.clone(),
+            to_addresses: vec![String::from("sent-target@example.com")],
+            cc_addresses: Vec::new(),
+            subject: String::from("Sent newer subject"),
+            snippet: String::from("Sent newer snippet"),
+            received_at: String::from("2026-12-01T00:00:02Z"),
+            received_at_ms: 2000,
+            is_unread: false,
+            is_starred: false,
+            has_attachments: false,
+            body_state: MessageBodyState::Cached,
+            body_plain: String::from("Sent newer body."),
+            raw_plain: Some(String::from("Sent newer body.")),
             raw_html: None,
             attachments: Vec::new(),
         }],
@@ -522,8 +587,10 @@ async fn message_view_reply_reply_all_and_forward_drive_real_prefill() {
         .expect("forward draft");
     assert!(forward.to_addrs.is_empty());
     assert!(forward.in_reply_to.is_none());
-    assert!(forward.subject.starts_with("Fwd: "));
-    assert!(forward.body_text.contains("Thread body."));
+    // Forward uses the newest message, which here is the Sent copy, not the received one.
+    assert_eq!(forward.subject, "Fwd: Sent newer subject");
+    assert!(forward.body_text.contains("Sent newer body."));
+    assert!(!forward.body_text.contains("Thread body."));
     core.discard_draft(&forward_id)
         .await
         .expect("discard forward");
@@ -657,6 +724,64 @@ async fn composer_double_back_dispatches_one_discard() {
     let second = state.update(Message::ComposerBack);
     assert_eq!(second.units(), 0, "second Back must not dispatch a discard");
     assert!(state.composer.as_ref().expect("composer").pending_exit);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn reselecting_the_seeded_identity_does_not_create_an_edited_blank_draft() {
+    let (root, paths, core, mut state) =
+        state_with_account("ui-composer-same-identity").await;
+    open_and_create(&mut state).await;
+    let identity_id = state
+        .composer
+        .as_ref()
+        .expect("composer")
+        .from_identity
+        .clone()
+        .expect("seeded identity");
+
+    let task = state.update(Message::ComposerIdentitySelected(identity_id));
+    assert_eq!(task.units(), 0, "same identity must not schedule a save");
+    let composer = state.composer.as_ref().expect("composer");
+    assert!(!composer.user_edited);
+    assert!(!composer.dirty);
+
+    let back_task = state.update(Message::ComposerBack);
+    let discarded = drive_output(back_task).await;
+    let _ = state.update(discarded);
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+    assert_eq!(count_drafts(&paths), 0, "never-edited draft must leave no row");
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn composer_create_failure_banners_and_returns_to_previous_surface() {
+    let (root, paths, core, mut state) =
+        state_with_account("ui-composer-create-fail").await;
+    let _create_task = state.open_composer(None, mail_core::domain::DraftPrefill::Compose);
+    let draft_id = state
+        .composer
+        .as_ref()
+        .expect("composer open")
+        .draft_id
+        .clone();
+    assert_eq!(state.surface, ActiveSurface::Composer);
+
+    let _ = state.update(Message::ComposerDraftCreated(
+        draft_id,
+        Err(String::from("Attachment unavailable offline")),
+    ));
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+    assert!(state.composer.is_none());
+    assert_eq!(
+        state.error_banner.as_deref(),
+        Some("Attachment unavailable offline")
+    );
+    assert_eq!(count_drafts(&paths), 0);
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

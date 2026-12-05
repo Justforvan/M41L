@@ -115,7 +115,7 @@ fn ingestion_enforces_90d_25mb_nesting_and_200_attachment_caps() {
         "To: bob@example.com\r\n",
         "Message-ID: <m1@example.com>\r\n",
         "Delivered-To: bob+tag@example.com\r\n",
-        "Reply-To: reply@example.com\r\n",
+        "Reply-To: reply@example.com, second-reply@example.com\r\n",
         "Subject: Welcome\r\n",
         "MIME-Version: 1.0\r\n",
         "Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n",
@@ -155,7 +155,10 @@ fn ingestion_enforces_90d_25mb_nesting_and_200_attachment_caps() {
     assert_eq!(parsed_recent.body_state, BodyState::Cached);
     assert_eq!(parsed_recent.snippet, "Hello, world!");
     assert_eq!(parsed_recent.delivered_to.as_deref(), Some("bob+tag@example.com"));
-    assert_eq!(parsed_recent.reply_to.as_deref(), Some("reply@example.com"));
+    assert_eq!(
+        parsed_recent.reply_to.as_deref(),
+        Some("reply@example.com, second-reply@example.com")
+    );
     assert!(parsed_recent.has_attachments);
     assert_eq!(parsed_recent.attachments.len(), 2);
 

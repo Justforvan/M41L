@@ -163,7 +163,7 @@ pub enum Message {
     MailboxScrolled(scrollable::Viewport),
     LogoScrollToTop,
     ComposeRequested,
-    DismissComposeNotice,
+    ComposerStaleDiscardFinished,
     OpenDraft {
         account_id: AccountId,
         draft_id: DraftId,
@@ -626,10 +626,7 @@ impl AppState {
             Message::MailboxScrolled(viewport) => self.handle_mailbox_scrolled(viewport),
             Message::LogoScrollToTop => self.handle_logo_scroll_to_top(),
             Message::ComposeRequested => self.handle_compose_requested(),
-            Message::DismissComposeNotice => {
-                self.mailbox.compose_notice = None;
-                Task::none()
-            }
+            Message::ComposerStaleDiscardFinished => Task::none(),
             Message::OpenDraft {
                 account_id,
                 draft_id,

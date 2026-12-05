@@ -12,9 +12,8 @@ use super::thread_row::{
 };
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
-    IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, inline_status_strip,
-    primary_pill_style, quiet_scrollbar_style, secondary_button_style, tooltip_icon_button,
-    view_warning_banner,
+    IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, primary_pill_style,
+    quiet_scrollbar_style, secondary_button_style, tooltip_icon_button, view_warning_banner,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -196,31 +195,6 @@ impl AppState {
 
         if let Some(label) = self.offline_banner_label() {
             body = body.push(view_warning_banner(label));
-        }
-
-        if let Some(notice) = self.mailbox.compose_notice.as_deref() {
-            body = body.push(
-                row![
-                    inline_status_strip(
-                        icons::IconKind::Compose,
-                        notice,
-                        tokens::PRIMARY_STRONG,
-                        tokens::PRIMARY_SOFT,
-                    ),
-                    space().width(Fill),
-                    tooltip_icon_button(
-                        icons::IconKind::Close,
-                        icons::ICON_SIZE_SM,
-                        tokens::AVATAR_HEADER_SIZE,
-                        "Dismiss",
-                        IconButtonStyle::Normal { active: false },
-                        Some(Message::DismissComposeNotice),
-                        tooltip::Position::Left,
-                    ),
-                ]
-                .align_y(Alignment::Center)
-                .width(Fill),
-            );
         }
 
         let main_area = self.view_mailbox_stream_area(icon_btn_size, is_syncing);

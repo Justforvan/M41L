@@ -226,12 +226,15 @@ fn parse_imap_message_inner(
             })
             .filter(|s| !s.is_empty());
 
-        let reply_to = msg
-            .reply_to()
-            .and_then(|addrs| addrs.first())
-            .and_then(|mb| mb.address())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        // Keep every Reply-To address: Reply uses the first, Reply All uses all.
+        let reply_to = msg.reply_to().and_then(|addrs| {
+            let addresses: Vec<String> = addrs
+                .mailboxes()
+                .filter_map(|mb| mb.address().map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!addresses.is_empty()).then(|| addresses.join(", "))
+        });
 
         let subject = msg.subject().unwrap_or_default().trim().to_owned();
         let date_ms = msg.date().and_then(|dt| dt.to_timestamp().checked_mul(1000));

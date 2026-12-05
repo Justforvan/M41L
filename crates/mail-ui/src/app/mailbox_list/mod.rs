@@ -125,7 +125,6 @@ pub struct MailboxListState {
     pub scroll_offset_y: f32,
     pub viewport_height: f32,
     pub scrollable_id: Id,
-    pub compose_notice: Option<String>,
     pub hovered_thread: Option<ThreadId>,
     pub focused_thread_row: Option<ThreadId>,
     pub focused_triage_control: Option<RowTriageControl>,
@@ -161,7 +160,6 @@ impl MailboxListState {
             scroll_offset_y: 0.0,
             viewport_height: tokens::DEFAULT_WINDOW_HEIGHT,
             scrollable_id: Id::unique(),
-            compose_notice: None,
             hovered_thread: None,
             focused_thread_row: None,
             focused_triage_control: None,
@@ -229,7 +227,6 @@ impl MailboxListState {
         self.draft_page_seq = self.draft_page_seq.wrapping_add(1);
         self.counts_seq = self.counts_seq.wrapping_add(1);
         self.scroll_offset_y = 0.0;
-        self.compose_notice = None;
         self.clear_row_interactions();
     }
 

@@ -405,6 +405,9 @@ impl AppState {
         if composer.preparing || composer.discarding {
             return Task::none();
         }
+        if composer.from_identity.as_ref() == Some(&identity_id) {
+            return Task::none();
+        }
         composer.from_identity = Some(identity_id);
         composer.identity_touched = true;
         self.mark_composer_edit()
@@ -1048,7 +1051,7 @@ impl AppState {
                 async move {
                     let _ = core.discard_draft(&draft_id).await;
                 },
-                |_| Message::DismissComposeNotice,
+                |_| Message::ComposerStaleDiscardFinished,
             );
         }
         Task::none()

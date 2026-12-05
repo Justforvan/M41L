@@ -259,6 +259,175 @@ async fn add_draft_attachment_from_path_persists_metadata_and_bytes() {
 }
 
 #[tokio::test]
+async fn add_draft_attachments_from_message_appends_every_cached_attachment() {
+    let (root, paths, core) = boot("draft-add-from-message").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let (_thread_id, message_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Attach source",
+        None,
+        "[]",
+        "[]",
+        true,
+        true,
+    )
+    .await;
+
+    let first_id = AttachmentId::new_v7();
+    let second_id = AttachmentId::new_v7();
+    for (attachment_id, filename, bytes, mime_type) in [
+        (&first_id, "first.txt", b"first-bytes".as_slice(), "text/plain"),
+        (&second_id, "second.pdf", b"second-bytes".as_slice(), "application/pdf"),
+    ] {
+        paths
+            .write_blob_atomic(&account_id, &message_id, attachment_id.as_str(), bytes)
+            .expect("write source blob");
+        let acct = account_id.as_str().to_owned();
+        let mid = message_id.as_str().to_owned();
+        let att = attachment_id.as_str().to_owned();
+        let filename = filename.to_owned();
+        let mime_type = mime_type.to_owned();
+        let size = bytes.len() as i64;
+        let guard = core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("seed_draft_attachment_source", move |conn| {
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id,
+                        filename, mime_type, size_bytes, is_inline,
+                        blob_uuid, blob_state, imap_section
+                     ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 0, ?7, 'Cached', NULL)",
+                    rusqlite::params![att, acct, mid, filename, mime_type, size, att],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed source attachment");
+        drop(guard);
+    }
+
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("draft");
+
+    let appended = core
+        .add_draft_attachments_from_message(&draft_id, &account_id, &message_id)
+        .await
+        .expect("append attachments");
+    assert_eq!(appended.len(), 2);
+    let loaded = core
+        .load_draft(&draft_id)
+        .await
+        .expect("load")
+        .expect("draft");
+    assert_eq!(loaded.attachments.len(), 2);
+    assert!(loaded.attachments.iter().all(|att| att.blob_available));
+    assert_eq!(
+        paths
+            .read_draft_blob_verified(&account_id, &draft_id, &loaded.attachments[0].attachment_id)
+            .expect("read draft blob")
+            .expect("draft blob"),
+        b"first-bytes"
+    );
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn add_draft_attachments_from_message_sweeps_prepared_blobs_on_offline_failure() {
+    let (root, paths, core) = boot("draft-add-from-message-offline").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    // Cached first, then RemoteOnly without remote coordinates so the second fetch fails.
+    let (_thread_id, message_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Mixed source",
+        None,
+        "[]",
+        "[]",
+        true,
+        false,
+    )
+    .await;
+
+    let cached_id = AttachmentId::new_v7();
+    paths
+        .write_blob_atomic(&account_id, &message_id, cached_id.as_str(), b"cached")
+        .expect("write cached blob");
+    let offline_id = AttachmentId::new_v7();
+    {
+        let acct = account_id.as_str().to_owned();
+        let mid = message_id.as_str().to_owned();
+        let cached = cached_id.as_str().to_owned();
+        let offline = offline_id.as_str().to_owned();
+        let guard = core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("seed_mixed_attachment_sources", move |conn| {
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id,
+                        filename, mime_type, size_bytes, is_inline,
+                        blob_uuid, blob_state, imap_section
+                     ) VALUES (?1, ?2, ?3, NULL, 'cached.txt', 'text/plain', 6, 0, ?4, 'Cached', NULL)",
+                    rusqlite::params![cached, acct, mid, cached],
+                )?;
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id,
+                        filename, mime_type, size_bytes, is_inline,
+                        blob_uuid, blob_state, imap_section
+                     ) VALUES (?1, ?2, ?3, NULL, 'offline.bin', 'application/octet-stream', 9, 0, NULL, 'RemoteOnly', '2')",
+                    rusqlite::params![offline, acct, mid],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed mixed attachments");
+    }
+
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("draft");
+
+    let err = core
+        .add_draft_attachments_from_message(&draft_id, &account_id, &message_id)
+        .await
+        .expect_err("offline attachment must fail");
+    assert_eq!(err, CoreError::AttachmentUnavailableOffline);
+    let loaded = core
+        .load_draft(&draft_id)
+        .await
+        .expect("load")
+        .expect("draft");
+    assert!(loaded.attachments.is_empty());
+    assert!(!paths.draft_blob_exists(&account_id, &draft_id, &cached_id));
+    assert!(!paths.draft_blob_exists(&account_id, &draft_id, &offline_id));
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn boot_gc_keeps_referenced_draft_attachment_blob() {
     let (root, paths, core) = boot("draft-gc-bridge").await;
     let account = core.add_account(valid_icloud_request()).await.expect("account");

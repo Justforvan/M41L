@@ -8,8 +8,8 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::window;
 use iced_runtime::{Action, task};
 use mail_core::domain::{
-    DraftId, DraftPrefill, MailboxScope, StandardFolder, SyncConnectivity, SyncStatus, ThreadId,
-    ThreadListPage, ThreadListRow,
+    DraftId, DraftListPage, DraftPrefill, MailboxScope, StandardFolder, SyncConnectivity,
+    SyncStatus, ThreadId, ThreadListPage, ThreadListRow,
 };
 use mail_core::service::{CoreEvent, RefreshSignal};
 
@@ -742,6 +742,27 @@ async fn select_drafts_folder_loads_local_draft_rows() {
     assert_eq!(state.mailbox.draft_page.rows[0].draft_id, draft_id);
 
     core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn logo_scroll_to_top_reloads_the_draft_window_past_the_first_page() {
+    let (root, _paths, core, mut state) =
+        super::composer::state_with_account("mailbox-drafts-scroll-top").await;
+    state.mailbox.folder = StandardFolder::Drafts;
+    state.mailbox.draft_page = DraftListPage {
+        total_count: 40,
+        offset: 30,
+        rows: Vec::new(),
+    };
+
+    let task = state.update(Message::LogoScrollToTop);
+    assert!(
+        task.units() > 1,
+        "scroll to top must also reload the far draft window"
+    );
+
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }

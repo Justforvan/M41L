@@ -121,7 +121,6 @@ impl AppState {
     pub(in crate::app) fn handle_select_folder(&mut self, folder: StandardFolder) -> Task<Message> {
         self.mailbox.floating_menu = None;
         self.restored_focus = Some(FocusTarget::FolderTrigger);
-        self.mailbox.compose_notice = None;
         let already_loaded = if folder == StandardFolder::Drafts {
             self.mailbox.draft_page_loaded
         } else {
@@ -155,7 +154,6 @@ impl AppState {
     ) -> Task<Message> {
         self.mailbox.floating_menu = None;
         self.restored_focus = Some(FocusTarget::AccountTrigger);
-        self.mailbox.compose_notice = None;
         let scope = match scope {
             MailboxScope::Account(id)
                 if !self.snapshot.accounts.iter().any(|a| a.account_id == id) =>
@@ -207,8 +205,18 @@ impl AppState {
             self.mailbox.scrollable_id.clone(),
             AbsoluteOffset { x: 0.0, y: 0.0 },
         );
-        if self.mailbox.page.offset > 0 {
-            Task::batch([scroll_task, self.reload_thread_page_task()])
+        let loaded_offset = if self.mailbox.folder == StandardFolder::Drafts {
+            self.mailbox.draft_page.offset
+        } else {
+            self.mailbox.page.offset
+        };
+        if loaded_offset > 0 {
+            let reload = if self.mailbox.folder == StandardFolder::Drafts {
+                self.reload_draft_page_task()
+            } else {
+                self.reload_thread_page_task()
+            };
+            Task::batch([scroll_task, reload])
         } else {
             scroll_task
         }
