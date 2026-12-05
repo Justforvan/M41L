@@ -1,6 +1,7 @@
 //! Mandatory TLS 1.2+ (`ring` + `rustls-platform-verifier`) IMAP and SMTP connection verifiers.
 
 mod imap;
+pub mod remote_images;
 mod smtp;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ use crate::error::CoreError;
 use crate::sync::folders::RemoteMailbox;
 
 pub use imap::RustlsImapBackend;
+pub use remote_images::RemoteImageFetcher;
 pub use smtp::LettreSmtpBackend;
 
 /// Object-safe boxed future alias for async backend ports.

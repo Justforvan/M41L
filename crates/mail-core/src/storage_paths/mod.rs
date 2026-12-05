@@ -132,6 +132,38 @@ impl AppPaths {
         Ok(report)
     }
 
+    /// Writes a CSP-hardened Browser Fallback HTML snapshot as `<uuidv4>.html` with
+    /// `create_new(true)` inside junction-checked (`!FILE_ATTRIBUTE_REPARSE_POINT`) `tmp/`.
+    pub fn write_tmp_html_snapshot(&self, html: &str) -> Result<PathBuf, CoreError> {
+        let tmp = self.tmp_dir();
+        for dir in [self.root.as_path(), tmp.as_path()] {
+            if check_non_reparse_dir(dir, "write_tmp_html_snapshot")?.is_none() {
+                ensure_protected_dir(dir)?;
+            }
+        }
+
+        let filename = format!("{}.html", uuid::Uuid::new_v4());
+        let path = tmp.join(filename);
+        let write_outcome = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&path)?;
+            file.write_all(html.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_outcome {
+            let _ = fs::remove_file(&path);
+            return Err(CoreError::from_io("write_tmp_html_snapshot", &err));
+        }
+
+        Ok(path)
+    }
+
     /// Returns the canonical path for an inline or cached blob:
     /// `blobs/<account_id>/<message_id>/<blob_uuid>.bin`.
     pub fn blob_path(

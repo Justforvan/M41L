@@ -837,3 +837,59 @@ fn read_blob_verified_rejects_junctions_and_ads_colon() {
     let _ = std::fs::remove_dir(&acct_junction);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn write_tmp_html_snapshot_writes_uuid_html_and_rejects_junction() {
+    let root = unique_temp_dir("tmp-html-snapshot");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let html = "<!DOCTYPE html><html><body>Hello</body></html>";
+    let snapshot_path = paths
+        .write_tmp_html_snapshot(html)
+        .expect("write tmp html snapshot");
+    assert_eq!(snapshot_path.parent(), Some(paths.tmp_dir().as_path()));
+    assert_eq!(
+        snapshot_path.extension().and_then(|e| e.to_str()),
+        Some("html")
+    );
+    let stem = snapshot_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("uuid stem");
+    assert!(
+        uuid::Uuid::parse_str(stem).is_ok(),
+        "snapshot filename stem must be UUIDv4, got {stem}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&snapshot_path).expect("read snapshot"),
+        html
+    );
+
+    // Replace `tmp/` with an NTFS junction and verify rejection.
+    std::fs::remove_dir_all(paths.tmp_dir()).expect("remove real tmp");
+    let external = root.join("external-tmp");
+    std::fs::create_dir_all(&external).expect("create external");
+    create_junction(&paths.tmp_dir(), &external);
+
+    let err = paths
+        .write_tmp_html_snapshot(html)
+        .expect_err("junction tmp/ must be rejected");
+    assert!(matches!(
+        err,
+        CoreError::PathRejected {
+            op: "write_tmp_html_snapshot",
+            reason: "reparse_point"
+        }
+    ));
+    assert!(
+        std::fs::read_dir(&external)
+            .expect("read external")
+            .next()
+            .is_none(),
+        "external target behind junction must remain untouched"
+    );
+
+    let _ = std::fs::remove_dir(paths.tmp_dir());
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1,6 +1,7 @@
 //! Thread detail loading, local inline `cid:` blob reading, and on-demand priority body fetching.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -97,6 +98,56 @@ impl CoreHandle {
         .map_err(|_| CoreError::Runtime {
             op: "load_inline_cid_blobs",
             reason: "blob_task_panicked",
+        })?
+    }
+
+    /// Fetches opt-in remote images via the SSRF- and pixel-bomb-hardened [`RemoteImageFetcher`],
+    /// returning validated raster bytes (`PNG`/`JPEG`/`GIF`/`WebP`) keyed by exact pre-redirect URL.
+    pub async fn fetch_remote_images(
+        &self,
+        urls: Vec<String>,
+    ) -> Result<HashMap<String, Vec<u8>>, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "fetch_remote_images",
+                reason: "core_shut_down",
+            });
+        }
+        Ok(self.remote_image_fetcher.fetch_many(urls).await)
+    }
+
+    /// Builds a CSP-hardened, `<style>`-sanitized, raster-`cid:`-inlined Browser Fallback HTML5
+    /// document and writes it to a UUIDv4 `create_new(true)` `.html` snapshot inside
+    /// junction-checked `tmp/`.
+    pub async fn export_browser_fallback_html(
+        &self,
+        account_id: &AccountId,
+        message_id: &MessageId,
+        raw_html: String,
+    ) -> Result<PathBuf, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "export_browser_fallback_html",
+                reason: "core_shut_down",
+            });
+        }
+        self.ensure_not_fenced(account_id)?;
+
+        let cid_blobs = self
+            .load_inline_cid_blobs(account_id, message_id)
+            .await
+            .unwrap_or_default();
+        let paths = self.paths.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let doc = mail_render::sanitize::build_browser_fallback_html(&raw_html, &cid_blobs)
+                .map_err(|_| CoreError::Validation("Unable to prepare browser preview"))?;
+            paths.write_tmp_html_snapshot(&doc)
+        })
+        .await
+        .map_err(|_| CoreError::Runtime {
+            op: "export_browser_fallback_html",
+            reason: "export_task_panicked",
         })?
     }
 
@@ -361,5 +412,152 @@ impl CoreHandle {
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::credentials::InMemoryCredentialStore;
+    use crate::domain::{AccountId, MessageId};
+    use crate::error::CoreError;
+    use crate::net::{BoxFuture, ConnectionParams, ImapBackend, SmtpBackend};
+    use crate::service::CoreHandle;
+    use crate::storage_paths::AppPaths;
+
+    struct NoopImap;
+    impl ImapBackend for NoopImap {
+        fn verify_connection<'a>(
+            &'a self,
+            _params: &'a ConnectionParams,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct NoopSmtp;
+    impl SmtpBackend for NoopSmtp {
+        fn verify_connection<'a>(
+            &'a self,
+            _params: &'a ConnectionParams,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn export_browser_fallback_html_inlines_local_cid_png_and_rejects_fenced_account() {
+        let root = std::env::temp_dir().join(format!(
+            "m41l-export-fallback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let core = CoreHandle::boot_with_ports(
+            paths.clone(),
+            Arc::new(InMemoryCredentialStore::default()),
+            Arc::new(NoopImap),
+            Arc::new(NoopSmtp),
+        )
+        .await
+        .expect("boot core");
+
+        let acct_id = AccountId::new_v7();
+        let msg_id = MessageId::new_v7();
+        let blob_uuid = uuid::Uuid::new_v4().to_string();
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+        paths
+            .write_blob_atomic(&acct_id, &msg_id, &blob_uuid, &png)
+            .expect("write png blob");
+
+        {
+            let guard = core.store.lock().await;
+            let store = guard.as_ref().expect("store open");
+            let aid = acct_id.as_str().to_owned();
+            let mid = msg_id.as_str().to_owned();
+            let tid = crate::domain::ThreadId::new_v7().as_str().to_owned();
+            let buid = blob_uuid.clone();
+            store
+                .write_immediate("seed_cid_for_export", move |tx| {
+                    tx.execute(
+                        "INSERT INTO accounts (
+                            account_id, display_name, provider_kind,
+                            imap_host, imap_port, imap_tls_mode, imap_username,
+                            smtp_host, smtp_port, smtp_tls_mode, smtp_username,
+                            auto_saves_sent, envelope_from_mode, sync_interval, notifications_enabled,
+                            created_at, created_at_ms, updated_at, updated_at_ms
+                         ) VALUES (?1, 'Test', 'custom', 'imap.test', 993, 'implicit_tls', 'u',
+                                   'smtp.test', 587, 'required_starttls', 'u', 0, 'sender_identity',
+                                   '5m', 1, '2026-12-05T00:00:00Z', 1000, '2026-12-05T00:00:00Z', 1000)",
+                        rusqlite::params![aid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO threads (
+                            thread_id, account_id, subject, snippet, latest_message_at,
+                            latest_message_at_ms, is_unread, is_starred, message_count,
+                            created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, 'Subj', 'Snip', '2026-12-05T00:00:00Z',
+                                   1000, 0, 0, 1, 1000, 1000)",
+                        rusqlite::params![tid, aid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO messages (
+                            message_id, account_id, thread_id, standard_folder,
+                            from_name, from_address, to_json, cc_json,
+                            subject, snippet, received_at, received_at_ms,
+                            size_bytes, is_unread, is_starred, has_attachments,
+                            body_state, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, 'inbox',
+                                   'Alice', 'a@test', '[]', '[]',
+                                   'Subj', 'Snip', '2026-12-05T00:00:00Z', 1000,
+                                   512, 0, 0, 1, 'Cached', 1000, 1000)",
+                        rusqlite::params![mid, aid, tid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO attachments (
+                            attachment_id, account_id, message_id, content_id, filename,
+                            mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                         ) VALUES ('att-1', ?1, ?2, '<Logo@Test>', 'logo.png',
+                                   'image/png', 12, 1, ?3, 'Cached')",
+                        rusqlite::params![aid, mid, buid],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("seed cid attachment");
+        }
+
+        let exported = core
+            .export_browser_fallback_html(
+                &acct_id,
+                &msg_id,
+                String::from("<p>Hi</p><img src=\"cid:<Logo@Test>\" alt=\"Logo\">"),
+            )
+            .await
+            .expect("export succeeds");
+
+        let html = std::fs::read_to_string(&exported).expect("read exported html");
+        assert!(
+            html.contains("src=\"data:image/png;base64,iVBORw0KGgoBAgME\""),
+            "expected inlined PNG cid data URI in exported snapshot:\n{html}"
+        );
+
+        // Fence account and verify export is rejected.
+        core.fenced_accounts
+            .lock()
+            .unwrap()
+            .insert(acct_id.clone());
+        let fenced_err = core
+            .export_browser_fallback_html(&acct_id, &msg_id, String::from("<p>Blocked</p>"))
+            .await
+            .expect_err("fenced account must be rejected");
+        assert!(matches!(
+            fenced_err,
+            CoreError::Validation("Account removal in progress")
+        ));
+
+        core.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

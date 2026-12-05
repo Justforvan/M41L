@@ -12,6 +12,7 @@ mod widgets;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::widget::{container, scrollable, stack};
@@ -83,6 +84,8 @@ pub struct AppState {
     last_mailto_effect: Option<MailtoTarget>,
     #[cfg(test)]
     opened_external_urls: Vec<String>,
+    #[cfg(test)]
+    fail_next_local_open: bool,
 }
 
 /// Messages driving `AppState` transitions.
@@ -190,6 +193,12 @@ pub enum Message {
     ReadingViewTriageCompleted(Result<TriageOutcome, String>),
     HtmlSessionPrepared(u64, MessageId, Result<EmailDocumentSession, &'static str>),
     OpenHyperlink(String),
+    LoadRemoteImages(MessageId),
+    RemoteImagesLoaded(u64, MessageId, Result<HashMap<String, Vec<u8>>, String>),
+    TogglePlainTextMode,
+    OpenInBrowser,
+    BrowserFallbackExported(u64, Result<PathBuf, String>),
+    DismissBrowserFallbackNotice,
 }
 
 impl AppState {
@@ -227,6 +236,8 @@ impl AppState {
             last_mailto_effect: None,
             #[cfg(test)]
             opened_external_urls: Vec::new(),
+            #[cfg(test)]
+            fail_next_local_open: false,
         };
         let init_task = if state.surface == ActiveSurface::MailboxList {
             state.reload_mailbox_data_task()
@@ -603,6 +614,16 @@ impl AppState {
                 self.handle_html_session_prepared(seq, message_id, result)
             }
             Message::OpenHyperlink(raw_url) => self.handle_open_hyperlink(raw_url),
+            Message::LoadRemoteImages(message_id) => self.handle_load_remote_images(message_id),
+            Message::RemoteImagesLoaded(seq, message_id, result) => {
+                self.handle_remote_images_loaded(seq, message_id, result)
+            }
+            Message::TogglePlainTextMode => self.handle_toggle_plain_text_mode(),
+            Message::OpenInBrowser => self.handle_open_in_browser(),
+            Message::BrowserFallbackExported(seq, result) => {
+                self.handle_browser_fallback_exported(seq, result)
+            }
+            Message::DismissBrowserFallbackNotice => self.handle_dismiss_browser_fallback_notice(),
         }
     }
 
@@ -615,6 +636,24 @@ impl AppState {
         #[cfg(not(test))]
         {
             default_open_external_url(url);
+        }
+    }
+
+    pub(in crate::app) fn open_local_path(&mut self, path: &Path) -> bool {
+        #[cfg(test)]
+        {
+            let _ = default_open_local_path;
+            if self.fail_next_local_open {
+                self.fail_next_local_open = false;
+                return false;
+            }
+            self.opened_external_urls
+                .push(path.to_string_lossy().into_owned());
+            true
+        }
+        #[cfg(not(test))]
+        {
+            default_open_local_path(path)
         }
     }
 
@@ -655,6 +694,15 @@ impl AppState {
 fn default_open_external_url(url: &str) {
     if open::that_detached(url).is_err() {
         tracing::warn!(target: "mail_ui::links", "external_url_open_failed");
+    }
+}
+
+fn default_open_local_path(path: &Path) -> bool {
+    if open::that_detached(path).is_err() {
+        tracing::warn!(target: "mail_ui::browser_fallback", "browser_fallback_open_failed");
+        false
+    } else {
+        true
     }
 }
 

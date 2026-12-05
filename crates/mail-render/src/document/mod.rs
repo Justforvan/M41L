@@ -11,7 +11,7 @@ use crate::RenderError;
 use crate::plain::strip_html_to_plain;
 use crate::sanitize::sanitize_native_html;
 
-pub use self::dom::parse_semantic_document;
+pub use self::dom::{parse_semantic_document, parse_semantic_document_with_remote_urls};
 pub use crate::sanitize::normalize_cid;
 
 /// Maximum permitted DOM nesting depth after sanitization.
@@ -83,6 +83,7 @@ pub enum SemanticBlock {
     },
     Image {
         cid: Option<String>,
+        remote_url: Option<String>,
         alt: String,
     },
     Divider,
@@ -112,7 +113,10 @@ impl EmailDocumentSession {
         prepared: PreparedEmail,
         theme: RenderTheme,
     ) -> Result<Self, RenderError> {
-        let document = parse_semantic_document(&prepared.sanitized_html)?;
+        let document = parse_semantic_document_with_remote_urls(
+            &prepared.sanitized_html,
+            &prepared.remote_image_urls,
+        )?;
         Ok(Self {
             theme,
             prepared,

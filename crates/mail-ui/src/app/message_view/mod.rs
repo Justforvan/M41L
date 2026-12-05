@@ -3,7 +3,8 @@
 mod html_view;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::Task;
@@ -38,6 +39,10 @@ pub enum MessageBodyFetchStatus {
     Failed(String),
 }
 
+/// Approved non-blocking notice shown after launching Browser Fallback.
+pub const BROWSER_FALLBACK_NOTICE: &str =
+    "Opened in browser · Scripts removed; browser may load images.";
+
 /// State owned by `ActiveSurface::MessageView`.
 pub struct MessageViewState {
     pub account_id: Option<AccountId>,
@@ -52,6 +57,13 @@ pub struct MessageViewState {
     pub body_statuses: HashMap<MessageId, MessageBodyFetchStatus>,
     pub html_seq: u64,
     pub html_states: HashMap<MessageId, MessageHtmlState>,
+    /// Ephemeral session-only opt-in set for remote images (never persisted to SQLite).
+    pub allow_remote_images: HashSet<MessageId>,
+    pub loading_remote_images: HashSet<MessageId>,
+    pub remote_images_seq: u64,
+    pub plain_text_mode: bool,
+    pub browser_fallback_seq: u64,
+    pub browser_fallback_notice: Option<String>,
     pub in_flight_triage: usize,
     pub scrollable_id: Id,
 }
@@ -71,6 +83,12 @@ impl MessageViewState {
             body_statuses: HashMap::new(),
             html_seq: 0,
             html_states: HashMap::new(),
+            allow_remote_images: HashSet::new(),
+            loading_remote_images: HashSet::new(),
+            remote_images_seq: 0,
+            plain_text_mode: false,
+            browser_fallback_seq: 0,
+            browser_fallback_notice: None,
             in_flight_triage: 0,
             scrollable_id: Id::unique(),
         }
@@ -88,6 +106,22 @@ impl MessageViewState {
         self.body_statuses.clear();
         self.html_seq = self.html_seq.wrapping_add(1);
         self.html_states.clear();
+        self.allow_remote_images.clear();
+        self.loading_remote_images.clear();
+        self.remote_images_seq = self.remote_images_seq.wrapping_add(1);
+        self.plain_text_mode = false;
+        self.browser_fallback_seq = self.browser_fallback_seq.wrapping_add(1);
+        self.browser_fallback_notice = None;
+    }
+
+    /// Returns `true` when the currently loaded thread contains at least one HTML message.
+    pub fn has_html_messages(&self) -> bool {
+        self.detail.as_ref().is_some_and(|detail| {
+            detail
+                .messages
+                .iter()
+                .any(|m| m.raw_html.as_deref().is_some_and(|h| !h.trim().is_empty()))
+        })
     }
 }
 
@@ -131,6 +165,13 @@ impl AppState {
         self.message_view.body_fetch_seq = self.message_view.body_fetch_seq.wrapping_add(1);
         self.message_view.html_states.clear();
         self.message_view.html_seq = self.message_view.html_seq.wrapping_add(1);
+        self.message_view.allow_remote_images.clear();
+        self.message_view.loading_remote_images.clear();
+        self.message_view.remote_images_seq = self.message_view.remote_images_seq.wrapping_add(1);
+        self.message_view.plain_text_mode = false;
+        self.message_view.browser_fallback_seq =
+            self.message_view.browser_fallback_seq.wrapping_add(1);
+        self.message_view.browser_fallback_notice = None;
 
         let mut tasks = Vec::with_capacity(2);
         let row_is_unread = self
@@ -485,6 +526,160 @@ impl AppState {
             }
             None => {}
         }
+        Task::none()
+    }
+
+    /// Opts in to loading remote images for one message in ephemeral session state and triggers
+    /// `CoreHandle::fetch_remote_images`.
+    pub(in crate::app) fn handle_load_remote_images(
+        &mut self,
+        message_id: MessageId,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.modal.is_some()
+            || self.surface != ActiveSurface::MessageView
+            || self.message_view.allow_remote_images.contains(&message_id)
+            || self.message_view.loading_remote_images.contains(&message_id)
+        {
+            return Task::none();
+        }
+        let urls = match self.message_view.html_states.get(&message_id) {
+            Some(MessageHtmlState::Ready(prepared)) => {
+                prepared.session.remote_image_urls().to_vec()
+            }
+            _ => return Task::none(),
+        };
+        if urls.is_empty() {
+            return Task::none();
+        }
+
+        self.message_view
+            .loading_remote_images
+            .insert(message_id.clone());
+        let seq = self.message_view.remote_images_seq;
+        let msg_for_cb = message_id.clone();
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.fetch_remote_images(urls)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::RemoteImagesLoaded(seq, msg_for_cb, res),
+        )
+    }
+
+    pub(in crate::app) fn handle_remote_images_loaded(
+        &mut self,
+        seq: u64,
+        message_id: MessageId,
+        result: Result<HashMap<String, Vec<u8>>, String>,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.surface != ActiveSurface::MessageView
+            || seq != self.message_view.remote_images_seq
+        {
+            return Task::none();
+        }
+        self.message_view.loading_remote_images.remove(&message_id);
+
+        match result {
+            Ok(blobs) => {
+                self.message_view
+                    .allow_remote_images
+                    .insert(message_id.clone());
+                if let Some(MessageHtmlState::Ready(prepared)) =
+                    self.message_view.html_states.get_mut(&message_id)
+                {
+                    prepared.set_remote_images(blobs);
+                }
+            }
+            Err(err) => {
+                self.error_banner = Some(err);
+            }
+        }
+        Task::none()
+    }
+
+    /// Toggles between sanitized HTML and local zero-network plain text without any network calls.
+    pub(in crate::app) fn handle_toggle_plain_text_mode(&mut self) -> Task<Message> {
+        if self.shutting_down
+            || self.modal.is_some()
+            || self.surface != ActiveSurface::MessageView
+            || !self.message_view.has_html_messages()
+        {
+            return Task::none();
+        }
+        self.message_view.plain_text_mode = !self.message_view.plain_text_mode;
+        Task::none()
+    }
+
+    /// Exports the latest HTML message in the viewed thread as a CSP-hardened snapshot in `tmp/`
+    /// and opens it in the user's default browser in 1 click.
+    pub(in crate::app) fn handle_open_in_browser(&mut self) -> Task<Message> {
+        if self.shutting_down
+            || self.modal.is_some()
+            || self.surface != ActiveSurface::MessageView
+        {
+            return Task::none();
+        }
+        let Some((account_id, message_id, raw_html)) = self
+            .message_view
+            .detail
+            .as_ref()
+            .and_then(|detail| {
+                detail.messages.iter().rev().find_map(|m| {
+                    let html = m.raw_html.as_deref().filter(|h| !h.trim().is_empty())?;
+                    Some((m.account_id.clone(), m.message_id.clone(), html.to_owned()))
+                })
+            })
+        else {
+            return Task::none();
+        };
+
+        self.message_view.browser_fallback_seq =
+            self.message_view.browser_fallback_seq.wrapping_add(1);
+        let seq = self.message_view.browser_fallback_seq;
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.export_browser_fallback_html(&account_id, &message_id, raw_html)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::BrowserFallbackExported(seq, res),
+        )
+    }
+
+    pub(in crate::app) fn handle_browser_fallback_exported(
+        &mut self,
+        seq: u64,
+        result: Result<PathBuf, String>,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.surface != ActiveSurface::MessageView
+            || seq != self.message_view.browser_fallback_seq
+        {
+            return Task::none();
+        }
+        match result {
+            Ok(path) => {
+                if self.open_local_path(&path) {
+                    self.message_view.browser_fallback_notice =
+                        Some(BROWSER_FALLBACK_NOTICE.to_owned());
+                } else {
+                    self.error_banner = Some(String::from("Unable to open browser."));
+                }
+            }
+            Err(err) => {
+                self.error_banner = Some(err);
+            }
+        }
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_dismiss_browser_fallback_notice(&mut self) -> Task<Message> {
+        self.message_view.browser_fallback_notice = None;
         Task::none()
     }
 

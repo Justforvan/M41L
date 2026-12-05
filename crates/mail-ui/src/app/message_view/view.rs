@@ -6,7 +6,9 @@ use mail_core::domain::{
     MessageBodyState, StandardFolder, ThreadDetail, ThreadMessageDetail, ThreadTriageAction,
 };
 
-use super::html_view::{view_html_paper_frame, view_selectable_plain_body};
+use super::html_view::{
+    view_html_paper_frame, view_load_remote_images_button, view_selectable_plain_body,
+};
 use super::{MessageBodyFetchStatus, MessageHtmlState};
 use crate::app::mailbox_list::{
     RowTriageControl, format_row_timestamp, triage_controls_for_folder,
@@ -38,6 +40,16 @@ impl AppState {
 
         if let Some(banner) = self.view_error_banner() {
             root = root.push(banner);
+        }
+
+        if let Some(notice) = self.message_view.browser_fallback_notice.as_deref() {
+            root = root.push(view_info_banner_with_action(
+                notice,
+                icons::IconKind::Close,
+                "Dismiss",
+                Message::DismissBrowserFallbackNotice,
+                button_size,
+            ));
         }
 
         let body_stream: Element<'_, Message> = if let Some(detail) = &self.message_view.detail {
@@ -93,6 +105,34 @@ impl AppState {
                 is_starred,
                 can_triage,
                 button_size,
+            ));
+        }
+
+        if self.message_view.has_html_messages() {
+            let plain_label = if self.message_view.plain_text_mode {
+                "HTML view"
+            } else {
+                "Plain-Text"
+            };
+            actions = actions.push(tooltip_icon_button(
+                icons::IconKind::PlainText,
+                icons::ICON_SIZE,
+                button_size,
+                plain_label,
+                IconButtonStyle::Normal {
+                    active: self.message_view.plain_text_mode,
+                },
+                interactions_enabled.then_some(Message::TogglePlainTextMode),
+                tooltip::Position::Bottom,
+            ));
+            actions = actions.push(tooltip_icon_button(
+                icons::IconKind::OpenBrowser,
+                icons::ICON_SIZE,
+                button_size,
+                "Open Original in Browser",
+                IconButtonStyle::Normal { active: false },
+                interactions_enabled.then_some(Message::OpenInBrowser),
+                tooltip::Position::Bottom,
             ));
         }
 
@@ -258,16 +298,64 @@ impl AppState {
             .align_y(Alignment::Start)
             .width(Fill);
 
+        let interactions_enabled = !self.shutting_down && self.modal.is_none();
+
         let body_el: Element<'a, Message> = match msg.body_state {
             MessageBodyState::Cached => {
                 let has_html = msg.raw_html.as_deref().is_some_and(|h| !h.trim().is_empty());
                 if has_html {
-                    match self.message_view.html_states.get(&msg.message_id) {
-                        Some(MessageHtmlState::Ready(prepared)) => view_html_paper_frame(prepared),
-                        Some(MessageHtmlState::DegradedPlain(fallback)) => {
-                            view_selectable_plain_body(fallback.as_str())
+                    if self.message_view.plain_text_mode {
+                        let plain_text = msg
+                            .raw_plain
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| match self.message_view.html_states.get(&msg.message_id) {
+                                Some(MessageHtmlState::Ready(prepared)) => {
+                                    Some(prepared.session.plain_fallback())
+                                }
+                                Some(MessageHtmlState::DegradedPlain(fallback)) => {
+                                    Some(fallback.as_str())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(msg.body_plain.as_str());
+                        view_selectable_plain_body(plain_text)
+                    } else {
+                        match self.message_view.html_states.get(&msg.message_id) {
+                            Some(MessageHtmlState::Ready(prepared)) => {
+                                let has_blocked_remote = !prepared
+                                    .session
+                                    .remote_image_urls()
+                                    .is_empty()
+                                    && !self
+                                        .message_view
+                                        .allow_remote_images
+                                        .contains(&msg.message_id);
+                                if has_blocked_remote {
+                                    let is_loading = self
+                                        .message_view
+                                        .loading_remote_images
+                                        .contains(&msg.message_id);
+                                    column![
+                                        view_load_remote_images_button(
+                                            msg.message_id.clone(),
+                                            is_loading,
+                                            interactions_enabled,
+                                        ),
+                                        view_html_paper_frame(prepared),
+                                    ]
+                                    .spacing(tokens::SPACE_2)
+                                    .width(Fill)
+                                    .into()
+                                } else {
+                                    view_html_paper_frame(prepared)
+                                }
+                            }
+                            Some(MessageHtmlState::DegradedPlain(fallback)) => {
+                                view_selectable_plain_body(fallback.as_str())
+                            }
+                            Some(MessageHtmlState::Preparing) | None => view_body_skeleton_lines(),
                         }
-                        Some(MessageHtmlState::Preparing) | None => view_body_skeleton_lines(),
                     }
                 } else {
                     view_selectable_plain_body(msg.body_plain.as_str())

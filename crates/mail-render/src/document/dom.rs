@@ -12,10 +12,20 @@ use super::{
     InlineSpan, MAX_DOM_DEPTH, MAX_DOM_NODES, SemanticBlock, SemanticDocument, normalize_cid,
 };
 use crate::RenderError;
+use crate::sanitize::REMOTE_IMG_PLACEHOLDER_PREFIX;
 
 /// Parses sanitized HTML via `html5ever 0.39.0` with strict depth (`<= 128`) and node count
 /// (`<= 50,000`) caps, returning a Tier 1 [`SemanticDocument`].
 pub fn parse_semantic_document(sanitized_html: &str) -> Result<SemanticDocument, RenderError> {
+    parse_semantic_document_with_remote_urls(sanitized_html, &[])
+}
+
+/// Parses sanitized HTML via `html5ever 0.39.0` under the DoS caps and resolves any inert
+/// `m41-remote-img:<idx>` placeholders against `remote_image_urls`.
+pub fn parse_semantic_document_with_remote_urls(
+    sanitized_html: &str,
+    remote_image_urls: &[String],
+) -> Result<SemanticDocument, RenderError> {
     let sink = BoundedDomSink::new();
     let sink = parse_document(sink, ParseOpts::default()).one(sanitized_html);
 
@@ -42,7 +52,14 @@ pub fn parse_semantic_document(sanitized_html: &str) -> Result<SemanticDocument,
 
     let mut blocks = Vec::new();
     let mut inline_buf = Vec::new();
-    collect_blocks(&nodes, 0, InlineStyle::default(), &mut blocks, &mut inline_buf);
+    collect_blocks(
+        &nodes,
+        0,
+        InlineStyle::default(),
+        remote_image_urls,
+        &mut blocks,
+        &mut inline_buf,
+    );
     flush_inline_paragraph(&mut blocks, &mut inline_buf);
 
     Ok(SemanticDocument { blocks })
@@ -358,10 +375,34 @@ struct InlineStyle {
     link: Option<String>,
 }
 
+fn resolve_img_src(
+    attrs: &[(String, String)],
+    remote_image_urls: &[String],
+) -> (Option<String>, Option<String>) {
+    let Some(src) = attr_value(attrs, "src") else {
+        return (None, None);
+    };
+    if src
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"cid:"))
+    {
+        return (normalize_cid(src), None);
+    }
+    if let Some(idx_str) = src.strip_prefix(REMOTE_IMG_PLACEHOLDER_PREFIX)
+        && let Ok(idx) = idx_str.parse::<usize>()
+        && let Some(url) = remote_image_urls.get(idx)
+    {
+        return (None, Some(url.clone()));
+    }
+    (None, None)
+}
+
 fn collect_blocks(
     nodes: &[DomNode],
     node_id: usize,
     style: InlineStyle,
+    remote_image_urls: &[String],
     blocks: &mut Vec<SemanticBlock>,
     inline_buf: &mut Vec<InlineSpan>,
 ) {
@@ -369,7 +410,14 @@ fn collect_blocks(
     match &node.kind {
         DomNodeKind::Document => {
             for &child in &node.children {
-                collect_blocks(nodes, child, style.clone(), blocks, inline_buf);
+                collect_blocks(
+                    nodes,
+                    child,
+                    style.clone(),
+                    remote_image_urls,
+                    blocks,
+                    inline_buf,
+                );
             }
         }
         DomNodeKind::Text(raw) => {
@@ -384,7 +432,14 @@ fn collect_blocks(
                 | "nav" | "aside" | "center" | "figure" | "figcaption" => {
                     flush_inline_paragraph(blocks, inline_buf);
                     for &child in &node.children {
-                        collect_blocks(nodes, child, style.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            style.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                     flush_inline_paragraph(blocks, inline_buf);
                 }
@@ -392,7 +447,14 @@ fn collect_blocks(
                     flush_inline_paragraph(blocks, inline_buf);
                     let mut p_spans = Vec::new();
                     for &child in &node.children {
-                        collect_blocks(nodes, child, style.clone(), blocks, &mut p_spans);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            style.clone(),
+                            remote_image_urls,
+                            blocks,
+                            &mut p_spans,
+                        );
                     }
                     flush_inline_paragraph(blocks, &mut p_spans);
                 }
@@ -401,7 +463,14 @@ fn collect_blocks(
                     let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
                     let mut h_spans = Vec::new();
                     let mut h_images = Vec::new();
-                    collect_inline_only(nodes, node_id, style, &mut h_spans, &mut h_images);
+                    collect_inline_only(
+                        nodes,
+                        node_id,
+                        style,
+                        remote_image_urls,
+                        &mut h_spans,
+                        &mut h_images,
+                    );
                     trim_spans(&mut h_spans);
                     if !h_spans.is_empty() {
                         blocks.push(SemanticBlock::Heading {
@@ -420,6 +489,7 @@ fn collect_blocks(
                             nodes,
                             child,
                             style.clone(),
+                            remote_image_urls,
                             &mut inner_blocks,
                             &mut inner_inline,
                         );
@@ -444,6 +514,7 @@ fn collect_blocks(
                                     nodes,
                                     li_child,
                                     style.clone(),
+                                    remote_image_urls,
                                     &mut item_blocks,
                                     &mut item_inline,
                                 );
@@ -459,6 +530,7 @@ fn collect_blocks(
                                 nodes,
                                 child,
                                 style.clone(),
+                                remote_image_urls,
                                 &mut extra_blocks,
                                 &mut extra_inline,
                             );
@@ -491,7 +563,14 @@ fn collect_blocks(
                     flush_inline_paragraph(blocks, inline_buf);
                     let mut rows = Vec::new();
                     let mut table_images = Vec::new();
-                    collect_table_rows(nodes, node_id, &style, &mut rows, &mut table_images);
+                    collect_table_rows(
+                        nodes,
+                        node_id,
+                        &style,
+                        remote_image_urls,
+                        &mut rows,
+                        &mut table_images,
+                    );
                     if !rows.is_empty() {
                         blocks.push(SemanticBlock::Table { rows });
                     }
@@ -506,19 +585,14 @@ fn collect_blocks(
                 }
                 "img" => {
                     flush_inline_paragraph(blocks, inline_buf);
-                    let cid = attr_value(attrs, "src").and_then(|s| {
-                        if s.as_bytes()
-                            .get(..4)
-                            .is_some_and(|p| p.eq_ignore_ascii_case(b"cid:"))
-                        {
-                            normalize_cid(s)
-                        } else {
-                            None
-                        }
-                    });
+                    let (cid, remote_url) = resolve_img_src(attrs, remote_image_urls);
                     let alt = attr_value(attrs, "alt").unwrap_or("").trim().to_owned();
-                    if cid.is_some() || !alt.is_empty() {
-                        blocks.push(SemanticBlock::Image { cid, alt });
+                    if cid.is_some() || remote_url.is_some() || !alt.is_empty() {
+                        blocks.push(SemanticBlock::Image {
+                            cid,
+                            remote_url,
+                            alt,
+                        });
                     }
                 }
                 "a" => {
@@ -527,47 +601,96 @@ fn collect_blocks(
                         next.link = Some(href.to_owned());
                     }
                     for &child in &node.children {
-                        collect_blocks(nodes, child, next.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            next.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                 }
                 "strong" | "b" => {
                     let mut next = style;
                     next.bold = true;
                     for &child in &node.children {
-                        collect_blocks(nodes, child, next.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            next.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                 }
                 "em" | "i" => {
                     let mut next = style;
                     next.italic = true;
                     for &child in &node.children {
-                        collect_blocks(nodes, child, next.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            next.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                 }
                 "code" | "kbd" | "samp" | "tt" => {
                     let mut next = style;
                     next.code = true;
                     for &child in &node.children {
-                        collect_blocks(nodes, child, next.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            next.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                 }
                 "u" | "ins" => {
                     let mut next = style;
                     next.underline = true;
                     for &child in &node.children {
-                        collect_blocks(nodes, child, next.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            next.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                 }
                 "s" | "del" | "strike" => {
                     let mut next = style;
                     next.strikethrough = true;
                     for &child in &node.children {
-                        collect_blocks(nodes, child, next.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            next.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                 }
                 _ => {
                     for &child in &node.children {
-                        collect_blocks(nodes, child, style.clone(), blocks, inline_buf);
+                        collect_blocks(
+                            nodes,
+                            child,
+                            style.clone(),
+                            remote_image_urls,
+                            blocks,
+                            inline_buf,
+                        );
                     }
                 }
             }
@@ -579,6 +702,7 @@ fn collect_inline_only(
     nodes: &[DomNode],
     node_id: usize,
     style: InlineStyle,
+    remote_image_urls: &[String],
     spans: &mut Vec<InlineSpan>,
     inline_images: &mut Vec<SemanticBlock>,
 ) {
@@ -594,19 +718,14 @@ fn collect_inline_only(
                         continue;
                     }
                     "img" => {
-                        let cid = attr_value(attrs, "src").and_then(|s| {
-                            if s.as_bytes()
-                                .get(..4)
-                                .is_some_and(|p| p.eq_ignore_ascii_case(b"cid:"))
-                            {
-                                normalize_cid(s)
-                            } else {
-                                None
-                            }
-                        });
+                        let (cid, remote_url) = resolve_img_src(attrs, remote_image_urls);
                         let alt = attr_value(attrs, "alt").unwrap_or("").trim().to_owned();
-                        if cid.is_some() {
-                            inline_images.push(SemanticBlock::Image { cid, alt });
+                        if cid.is_some() || remote_url.is_some() {
+                            inline_images.push(SemanticBlock::Image {
+                                cid,
+                                remote_url,
+                                alt,
+                            });
                         } else if !alt.is_empty() {
                             push_inline_text(spans, &alt, &next);
                         }
@@ -641,7 +760,7 @@ fn collect_inline_only(
                     }
                     _ => {}
                 }
-                collect_inline_only(nodes, child, next, spans, inline_images);
+                collect_inline_only(nodes, child, next, remote_image_urls, spans, inline_images);
             }
             _ => {}
         }
@@ -652,6 +771,7 @@ fn collect_table_rows(
     nodes: &[DomNode],
     node_id: usize,
     style: &InlineStyle,
+    remote_image_urls: &[String],
     rows: &mut Vec<Vec<Vec<InlineSpan>>>,
     table_images: &mut Vec<SemanticBlock>,
 ) {
@@ -666,6 +786,7 @@ fn collect_table_rows(
                         nodes,
                         child,
                         caption_style,
+                        remote_image_urls,
                         &mut caption_spans,
                         table_images,
                     );
@@ -687,6 +808,7 @@ fn collect_table_rows(
                                 nodes,
                                 cell_id,
                                 cell_style,
+                                remote_image_urls,
                                 &mut cell_spans,
                                 table_images,
                             );
@@ -699,7 +821,7 @@ fn collect_table_rows(
                     }
                 }
                 "thead" | "tbody" | "tfoot" => {
-                    collect_table_rows(nodes, child, style, rows, table_images);
+                    collect_table_rows(nodes, child, style, remote_image_urls, rows, table_images);
                 }
                 _ => {}
             }

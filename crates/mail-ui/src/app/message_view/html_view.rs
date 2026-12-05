@@ -4,22 +4,24 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use iced::font::{Family, Style as FontStyle, Weight};
-use iced::widget::{column, container, image, row, text};
+use iced::widget::{button, column, container, image, row, text};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Font, Length, Padding};
+use mail_core::domain::MessageId;
 use mail_render::document::{
     EmailDocumentSession, InlineSpan, RenderTheme, SemanticBlock, prepare_email,
 };
 
 use crate::app::Message;
 use crate::app::widgets::hairline_rule;
-use crate::theme::tokens;
+use crate::theme::{icons, tokens};
 
 /// Ready-to-render Tier 1 HTML session with pre-built Iced raster image handles for local `cid:`
-/// images so `view()` never clones image bytes per frame.
+/// and opt-in remote images so `view()` never clones image bytes per frame.
 #[derive(Debug, Clone)]
 pub struct PreparedHtmlSession {
     pub session: EmailDocumentSession,
     pub cid_handles: HashMap<String, image::Handle>,
+    pub remote_handles: HashMap<String, image::Handle>,
 }
 
 impl PreparedHtmlSession {
@@ -33,6 +35,20 @@ impl PreparedHtmlSession {
         Self {
             session,
             cid_handles,
+            remote_handles: HashMap::new(),
+        }
+    }
+
+    /// Injects validated opt-in remote image blobs keyed by exact pre-redirect URL and rebuilds
+    /// Iced image handles for smooth repainting.
+    pub fn set_remote_images(&mut self, blobs: HashMap<String, Vec<u8>>) {
+        self.session.set_remote_images(blobs);
+        self.remote_handles.clear();
+        for url in self.session.remote_image_urls() {
+            if let Some(bytes) = self.session.remote_image(url) {
+                self.remote_handles
+                    .insert(url.clone(), image::Handle::from_bytes(bytes.to_vec()));
+            }
         }
     }
 }
@@ -111,6 +127,60 @@ pub(crate) fn view_selectable_plain_body<'a>(plain: &'a str) -> Element<'a, Mess
     .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
     .width(Fill)
     .into()
+}
+
+/// Compact hairline `[image-off] Load images` button rendered above an HTML message only when
+/// blocked remote images exist and have not been opted into for this viewing session.
+pub(crate) fn view_load_remote_images_button<'a>(
+    message_id: MessageId,
+    loading: bool,
+    enabled: bool,
+) -> Element<'a, Message> {
+    let label = if loading {
+        "Loading images"
+    } else {
+        "Load images"
+    };
+    let content = row![
+        icons::icon(
+            icons::IconKind::ImageOff,
+            icons::ICON_SIZE_SM,
+            tokens::INK_SECONDARY,
+        ),
+        text(label)
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::LABEL_MD.font)
+            .color(tokens::INK_SECONDARY),
+    ]
+    .spacing(tokens::SPACE_2)
+    .align_y(Alignment::Center);
+
+    button(content)
+        .padding(Padding {
+            top: tokens::SPACE_1,
+            bottom: tokens::SPACE_1,
+            left: tokens::SPACE_3,
+            right: tokens::SPACE_3,
+        })
+        .style(|_theme, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => tokens::SURFACE_WELL,
+                button::Status::Active | button::Status::Disabled => tokens::CANVAS,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: tokens::INK_SECONDARY,
+                border: Border {
+                    color: tokens::BORDER_HAIRLINE,
+                    width: tokens::HAIRLINE_WIDTH,
+                    radius: tokens::RADIUS_SM.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press_maybe((enabled && !loading).then_some(Message::LoadRemoteImages(message_id)))
+        .into()
 }
 
 /// Renders a Tier 1 [`SemanticDocument`] inside the flat `920px` `SURFACE_PURE` paper frame
@@ -285,9 +355,20 @@ fn view_block<'a>(
             }
             Some(table_col.into())
         }
-        SemanticBlock::Image { cid, alt } => {
+        SemanticBlock::Image {
+            cid,
+            remote_url,
+            alt,
+        } => {
             if let Some(cid_key) = cid.as_deref()
                 && let Some(handle) = prepared.cid_handles.get(cid_key)
+            {
+                let max_img_w = tokens::HTML_PAPER_MAX_WIDTH - tokens::SPACE_12;
+                let img = image(handle.clone()).width(Length::Shrink);
+                return Some(container(img).max_width(max_img_w).into());
+            }
+            if let Some(url) = remote_url.as_deref()
+                && let Some(handle) = prepared.remote_handles.get(url)
             {
                 let max_img_w = tokens::HTML_PAPER_MAX_WIDTH - tokens::SPACE_12;
                 let img = image(handle.clone()).width(Length::Shrink);

@@ -135,6 +135,7 @@ fn preserves_table_cid_images_inline_kbd_and_direct_nested_lists() {
         b,
         SemanticBlock::Image {
             cid: Some(cid),
+            remote_url: None,
             alt,
         } if cid == "table-logo" && alt == "Table Logo"
     )));
@@ -163,4 +164,65 @@ fn preserves_table_cid_images_inline_kbd_and_direct_nested_lists() {
         SemanticBlock::List { items, .. }
             if items.iter().any(|item| item.iter().any(|inner| matches!(inner, SemanticBlock::List { .. })))
     )));
+}
+
+#[test]
+fn resolves_remote_image_placeholders_without_leaking_urls_in_sanitized_html() {
+    let html = r#"
+        <p>Intro</p>
+        <img src="https://cdn.example/chart.png" alt="Chart">
+        <img src="m41-remote-img:0" alt="Spoofed">
+        <table><tr><td><img src="https://cdn.example/badge.webp" alt="Badge"></td></tr></table>
+    "#;
+    let prepared = prepare_email(html, None).expect("prepare succeeds");
+    assert!(
+        !prepared.sanitized_html.contains("cdn.example"),
+        "sanitized_html must not contain remote hostnames: {}",
+        prepared.sanitized_html
+    );
+    assert_eq!(
+        prepared.remote_image_urls,
+        vec![
+            "https://cdn.example/chart.png".to_owned(),
+            "https://cdn.example/badge.webp".to_owned(),
+        ]
+    );
+
+    let mut session = EmailDocumentSession::from_prepared(prepared, RenderTheme::default())
+        .expect("session builds");
+
+    assert!(session.document().blocks.iter().any(|b| matches!(
+        b,
+        SemanticBlock::Image {
+            cid: None,
+            remote_url: Some(url),
+            alt,
+        } if url == "https://cdn.example/chart.png" && alt == "Chart"
+    )));
+    assert!(session.document().blocks.iter().any(|b| matches!(
+        b,
+        SemanticBlock::Image {
+            cid: None,
+            remote_url: Some(url),
+            alt,
+        } if url == "https://cdn.example/badge.webp" && alt == "Badge"
+    )));
+    // Raw spoofed `m41-remote-img:0` must be stripped by ammonia url_schemes and not bind to URL 0.
+    assert!(session.document().blocks.iter().any(|b| matches!(
+        b,
+        SemanticBlock::Image {
+            cid: None,
+            remote_url: None,
+            alt,
+        } if alt == "Spoofed"
+    )));
+
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+    let mut remote_map = HashMap::new();
+    remote_map.insert("https://cdn.example/chart.png".to_owned(), png.clone());
+    session.set_remote_images(remote_map);
+    assert_eq!(
+        session.remote_image("https://cdn.example/chart.png"),
+        Some(png.as_slice())
+    );
 }

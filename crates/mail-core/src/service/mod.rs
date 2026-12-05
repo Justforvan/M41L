@@ -21,7 +21,8 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::net::{
-    BoxFuture, ConnectionParams, ImapBackend, LettreSmtpBackend, RustlsImapBackend, SmtpBackend,
+    BoxFuture, ConnectionParams, ImapBackend, LettreSmtpBackend, RemoteImageFetcher,
+    RustlsImapBackend, SmtpBackend,
 };
 use crate::presets::preset_for;
 use crate::storage_paths::AppPaths;
@@ -84,6 +85,7 @@ pub struct CoreHandle {
     credentials: Arc<dyn CredentialStore>,
     imap: Arc<dyn ImapBackend>,
     smtp: Arc<dyn SmtpBackend>,
+    remote_image_fetcher: RemoteImageFetcher,
     control_tx: mpsc::UnboundedSender<CoreEvent>,
     control_rx: Mutex<Option<mpsc::UnboundedReceiver<CoreEvent>>>,
     refresh_tx: broadcast::Sender<RefreshSignal>,
@@ -175,6 +177,8 @@ impl CoreHandle {
             sync_supervisor.ensure_worker(acct.account_id.clone()).await;
         }
 
+        let remote_image_fetcher = RemoteImageFetcher::new()?;
+
         Ok(Self {
             paths,
             read_pool,
@@ -187,6 +191,7 @@ impl CoreHandle {
             credentials,
             imap,
             smtp,
+            remote_image_fetcher,
             control_tx,
             control_rx: Mutex::new(Some(control_rx)),
             refresh_tx,

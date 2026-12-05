@@ -300,3 +300,180 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
     rt.block_on(core.shutdown()).expect("shutdown");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, paths, _creds, core) =
+        rt.block_on(boot_test_core("msg-view-3-3", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let acct = dummy_account();
+    let acct_id = acct.account_id.clone();
+    snap.accounts = vec![acct];
+
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+
+    // 1. Plain-text-only thread omits HTML controls and ignores TogglePlainTextMode / OpenInBrowser.
+    let tid_plain = ThreadId::new_v7();
+    let mid_plain = MessageId::new_v7();
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: tid_plain.clone(),
+    });
+    let plain_detail = sample_detail(
+        &acct_id,
+        &tid_plain,
+        &mid_plain,
+        MessageBodyState::Cached,
+        false,
+    );
+    let seq = state.message_view.detail_seq;
+    let _ = state.update(Message::ThreadDetailLoaded(seq, Ok(Some(plain_detail))));
+    assert!(!state.message_view.has_html_messages());
+    assert_eq!(state.update(Message::TogglePlainTextMode).units(), 0);
+    assert!(!state.message_view.plain_text_mode);
+    assert_eq!(state.update(Message::OpenInBrowser).units(), 0);
+    let _ = state.view();
+
+    // 2. HTML thread with blocked remote image: opt-in LoadRemoteImages -> RemoteImagesLoaded.
+    let tid_html = ThreadId::new_v7();
+    let mid_html = MessageId::new_v7();
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: tid_html.clone(),
+    });
+    let html_body = r#"
+        <style>@import url(https://evil.test/x.css); body { color: #222; position: fixed; }</style>
+        <script>alert(1)</script>
+        <p>Hello world</p>
+        <img src="https://cdn.example/chart.png" alt="Chart">
+    "#;
+    let mut html_detail = sample_detail(
+        &acct_id,
+        &tid_html,
+        &mid_html,
+        MessageBodyState::Cached,
+        false,
+    );
+    html_detail.messages[0].body_plain = String::from("Local plain text");
+    html_detail.messages[0].raw_plain = Some(String::from("Local plain text"));
+    html_detail.messages[0].raw_html = Some(html_body.to_owned());
+
+    let seq = state.message_view.detail_seq;
+    let _ = state.update(Message::ThreadDetailLoaded(seq, Ok(Some(html_detail))));
+    assert!(state.message_view.has_html_messages());
+
+    let session = prepare_html_session_blocking(
+        html_body.to_owned(),
+        Some(String::from("Local plain text")),
+        HashMap::new(),
+    )
+    .expect("session prepared");
+    let html_seq = state.message_view.html_seq;
+    let _ = state.update(Message::HtmlSessionPrepared(
+        html_seq,
+        mid_html.clone(),
+        Ok(session),
+    ));
+
+    // Before click: remote images not allowed and not loading.
+    assert!(!state.message_view.allow_remote_images.contains(&mid_html));
+    assert!(!state.message_view.loading_remote_images.contains(&mid_html));
+    let _ = state.view();
+
+    // Click Load images -> spawns fetch task and marks in-flight; duplicate click is a no-op.
+    let load_task = state.update(Message::LoadRemoteImages(mid_html.clone()));
+    assert!(load_task.units() > 0);
+    assert!(state.message_view.loading_remote_images.contains(&mid_html));
+    assert_eq!(
+        state.update(Message::LoadRemoteImages(mid_html.clone())).units(),
+        0
+    );
+
+    // Deliver validated PNG blob keyed by exact pre-redirect URL.
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let mut blobs = HashMap::new();
+    blobs.insert(String::from("https://cdn.example/chart.png"), png_bytes.clone());
+    let remote_seq = state.message_view.remote_images_seq;
+    let _ = state.update(Message::RemoteImagesLoaded(
+        remote_seq,
+        mid_html.clone(),
+        Ok(blobs),
+    ));
+    assert!(state.message_view.allow_remote_images.contains(&mid_html));
+    assert!(!state.message_view.loading_remote_images.contains(&mid_html));
+    if let Some(MessageHtmlState::Ready(prepared)) = state.message_view.html_states.get(&mid_html) {
+        assert_eq!(
+            prepared.session.remote_image("https://cdn.example/chart.png"),
+            Some(png_bytes.as_slice())
+        );
+        assert!(prepared.remote_handles.contains_key("https://cdn.example/chart.png"));
+    } else {
+        panic!("expected Ready HTML state");
+    }
+    let _ = state.view();
+
+    // 3. Plain-Text toggle switches cleanly with zero network tasks.
+    assert_eq!(state.update(Message::TogglePlainTextMode).units(), 0);
+    assert!(state.message_view.plain_text_mode);
+    let _ = state.view();
+    assert_eq!(state.update(Message::TogglePlainTextMode).units(), 0);
+    assert!(!state.message_view.plain_text_mode);
+
+    // 4. 1-click Open Original in Browser exports CSP-hardened tmp HTML snapshot and shows notice.
+    let open_task = state.update(Message::OpenInBrowser);
+    assert!(open_task.units() > 0);
+    let exported_path = rt
+        .block_on(core.export_browser_fallback_html(&acct_id, &mid_html, html_body.to_owned()))
+        .expect("export browser fallback html");
+    assert_eq!(exported_path.parent(), Some(paths.tmp_dir().as_path()));
+    let exported_html = std::fs::read_to_string(&exported_path).expect("read exported html");
+    assert!(exported_html.contains("no-referrer"));
+    assert!(exported_html.contains(mail_render::sanitize::BROWSER_FALLBACK_CSP));
+    assert!(!exported_html.to_ascii_lowercase().contains("<script"));
+    assert!(!exported_html.to_ascii_lowercase().contains("@import"));
+
+    let fb_seq = state.message_view.browser_fallback_seq;
+    let _ = state.update(Message::BrowserFallbackExported(
+        fb_seq,
+        Ok(exported_path.clone()),
+    ));
+    assert_eq!(
+        state.message_view.browser_fallback_notice.as_deref(),
+        Some("Opened in browser · Scripts removed; browser may load images.")
+    );
+    assert_eq!(
+        state.opened_external_urls.last().map(String::as_str),
+        Some(exported_path.to_string_lossy().as_ref())
+    );
+    let _ = state.view();
+
+    let _ = state.update(Message::DismissBrowserFallbackNotice);
+    assert!(state.message_view.browser_fallback_notice.is_none());
+
+    // Simulate OS opener failure: must NOT show success notice and must set error_banner.
+    state.fail_next_local_open = true;
+    let _ = state.update(Message::BrowserFallbackExported(
+        fb_seq,
+        Ok(exported_path.clone()),
+    ));
+    assert!(state.message_view.browser_fallback_notice.is_none());
+    assert_eq!(
+        state.error_banner.as_deref(),
+        Some("Unable to open browser.")
+    );
+    state.error_banner = None;
+
+    // 5. Exiting thread clears ephemeral allow_remote_images, plain_text_mode, and notice.
+    let _ = state.update(Message::BackFromMessageView);
+    assert!(state.message_view.allow_remote_images.is_empty());
+    assert!(state.message_view.loading_remote_images.is_empty());
+    assert!(!state.message_view.plain_text_mode);
+    assert!(state.message_view.browser_fallback_notice.is_none());
+
+    rt.block_on(core.shutdown()).expect("shutdown");
+    let _ = std::fs::remove_dir_all(root);
+}
