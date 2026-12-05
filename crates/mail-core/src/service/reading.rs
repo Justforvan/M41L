@@ -180,6 +180,14 @@ impl CoreHandle {
         .ok_or(CoreError::Validation("Message not found"))?;
 
         if initial_target.body_state == MessageBodyState::Cached {
+            let aid = account_id.clone();
+            let mid = message_id.clone();
+            let attachments = self
+                .read_pool
+                .read("fetch_body_attachments", move |conn| {
+                    crate::store::load_non_inline_attachments_sync(conn, &aid, &mid)
+                })
+                .await?;
             let body_plain = crate::store::resolve_display_body_plain(
                 initial_target.raw_plain.as_deref(),
                 initial_target.raw_html.as_deref(),
@@ -192,6 +200,7 @@ impl CoreHandle {
                 raw_html: initial_target.raw_html,
                 snippet: initial_target.snippet,
                 has_attachments: initial_target.has_attachments,
+                attachments,
             });
         }
 
@@ -222,6 +231,14 @@ impl CoreHandle {
         .ok_or(CoreError::Validation("Message not found"))?;
 
         if target.body_state == MessageBodyState::Cached {
+            let aid = account_id.clone();
+            let mid = message_id.clone();
+            let attachments = self
+                .read_pool
+                .read("fetch_body_attachments", move |conn| {
+                    crate::store::load_non_inline_attachments_sync(conn, &aid, &mid)
+                })
+                .await?;
             let body_plain = crate::store::resolve_display_body_plain(
                 target.raw_plain.as_deref(),
                 target.raw_html.as_deref(),
@@ -234,6 +251,7 @@ impl CoreHandle {
                 raw_html: target.raw_html,
                 snippet: target.snippet,
                 has_attachments: target.has_attachments,
+                attachments,
             });
         }
 

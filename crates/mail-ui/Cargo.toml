@@ -16,6 +16,7 @@ iced_selection = { workspace = true }
 mail-core = { path = "../mail-core" }
 mail-render = { path = "../mail-render" }
 open = { workspace = true }
+rfd = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
 thiserror = { workspace = true }

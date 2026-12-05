@@ -164,6 +164,149 @@ impl AppPaths {
         Ok(path)
     }
 
+    /// Returns `tmp/open/` where safe attachments are staged before OS default-handler launch.
+    pub fn tmp_open_dir(&self) -> PathBuf {
+        self.tmp_dir().join("open")
+    }
+
+    /// Writes Windows Mark-of-the-Web (`:Zone.Identifier` NTFS Alternate Data Stream) with
+    /// `ZoneId=3` (Internet Zone) using `OsString` concatenation so arbitrary paths never lose data.
+    pub fn write_motw_zone_identifier(path: &Path) -> std::io::Result<()> {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let ads_path = PathBuf::from(ads);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&ads_path)?;
+        file.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// Exports a safe attachment into junction-checked `tmp/open/<uuidv4>/<sanitized_name>`
+    /// with **fail-closed** Mark-of-the-Web (`:Zone.Identifier`). If ADS write fails, the staged
+    /// file and UUIDv4 directory are removed immediately and an error is returned.
+    pub fn export_tmp_open_attachment(
+        &self,
+        sanitized_name: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, CoreError> {
+        self.export_tmp_open_attachment_with_motw(
+            sanitized_name,
+            bytes,
+            Self::write_motw_zone_identifier,
+        )
+    }
+
+    pub(crate) fn export_tmp_open_attachment_with_motw<F>(
+        &self,
+        sanitized_name: &str,
+        bytes: &[u8],
+        write_motw: F,
+    ) -> Result<PathBuf, CoreError>
+    where
+        F: FnOnce(&Path) -> std::io::Result<()>,
+    {
+        if sanitized_name.is_empty()
+            || sanitized_name == "."
+            || sanitized_name.ends_with(['.', ' '])
+            || sanitized_name.contains(['/', '\\', ':', '\0'])
+            || sanitized_name.contains("..")
+            || sanitized_name.chars().any(char::is_control)
+            || mail_render::attachments::sanitize_attachment_filename(sanitized_name)
+                != sanitized_name
+        {
+            return Err(CoreError::PathRejected {
+                op: "export_tmp_open_attachment",
+                reason: "invalid_attachment_filename",
+            });
+        }
+
+        let tmp = self.tmp_dir();
+        let tmp_open = self.tmp_open_dir();
+        for dir in [self.root.as_path(), tmp.as_path(), tmp_open.as_path()] {
+            if check_non_reparse_dir(dir, "export_tmp_open_attachment")?.is_none() {
+                ensure_protected_dir(dir)?;
+            }
+        }
+
+        let session_dir = tmp_open.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&session_dir)
+            .map_err(|err| CoreError::from_io("export_tmp_open_attachment_mkdir", &err))?;
+        if let Err(err) = check_non_reparse_dir(&session_dir, "export_tmp_open_attachment") {
+            let _ = fs::remove_dir(&session_dir);
+            return Err(err);
+        }
+
+        let file_path = session_dir.join(sanitized_name);
+        let write_outcome = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&file_path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_outcome {
+            let _ = fs::remove_file(&file_path);
+            let _ = fs::remove_dir(&session_dir);
+            return Err(CoreError::from_io("export_tmp_open_attachment", &err));
+        }
+
+        if let Err(err) = write_motw(&file_path) {
+            let _ = fs::remove_file(&file_path);
+            let _ = fs::remove_dir(&session_dir);
+            return Err(CoreError::from_io("export_tmp_open_attachment_motw", &err));
+        }
+
+        Ok(file_path)
+    }
+
+    /// Saves attachment bytes to a user-selected destination path and writes Mark-of-the-Web
+    /// (`:Zone.Identifier`) **best-effort** (logging a strictly redacted warning without filename
+    /// or path if ADS write fails on non-NTFS volumes).
+    pub fn save_attachment_to_path(dest: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+        Self::save_attachment_to_path_with_motw(dest, bytes, Self::write_motw_zone_identifier)
+    }
+
+    pub(crate) fn save_attachment_to_path_with_motw<F>(
+        dest: &Path,
+        bytes: &[u8],
+        write_motw: F,
+    ) -> Result<(), CoreError>
+    where
+        F: FnOnce(&Path) -> std::io::Result<()>,
+    {
+        let write_outcome = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dest)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_outcome {
+            return Err(CoreError::from_io("save_attachment_to_path", &err));
+        }
+
+        if write_motw(dest).is_err() {
+            tracing::warn!(target: "mail_core::storage", "motw_ads_write_skipped");
+        }
+
+        Ok(())
+    }
+
     /// Returns the canonical path for an inline or cached blob:
     /// `blobs/<account_id>/<message_id>/<blob_uuid>.bin`.
     pub fn blob_path(

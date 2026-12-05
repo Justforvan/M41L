@@ -643,6 +643,40 @@ impl MessageBodyState {
     }
 }
 
+/// Local caching state of an attachment blob projected for `MessageView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttachmentBlobState {
+    RemoteOnly,
+    Cached,
+}
+
+impl AttachmentBlobState {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::RemoteOnly => "RemoteOnly",
+            Self::Cached => "Cached",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "RemoteOnly" => Ok(Self::RemoteOnly),
+            "Cached" => Ok(Self::Cached),
+            _ => Err("unknown blob_state"),
+        }
+    }
+}
+
+/// Non-inline attachment metadata projected for the focused thread reading view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentSummary {
+    pub attachment_id: AttachmentId,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub blob_state: AttachmentBlobState,
+}
+
 /// One chronological message projected for the focused thread reading view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMessageDetail {
@@ -665,6 +699,7 @@ pub struct ThreadMessageDetail {
     pub body_plain: String,
     pub raw_plain: Option<String>,
     pub raw_html: Option<String>,
+    pub attachments: Vec<AttachmentSummary>,
 }
 
 /// Chronological conversation projection loaded strictly on `ReadPool`.
@@ -690,4 +725,5 @@ pub struct FetchedBodyDetail {
     pub raw_html: Option<String>,
     pub snippet: String,
     pub has_attachments: bool,
+    pub attachments: Vec<AttachmentSummary>,
 }

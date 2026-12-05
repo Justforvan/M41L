@@ -96,6 +96,14 @@ pub enum CoreError {
     #[error("Offline · Reconnect to load")]
     BodyUnavailableOffline,
 
+    /// On-demand attachment could not be downloaded while offline or unreachable.
+    #[error("Offline · Reconnect to download")]
+    AttachmentUnavailableOffline,
+
+    /// Attachment extension is not on the safe-open allowlist and must be saved only.
+    #[error("Attachment type is save-only and cannot be opened directly")]
+    AttachmentOpenBlocked,
+
     /// Input or structural validation failure.
     #[error("{0}")]
     Validation(&'static str),

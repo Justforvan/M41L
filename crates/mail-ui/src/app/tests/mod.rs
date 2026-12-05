@@ -2,6 +2,7 @@
 
 mod mailbox_list;
 mod message_view;
+mod message_view_attachments;
 mod message_view_html;
 mod modal;
 mod modal_trash;

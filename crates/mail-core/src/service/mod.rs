@@ -1,6 +1,7 @@
 //! Asynchronous `CoreHandle` coordinating UI requests, lossless control events, and coalesced refreshes.
 
 mod accounts;
+mod attachments;
 mod guards;
 mod reading;
 #[cfg(test)]

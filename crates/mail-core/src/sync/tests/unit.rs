@@ -378,3 +378,62 @@ fn html_snippet_stripper_handles_multibyte_utf8_after_lt_and_amp() {
     );
 }
 
+#[test]
+fn extract_attachment_bytes_by_section_covers_nested_multipart_rfc822_and_metadata_fallback() {
+    use super::super::ingest::extract_attachment_bytes_by_section;
+
+    let raw_nested = concat!(
+        "From: alice@example.com\r\n",
+        "To: bob@example.com\r\n",
+        "Subject: Nested MIME\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"outer\"\r\n",
+        "\r\n",
+        "--outer\r\n",
+        "Content-Type: multipart/related; boundary=\"inner\"\r\n",
+        "\r\n",
+        "--inner\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Hello\r\n",
+        "--inner\r\n",
+        "Content-Type: application/pdf; name=\"nested.pdf\"\r\n",
+        "Content-Disposition: attachment; filename=\"nested.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "aGVsbG8gcGRmIQ==\r\n",
+        "--inner--\r\n",
+        "--outer\r\n",
+        "Content-Type: message/rfc822; name=\"forwarded.eml\"\r\n",
+        "Content-Disposition: attachment; filename=\"forwarded.eml\"\r\n",
+        "\r\n",
+        "From: orig@example.com\r\n",
+        "Subject: Original\r\n",
+        "\r\n",
+        "Forwarded body.\r\n",
+        "--outer--\r\n"
+    )
+    .as_bytes();
+
+    // 1. Nested multipart dotted section "1.2".
+    let nested_bytes =
+        extract_attachment_bytes_by_section(raw_nested, "1.2", "nested.pdf", "application/pdf")
+            .expect("nested section 1.2");
+    assert_eq!(nested_bytes, b"hello pdf!");
+
+    // 2. Embedded `message/rfc822` (`PartKind::Message`) at section "2".
+    let rfc822_bytes =
+        extract_attachment_bytes_by_section(raw_nested, "2", "forwarded.eml", "message/rfc822")
+            .expect("message/rfc822 section 2");
+    assert!(
+        String::from_utf8_lossy(&rfc822_bytes).contains("Forwarded body."),
+        "expected raw forwarded rfc822 bytes"
+    );
+
+    // 3. Empty `imap_section` falls back to `(expected_filename, expected_mime)` match.
+    let fallback_bytes =
+        extract_attachment_bytes_by_section(raw_nested, "", "nested.pdf", "application/pdf")
+            .expect("empty section metadata fallback");
+    assert_eq!(fallback_bytes, b"hello pdf!");
+}
+

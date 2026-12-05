@@ -1,5 +1,6 @@
 //! Focused single-canvas thread reading view state and MVU handlers.
 
+mod attachments;
 mod html_view;
 mod view;
 
@@ -10,13 +11,14 @@ use std::sync::Arc;
 use iced::Task;
 use iced::widget::{Id, operation, scrollable};
 use mail_core::domain::{
-    AccountId, FetchedBodyDetail, MessageBodyState, MessageId, StandardFolder, ThreadDetail,
-    ThreadId, ThreadTriageAction, TriageOutcome,
+    AccountId, AttachmentId, FetchedBodyDetail, MessageBodyState, MessageId, StandardFolder,
+    ThreadDetail, ThreadId, ThreadTriageAction, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_render::document::EmailDocumentSession;
 use mail_render::links::{ValidatedLink, validate_hyperlink};
 
+pub use self::attachments::{AttachmentActionError, AttachmentActionState};
 pub use self::html_view::{MessageHtmlState, PreparedHtmlSession};
 #[cfg(test)]
 pub(in crate::app) use self::html_view::{
@@ -64,6 +66,8 @@ pub struct MessageViewState {
     pub plain_text_mode: bool,
     pub browser_fallback_seq: u64,
     pub browser_fallback_notice: Option<String>,
+    pub attachment_seq: u64,
+    pub attachment_states: HashMap<AttachmentId, AttachmentActionState>,
     pub in_flight_triage: usize,
     pub scrollable_id: Id,
 }
@@ -89,6 +93,8 @@ impl MessageViewState {
             plain_text_mode: false,
             browser_fallback_seq: 0,
             browser_fallback_notice: None,
+            attachment_seq: 0,
+            attachment_states: HashMap::new(),
             in_flight_triage: 0,
             scrollable_id: Id::unique(),
         }
@@ -112,6 +118,8 @@ impl MessageViewState {
         self.plain_text_mode = false;
         self.browser_fallback_seq = self.browser_fallback_seq.wrapping_add(1);
         self.browser_fallback_notice = None;
+        self.attachment_seq = self.attachment_seq.wrapping_add(1);
+        self.attachment_states.clear();
     }
 
     /// Returns `true` when the currently loaded thread contains at least one HTML message.
@@ -172,6 +180,8 @@ impl AppState {
         self.message_view.browser_fallback_seq =
             self.message_view.browser_fallback_seq.wrapping_add(1);
         self.message_view.browser_fallback_notice = None;
+        self.message_view.attachment_seq = self.message_view.attachment_seq.wrapping_add(1);
+        self.message_view.attachment_states.clear();
 
         let mut tasks = Vec::with_capacity(2);
         let row_is_unread = self
@@ -409,6 +419,7 @@ impl AppState {
                     msg.raw_html = fetched.raw_html;
                     msg.snippet = fetched.snippet;
                     msg.has_attachments = fetched.has_attachments;
+                    msg.attachments = fetched.attachments;
                     if let Some(raw_html) =
                         msg.raw_html.as_deref().filter(|h| !h.trim().is_empty())
                     {

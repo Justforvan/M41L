@@ -73,6 +73,7 @@ pub(super) fn sample_detail(
             raw_plain: (body_state == MessageBodyState::Cached)
                 .then(|| String::from("Full plain text body.")),
             raw_html: None,
+            attachments: Vec::new(),
         }],
     }
 }
@@ -330,6 +331,7 @@ fn thread_merged_while_reading_remaps_and_headers_only_offline_retry_flow() {
             raw_html: None,
             snippet: String::from("Loaded >90d body"),
             has_attachments: false,
+            attachments: Vec::new(),
         }),
     ));
     assert!(!state.message_view.body_statuses.contains_key(&mid));
@@ -508,6 +510,7 @@ fn message_view_triage_completion_open_unread_branches_non_disposal_scope_and_fe
         body_plain: String::from("Inline sent reply"),
         raw_plain: Some(String::from("Inline sent reply")),
         raw_html: None,
+        attachments: Vec::new(),
     });
     two_msg_detail.is_starred = true;
 

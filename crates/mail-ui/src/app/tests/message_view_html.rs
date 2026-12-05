@@ -83,6 +83,7 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
         body_plain: String::new(),
         raw_plain: None,
         raw_html: None,
+        attachments: Vec::new(),
     });
 
     let seq = state.message_view.detail_seq;
@@ -215,6 +216,7 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
             body_plain: String::new(),
             raw_plain: None,
             raw_html: None,
+            attachments: Vec::new(),
         });
     }
     let fetch_seq = state.message_view.body_fetch_seq;
@@ -229,6 +231,7 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
             raw_html: Some(String::from("<p>Fetched <b>HTML</b></p>")),
             snippet: String::from("Fetched plain"),
             has_attachments: false,
+            attachments: Vec::new(),
         }),
     ));
     assert!(body_fetched_task.units() > 0);
@@ -249,6 +252,7 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
             raw_html: Some(String::from("<p>Fetched <b>HTML</b></p>")),
             snippet: String::from("Fetched plain"),
             has_attachments: false,
+            attachments: Vec::new(),
         }),
     ));
     assert_eq!(dup_task.units(), 0);

@@ -21,9 +21,9 @@ use iced::{Background, Element, Fill, Size, Task, Theme, window};
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
-    FetchedBodyDetail, FolderCounts, MailboxScope, MessageId, ProviderKind, SenderIdentityId,
-    StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId, ThreadListPage,
-    ThreadTriageAction, TlsMode, TriageOutcome,
+    AttachmentId, FetchedBodyDetail, FolderCounts, MailboxScope, MessageId, ProviderKind,
+    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId,
+    ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -33,7 +33,7 @@ use mail_render::links::MailtoTarget;
 #[cfg(test)]
 use self::events::{CoreSubKey, core_event_stream};
 use self::mailbox_list::MailboxListState;
-use self::message_view::{BodyFetchError, MessageViewState};
+use self::message_view::{AttachmentActionError, BodyFetchError, MessageViewState};
 use self::modal::{ConfirmationModal, FocusTarget};
 use self::preferences::{AccountRowStatus, IdentityDraft};
 use self::sign_in::SignInForm;
@@ -199,6 +199,26 @@ pub enum Message {
     OpenInBrowser,
     BrowserFallbackExported(u64, Result<PathBuf, String>),
     DismissBrowserFallbackNotice,
+    OpenAttachment {
+        account_id: AccountId,
+        message_id: MessageId,
+        attachment_id: AttachmentId,
+    },
+    AttachmentOpened(u64, AttachmentId, Result<PathBuf, AttachmentActionError>),
+    SaveAttachmentRequested {
+        account_id: AccountId,
+        message_id: MessageId,
+        attachment_id: AttachmentId,
+        sanitized_name: String,
+    },
+    SaveAttachmentDestinationChosen {
+        seq: u64,
+        account_id: AccountId,
+        message_id: MessageId,
+        attachment_id: AttachmentId,
+        destination: Option<PathBuf>,
+    },
+    AttachmentSaved(u64, AttachmentId, Result<(), AttachmentActionError>),
 }
 
 impl AppState {
@@ -624,6 +644,41 @@ impl AppState {
                 self.handle_browser_fallback_exported(seq, result)
             }
             Message::DismissBrowserFallbackNotice => self.handle_dismiss_browser_fallback_notice(),
+            Message::OpenAttachment {
+                account_id,
+                message_id,
+                attachment_id,
+            } => self.handle_open_attachment(account_id, message_id, attachment_id),
+            Message::AttachmentOpened(seq, attachment_id, result) => {
+                self.handle_attachment_opened(seq, attachment_id, result)
+            }
+            Message::SaveAttachmentRequested {
+                account_id,
+                message_id,
+                attachment_id,
+                sanitized_name,
+            } => self.handle_save_attachment_requested(
+                account_id,
+                message_id,
+                attachment_id,
+                sanitized_name,
+            ),
+            Message::SaveAttachmentDestinationChosen {
+                seq,
+                account_id,
+                message_id,
+                attachment_id,
+                destination,
+            } => self.handle_save_attachment_destination_chosen(
+                seq,
+                account_id,
+                message_id,
+                attachment_id,
+                destination,
+            ),
+            Message::AttachmentSaved(seq, attachment_id, result) => {
+                self.handle_attachment_saved(seq, attachment_id, result)
+            }
         }
     }
 

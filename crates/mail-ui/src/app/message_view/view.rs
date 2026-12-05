@@ -395,10 +395,17 @@ impl AppState {
             },
         };
 
-        column![header_row, body_el]
+        let mut entry = column![header_row, body_el]
             .spacing(tokens::SPACE_4)
-            .width(Fill)
-            .into()
+            .width(Fill);
+        if !msg.attachments.is_empty() {
+            entry = entry.push(self.view_message_attachments(
+                msg,
+                interactions_enabled,
+                button_size,
+            ));
+        }
+        entry.into()
     }
 }
 

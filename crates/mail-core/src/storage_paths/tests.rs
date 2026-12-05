@@ -893,3 +893,139 @@ fn write_tmp_html_snapshot_writes_uuid_html_and_rejects_junction() {
     let _ = std::fs::remove_dir(paths.tmp_dir());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn export_tmp_open_attachment_writes_motw_cleans_up_fail_closed_and_rejects_junction() {
+    let root = unique_temp_dir("tmp-open-motw");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let payload = b"%PDF-1.7 test attachment bytes";
+    for bad_name in ["", ".", "report.pdf.", "report.pdf ", "CON", "NUL.txt"] {
+        let err = paths
+            .export_tmp_open_attachment(bad_name, payload)
+            .expect_err("unsanitized/reserved attachment name must be rejected");
+        assert!(
+            matches!(
+                err,
+                CoreError::PathRejected {
+                    op: "export_tmp_open_attachment",
+                    reason: "invalid_attachment_filename"
+                }
+            ),
+            "expected PathRejected for {bad_name:?}, got {err:?}"
+        );
+    }
+
+    let staged = paths
+        .export_tmp_open_attachment("report.pdf", payload)
+        .expect("export safe attachment");
+    assert_eq!(
+        staged.file_name().and_then(|n| n.to_str()),
+        Some("report.pdf")
+    );
+    let session_dir = staged.parent().expect("uuidv4 parent dir");
+    assert_eq!(session_dir.parent(), Some(paths.tmp_open_dir().as_path()));
+    let dir_name = session_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("uuidv4 dir name");
+    assert!(
+        uuid::Uuid::parse_str(dir_name).is_ok(),
+        "staging dir must be UUIDv4, got {dir_name}"
+    );
+    assert_eq!(std::fs::read(&staged).expect("read staged"), payload);
+
+    // Verify NTFS Mark-of-the-Web Alternate Data Stream `:Zone.Identifier`.
+    let mut ads = staged.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let ads_content = std::fs::read_to_string(std::path::PathBuf::from(ads))
+        .expect("read :Zone.Identifier ADS");
+    assert_eq!(ads_content, "[ZoneTransfer]\r\nZoneId=3\r\n");
+
+    // Simulate ADS write failure -> fail-closed: error returned, staged file & UUIDv4 dir removed.
+    let before_entries: usize = std::fs::read_dir(paths.tmp_open_dir())
+        .expect("read tmp/open")
+        .count();
+    let fail_err = paths
+        .export_tmp_open_attachment_with_motw("fail.pdf", payload, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "simulated non-NTFS volume",
+            ))
+        })
+        .expect_err("ADS failure must fail closed");
+    assert!(matches!(
+        fail_err,
+        CoreError::Io {
+            op: "export_tmp_open_attachment_motw",
+            ..
+        }
+    ));
+    let after_entries: usize = std::fs::read_dir(paths.tmp_open_dir())
+        .expect("read tmp/open after failure")
+        .count();
+    assert_eq!(
+        before_entries, after_entries,
+        "fail-closed ADS failure must delete staged file and UUIDv4 directory"
+    );
+
+    // Replace `tmp/open/` with an NTFS junction -> must reject with PathRejected.
+    std::fs::remove_dir_all(paths.tmp_open_dir()).expect("remove real tmp/open");
+    let external = root.join("external-open");
+    std::fs::create_dir_all(&external).expect("create external");
+    create_junction(&paths.tmp_open_dir(), &external);
+
+    let junc_err = paths
+        .export_tmp_open_attachment("report.pdf", payload)
+        .expect_err("junction tmp/open must be rejected");
+    assert!(matches!(
+        junc_err,
+        CoreError::PathRejected {
+            op: "export_tmp_open_attachment",
+            reason: "reparse_point"
+        }
+    ));
+    assert!(
+        std::fs::read_dir(&external)
+            .expect("read external")
+            .next()
+            .is_none(),
+        "external target behind junction must remain untouched"
+    );
+
+    let _ = std::fs::remove_dir(paths.tmp_open_dir());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_attachment_to_path_writes_motw_and_succeeds_best_effort_on_ads_error() {
+    let root = unique_temp_dir("save-att-motw");
+    std::fs::create_dir_all(&root).expect("create root");
+
+    let dest_ntfs = root.join("setup.exe");
+    AppPaths::save_attachment_to_path(&dest_ntfs, b"MZ-test-binary").expect("save ntfs");
+    assert_eq!(
+        std::fs::read(&dest_ntfs).expect("read saved"),
+        b"MZ-test-binary"
+    );
+    let mut ads = dest_ntfs.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    assert_eq!(
+        std::fs::read_to_string(std::path::PathBuf::from(ads)).expect("read ads"),
+        "[ZoneTransfer]\r\nZoneId=3\r\n"
+    );
+
+    // Best-effort: succeeds even if ADS write fails (e.g. FAT32/exFAT).
+    let dest_fat = root.join("archive.zip");
+    AppPaths::save_attachment_to_path_with_motw(&dest_fat, b"PK-zip", |_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "non-NTFS volume",
+        ))
+    })
+    .expect("save must succeed best-effort when MotW ADS fails");
+    assert_eq!(std::fs::read(&dest_fat).expect("read fat"), b"PK-zip");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

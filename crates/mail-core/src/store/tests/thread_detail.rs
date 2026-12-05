@@ -444,14 +444,29 @@ async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_sv
         .write_blob_atomic(&acct_id, &mid, &svg_blob_uuid, &svg_bytes)
         .expect("write svg blob");
 
+    let inline_png_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000001")
+        .expect("uuid");
+    let inline_svg_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000002")
+        .expect("uuid");
+    let non_inline_pdf_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000003")
+        .expect("uuid");
+    let remote_inline_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000004")
+        .expect("uuid");
+
     {
         let acct = acct_id.clone();
         let tid_c = tid.clone();
         let mid_c = mid.clone();
-        let png_uuid = png_blob_uuid.clone();
-        let svg_uuid = svg_blob_uuid.clone();
+        let png_u = png_blob_uuid.clone();
+        let svg_u = svg_blob_uuid.clone();
+        let a1 = inline_png_att_id.clone();
+        let a2 = inline_svg_att_id.clone();
+        let a3 = non_inline_pdf_att_id.clone();
+        let a4 = remote_inline_att_id.clone();
         store
             .write_immediate("seed_inline_cids", move |conn| {
+                let png_uuid = png_u;
+                let svg_uuid = svg_u;
                 insert_test_account(conn, acct.as_str())?;
                 conn.execute(
                     "INSERT INTO threads (
@@ -480,36 +495,36 @@ async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_sv
                     "INSERT INTO attachments (
                         attachment_id, account_id, message_id, content_id, filename,
                         mime_type, size_bytes, is_inline, blob_uuid, blob_state
-                     ) VALUES ('att-1', ?1, ?2, '<Logo@Example.COM>', 'logo.png',
-                               'image/png', 12, 1, ?3, 'Cached')",
-                    params![acct.as_str(), mid_c.as_str(), png_uuid],
+                     ) VALUES (?1, ?2, ?3, '<Logo@Example.COM>', 'logo.png',
+                               'image/png', 12, 1, ?4, 'Cached')",
+                    params![a1.as_str(), acct.as_str(), mid_c.as_str(), png_uuid],
                 )?;
                 // Cached inline SVG (should be rejected by raster check)
                 conn.execute(
                     "INSERT INTO attachments (
                         attachment_id, account_id, message_id, content_id, filename,
                         mime_type, size_bytes, is_inline, blob_uuid, blob_state
-                     ) VALUES ('att-2', ?1, ?2, '<Evil@Example.COM>', 'evil.svg',
-                               'image/svg+xml', 64, 1, ?3, 'Cached')",
-                    params![acct.as_str(), mid_c.as_str(), svg_uuid],
+                     ) VALUES (?1, ?2, ?3, '<Evil@Example.COM>', 'evil.svg',
+                               'image/svg+xml', 64, 1, ?4, 'Cached')",
+                    params![a2.as_str(), acct.as_str(), mid_c.as_str(), svg_uuid],
                 )?;
-                // Non-inline attachment (must be excluded by query)
+                // Non-inline attachment (must be excluded by inline query, included by thread detail)
                 conn.execute(
                     "INSERT INTO attachments (
                         attachment_id, account_id, message_id, content_id, filename,
                         mime_type, size_bytes, is_inline, blob_uuid, blob_state
-                     ) VALUES ('att-3', ?1, ?2, '<Doc@Example.COM>', 'doc.pdf',
+                     ) VALUES (?1, ?2, ?3, '<Doc@Example.COM>', 'doc.pdf',
                                'application/pdf', 100, 0, NULL, 'RemoteOnly')",
-                    params![acct.as_str(), mid_c.as_str()],
+                    params![a3.as_str(), acct.as_str(), mid_c.as_str()],
                 )?;
-                // RemoteOnly inline attachment (must be excluded by query)
+                // RemoteOnly inline attachment (must be excluded by both queries)
                 conn.execute(
                     "INSERT INTO attachments (
                         attachment_id, account_id, message_id, content_id, filename,
                         mime_type, size_bytes, is_inline, blob_uuid, blob_state
-                     ) VALUES ('att-4', ?1, ?2, '<Remote@Example.COM>', 'remote.png',
+                     ) VALUES (?1, ?2, ?3, '<Remote@Example.COM>', 'remote.png',
                                'image/png', 100, 1, NULL, 'RemoteOnly')",
-                    params![acct.as_str(), mid_c.as_str()],
+                    params![a4.as_str(), acct.as_str(), mid_c.as_str()],
                 )?;
                 Ok(())
             })
@@ -550,6 +565,53 @@ async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_sv
         .expect("svg bytes present");
     assert!(mail_render::document::is_safe_raster_image(&png_bytes));
     assert!(!mail_render::document::is_safe_raster_image(&svg_read));
+
+    // `load_thread_detail_sync` includes ONLY non-inline (`is_inline = 0`) attachments.
+    let tid_q = tid.clone();
+    let detail = store
+        .read_pool()
+        .read("load_thread_detail_non_inline", move |conn| {
+            load_thread_detail_sync(conn, &tid_q, StandardFolder::Inbox)
+        })
+        .await
+        .expect("query thread detail")
+        .expect("thread exists");
+    assert_eq!(detail.messages[0].attachments.len(), 1);
+    assert_eq!(detail.messages[0].attachments[0].attachment_id, non_inline_pdf_att_id);
+    assert_eq!(detail.messages[0].attachments[0].filename, "doc.pdf");
+
+    // `load_attachment_fetch_target_sync` excludes inline CID rows and returns non-inline rows.
+    let aid_q1 = acct_id.clone();
+    let mid_q1 = mid.clone();
+    let inline_att_q = inline_png_att_id.clone();
+    let inline_target = store
+        .read_pool()
+        .read("load_inline_att_target", move |conn| {
+            crate::store::load_attachment_fetch_target_sync(conn, &aid_q1, &mid_q1, &inline_att_q)
+        })
+        .await
+        .expect("query inline target");
+    assert!(inline_target.is_none());
+
+    let aid_q2 = acct_id.clone();
+    let mid_q2 = mid.clone();
+    let non_inline_att_q = non_inline_pdf_att_id.clone();
+    let non_inline_target = store
+        .read_pool()
+        .read("load_non_inline_att_target", move |conn| {
+            crate::store::load_attachment_fetch_target_sync(
+                conn,
+                &aid_q2,
+                &mid_q2,
+                &non_inline_att_q,
+            )
+        })
+        .await
+        .expect("query non-inline target");
+    assert_eq!(
+        non_inline_target.map(|t| t.filename),
+        Some(String::from("doc.pdf"))
+    );
 
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(root);

@@ -477,3 +477,93 @@ fn build_attachment_record(
         inline_bytes: None,
     })
 }
+
+/// Extracts decoded attachment bytes from a raw RFC 822 message by RFC 3501 dotted section path
+/// (using the same bounded MIME traversal as `extract_attachments_bounded`), with fallback to
+/// matching `(expected_filename, expected_mime)` if `imap_section` is empty or unavailable.
+pub fn extract_attachment_bytes_by_section(
+    raw_rfc822: &[u8],
+    imap_section: &str,
+    expected_filename: &str,
+    expected_mime: &str,
+) -> Option<Vec<u8>> {
+    let parser = MessageParser::default();
+    let msg = parser.parse(raw_rfc822)?;
+    let root = msg.root_part();
+    let mut stack: Vec<(MessagePart<'_>, usize, String)> = vec![(root, 0, String::new())];
+    let mut fallback: Option<Vec<u8>> = None;
+
+    while let Some((part, depth, section)) = stack.pop() {
+        if depth > MAX_MIME_NESTING_DEPTH {
+            continue;
+        }
+
+        let effective_section = if section.is_empty() {
+            String::from("1")
+        } else {
+            section
+        };
+
+        match part.kind() {
+            PartKind::Multipart => {
+                if depth < MAX_MIME_NESTING_DEPTH {
+                    let children: Vec<MessagePart<'_>> = part.children().collect();
+                    let base = if depth == 0 {
+                        String::new()
+                    } else {
+                        effective_section
+                    };
+                    for (idx, child) in children.into_iter().enumerate().rev() {
+                        let child_sec = if base.is_empty() {
+                            format!("{}", idx + 1)
+                        } else {
+                            format!("{base}.{}", idx + 1)
+                        };
+                        stack.push((child, depth + 1, child_sec));
+                    }
+                }
+            }
+            PartKind::Message(_) => {
+                if !imap_section.is_empty() && effective_section == imap_section {
+                    return Some(part.raw().to_vec());
+                }
+                if fallback.is_none()
+                    && part_matches_metadata(&part, expected_filename, expected_mime)
+                {
+                    fallback = Some(part.raw().to_vec());
+                }
+            }
+            PartKind::Binary | PartKind::InlineBinary | PartKind::Text | PartKind::Html => {
+                if !imap_section.is_empty() && effective_section == imap_section {
+                    return Some(part.decoded().into_owned());
+                }
+                if fallback.is_none()
+                    && part_matches_metadata(&part, expected_filename, expected_mime)
+                {
+                    fallback = Some(part.decoded().into_owned());
+                }
+            }
+        }
+    }
+
+    fallback
+}
+
+fn part_matches_metadata(
+    part: &MessagePart<'_>,
+    expected_filename: &str,
+    expected_mime: &str,
+) -> bool {
+    let filename = part.attachment_name().map(str::trim).unwrap_or_default();
+    let mime_type = part
+        .content_type()
+        .map(|ct| match ct.subtype() {
+            Some(sub) => format!("{}/{}", ct.ctype(), sub),
+            None => ct.ctype().to_owned(),
+        })
+        .unwrap_or_else(|| String::from("application/octet-stream"));
+
+    !expected_filename.is_empty()
+        && filename.eq_ignore_ascii_case(expected_filename.trim())
+        && (expected_mime.is_empty() || mime_type.eq_ignore_ascii_case(expected_mime.trim()))
+}

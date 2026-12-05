@@ -2,6 +2,7 @@
 //!
 //! Enforces zero GUI, network, disk, SQLite, or `mail-core` dependencies.
 
+pub mod attachments;
 pub mod document;
 pub mod links;
 pub mod plain;

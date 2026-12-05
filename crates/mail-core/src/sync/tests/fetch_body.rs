@@ -52,6 +52,12 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         "Content-Transfer-Encoding: base64\r\n",
         "\r\n",
         "iVBORw0KGgo=\r\n",
+        "--b1\r\n",
+        "Content-Type: application/pdf; name=\"contract.pdf\"\r\n",
+        "Content-Disposition: attachment; filename=\"contract.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "aGVsbG8gcGRmIQ==\r\n",
         "--b1--\r\n"
     )
     .as_bytes()
@@ -178,6 +184,8 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         .expect("fetch_body online");
     assert_eq!(fetched.body_state, MessageBodyState::Cached);
     assert!(fetched.body_plain.contains("uniquefetchtoken90d"));
+    assert_eq!(fetched.attachments.len(), 1);
+    assert_eq!(fetched.attachments[0].filename, "contract.pdf");
 
     // Confirm MailboxUpdated signal was emitted.
     let mut saw_mailbox_updated = false;
@@ -221,6 +229,8 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         .await
         .expect("fetch_body cached");
     assert_eq!(cached_again.body_state, MessageBodyState::Cached);
+    assert_eq!(cached_again.attachments.len(), 1);
+    assert_eq!(cached_again.attachments[0].filename, "contract.pdf");
     assert_eq!(imap.state.lock().expect("lock").session_opens, opens_after_first);
 
     core.shutdown().await.expect("shutdown");

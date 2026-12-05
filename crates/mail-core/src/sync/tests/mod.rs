@@ -608,6 +608,7 @@ fn sample_add_request() -> AddAccountRequest {
 }
 
 
+mod attachments;
 mod fetch_body;
 mod integration;
 mod replay;

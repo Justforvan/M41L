@@ -7,8 +7,8 @@ use rusqlite::{Connection as SyncConnection, OptionalExtension, params};
 use super::mailbox::visibility_predicate;
 use super::with_read_txn;
 use crate::domain::{
-    AccountId, FetchedBodyDetail, MessageBodyState, MessageId, StandardFolder, ThreadDetail,
-    ThreadId, ThreadMessageDetail,
+    AccountId, AttachmentBlobState, AttachmentId, AttachmentSummary, FetchedBodyDetail,
+    MessageBodyState, MessageId, StandardFolder, ThreadDetail, ThreadId, ThreadMessageDetail,
 };
 use crate::error::CoreError;
 use crate::store::SqliteStore;
@@ -143,9 +143,26 @@ pub(crate) fn load_thread_detail_sync(
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let messages = stmt
+        let mut messages = stmt
             .query_map(params![thread_id.as_str()], decode_thread_message_detail)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if !messages.is_empty() {
+            let mut att_stmt = conn.prepare(
+                "SELECT attachment_id, filename, mime_type, size_bytes, blob_state \
+                 FROM attachments \
+                 WHERE account_id = ?1 AND message_id = ?2 AND is_inline = 0 \
+                 ORDER BY attachment_id ASC",
+            )?;
+            for msg in &mut messages {
+                msg.attachments = att_stmt
+                    .query_map(
+                        params![msg.account_id.as_str(), msg.message_id.as_str()],
+                        decode_attachment_summary,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+        }
 
         let is_unread = messages.iter().any(|m| m.is_unread);
         let is_starred = messages.iter().any(|m| m.is_starred);
@@ -209,6 +226,123 @@ fn decode_thread_message_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Thr
         body_plain,
         raw_plain,
         raw_html,
+        attachments: Vec::new(),
+    })
+}
+
+fn decode_attachment_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentSummary> {
+    let att_id_raw: String = row.get(0)?;
+    let size_raw: i64 = row.get(3)?;
+    let blob_state_raw: String = row.get(4)?;
+    Ok(AttachmentSummary {
+        attachment_id: AttachmentId::parse(&att_id_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        filename: row.get(1)?,
+        mime_type: row.get(2)?,
+        size_bytes: u64::try_from(size_raw).unwrap_or(0),
+        blob_state: AttachmentBlobState::from_db_str(&blob_state_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+    })
+}
+
+/// Loads non-inline attachment summaries (`is_inline = 0`) for one message on `ReadPool`.
+pub(crate) fn load_non_inline_attachments_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    message_id: &MessageId,
+) -> rusqlite::Result<Vec<AttachmentSummary>> {
+    with_read_txn(conn, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT attachment_id, filename, mime_type, size_bytes, blob_state \
+             FROM attachments \
+             WHERE account_id = ?1 AND message_id = ?2 AND is_inline = 0 \
+             ORDER BY attachment_id ASC",
+        )?;
+        stmt.query_map(
+            params![account_id.as_str(), message_id.as_str()],
+            decode_attachment_summary,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })
+}
+
+/// Metadata needed to read a cached attachment blob or fetch a `RemoteOnly` attachment via IMAP.
+#[derive(Debug, Clone)]
+pub(crate) struct AttachmentFetchTarget {
+    pub attachment_id: AttachmentId,
+    pub account_id: AccountId,
+    pub message_id: MessageId,
+    pub filename: String,
+    pub mime_type: String,
+    pub blob_uuid: Option<String>,
+    pub blob_state: AttachmentBlobState,
+    pub imap_section: String,
+    pub remote_folder_name: Option<String>,
+    pub uidvalidity: Option<u32>,
+    pub uid: Option<u32>,
+}
+
+/// Loads coordinates and cache state for one non-inline attachment strictly on `ReadPool`.
+pub(crate) fn load_attachment_fetch_target_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    message_id: &MessageId,
+    attachment_id: &AttachmentId,
+) -> rusqlite::Result<Option<AttachmentFetchTarget>> {
+    with_read_txn(conn, |conn| {
+        conn.query_row(
+            "SELECT \
+                 a.attachment_id, \
+                 a.account_id, \
+                 a.message_id, \
+                 a.filename, \
+                 a.mime_type, \
+                 a.blob_uuid, \
+                 a.blob_state, \
+                 a.imap_section, \
+                 m.remote_folder_name, \
+                 m.uidvalidity, \
+                 m.uid \
+             FROM attachments a \
+             JOIN messages m \
+               ON m.message_id = a.message_id AND m.account_id = a.account_id \
+             WHERE a.account_id = ?1 \
+               AND a.message_id = ?2 \
+               AND a.attachment_id = ?3 \
+               AND a.is_inline = 0",
+            params![
+                account_id.as_str(),
+                message_id.as_str(),
+                attachment_id.as_str()
+            ],
+            |row| {
+                let att_raw: String = row.get(0)?;
+                let aid_raw: String = row.get(1)?;
+                let mid_raw: String = row.get(2)?;
+                let blob_state_raw: String = row.get(6)?;
+                let imap_section: Option<String> = row.get(7)?;
+                let uidvalidity_raw: Option<i64> = row.get(9)?;
+                let uid_raw: Option<i64> = row.get(10)?;
+                Ok(AttachmentFetchTarget {
+                    attachment_id: AttachmentId::parse(&att_raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    account_id: AccountId::parse(&aid_raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    message_id: MessageId::parse(&mid_raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    filename: row.get(3)?,
+                    mime_type: row.get(4)?,
+                    blob_uuid: row.get(5)?,
+                    blob_state: AttachmentBlobState::from_db_str(&blob_state_raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    imap_section: imap_section.unwrap_or_default(),
+                    remote_folder_name: row.get(8)?,
+                    uidvalidity: uidvalidity_raw.and_then(|v| u32::try_from(v).ok()),
+                    uid: uid_raw.and_then(|v| u32::try_from(v).ok()),
+                })
+            },
+        )
+        .optional()
     })
 }
 
@@ -316,6 +450,24 @@ impl SqliteStore {
                 parsed.raw_plain.as_deref(),
                 parsed.raw_html.as_deref(),
             );
+            let attachments = parsed
+                .attachments
+                .iter()
+                .filter(|att| !att.is_inline)
+                .map(|att| AttachmentSummary {
+                    attachment_id: att.attachment_id.clone(),
+                    filename: att.filename.clone(),
+                    mime_type: att.mime_type.clone(),
+                    size_bytes: att.size_bytes,
+                    blob_state: match att.blob_state {
+                        crate::sync::ingest::BlobState::RemoteOnly => {
+                            AttachmentBlobState::RemoteOnly
+                        }
+                        crate::sync::ingest::BlobState::Cached => AttachmentBlobState::Cached,
+                    },
+                })
+                .collect();
+
             Ok(FetchedBodyDetail {
                 message_id: msg_id,
                 body_state: MessageBodyState::Cached,
@@ -324,7 +476,48 @@ impl SqliteStore {
                 raw_html: parsed.raw_html,
                 snippet: parsed.snippet,
                 has_attachments: parsed.has_attachments,
+                attachments,
             })
+        })
+        .await
+    }
+
+    /// Atomically marks a non-inline attachment as `Cached` with its persisted `blob_uuid`
+    /// and verified byte size inside one `BEGIN IMMEDIATE` transaction.
+    pub async fn mark_attachment_cached(
+        &self,
+        account_id: &AccountId,
+        message_id: &MessageId,
+        attachment_id: &AttachmentId,
+        blob_uuid: &str,
+        size_bytes: u64,
+    ) -> Result<(), CoreError> {
+        let acct_id = account_id.clone();
+        let msg_id = message_id.clone();
+        let att_id = attachment_id.clone();
+        let blob_uuid = blob_uuid.to_owned();
+        let size_i64 = i64::try_from(size_bytes).unwrap_or(i64::MAX);
+
+        self.write_immediate_core("mark_attachment_cached", move |conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE attachments \
+                     SET blob_uuid = ?1, blob_state = 'Cached', size_bytes = ?2 \
+                     WHERE account_id = ?3 AND message_id = ?4 AND attachment_id = ?5",
+                    params![
+                        blob_uuid,
+                        size_i64,
+                        acct_id.as_str(),
+                        msg_id.as_str(),
+                        att_id.as_str(),
+                    ],
+                )
+                .map_err(|err| CoreError::from_rusqlite("mark_attachment_cached", &err))?;
+
+            if updated == 0 {
+                return Err(CoreError::Validation("Attachment not found"));
+            }
+            Ok(())
         })
         .await
     }
