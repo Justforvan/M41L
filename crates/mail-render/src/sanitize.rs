@@ -765,12 +765,14 @@ fn sanitize_browser_fallback_stylesheet(raw_css: &str, depth: usize) -> String {
                     continue;
                 }
 
-                if let Some(at_rest) = prelude.strip_prefix('@') {
-                    let at_name = at_rest
-                        .split(|c: char| c.is_whitespace() || c == '(')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+                if prelude.starts_with('@') {
+                    let at_name = {
+                        let mut p = Parser::new(prelude);
+                        match p.next() {
+                            Ok(Token::AtKeyword(kw)) => kw.to_ascii_lowercase(),
+                            _ => String::new(),
+                        }
+                    };
                     if at_name == "import" {
                         continue;
                     }
@@ -881,7 +883,7 @@ fn sanitize_browser_fallback_declarations(raw_decls: &str) -> String {
         if prop == "position"
             && matches!(
                 parse_css_ident_lower(val).as_deref(),
-                Some("fixed" | "sticky")
+                Some("fixed" | "sticky" | "-webkit-sticky")
             )
         {
             continue;
@@ -915,6 +917,93 @@ fn scan_browser_fallback_css_tokens(parser: &mut Parser<'_>, depth: usize) -> bo
                 }
             }
             Token::BadUrl(_) => return true,
+            Token::AtKeyword(kw) if kw.eq_ignore_ascii_case("import") => return true,
+            Token::Function(name) => {
+                if name.eq_ignore_ascii_case("expression") {
+                    return true;
+                }
+                if name.eq_ignore_ascii_case("url") {
+                    let mut valid_http_url = false;
+                    let mut unsafe_inside = false;
+                    let _ = parser.parse_nested_block(|nested| {
+                        while let Ok(inner) = nested.next() {
+                            match inner {
+                                Token::QuotedString(s) | Token::UnquotedUrl(s) => {
+                                    if extract_remote_http_url(s.as_ref()).is_some() {
+                                        valid_http_url = true;
+                                    } else {
+                                        unsafe_inside = true;
+                                    }
+                                }
+                                Token::BadUrl(_) | Token::BadString(_) => {
+                                    unsafe_inside = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok::<_, cssparser::ParseError<()>>(())
+                    });
+                    if unsafe_inside || !valid_http_url {
+                        return true;
+                    }
+                } else if name.eq_ignore_ascii_case("image-set")
+                    || name.eq_ignore_ascii_case("-webkit-image-set")
+                {
+                    let mut unsafe_nested = false;
+                    let _ = parser.parse_nested_block(|nested| {
+                        if scan_browser_fallback_image_set_tokens(nested, depth + 1) {
+                            unsafe_nested = true;
+                        }
+                        Ok::<_, cssparser::ParseError<()>>(())
+                    });
+                    if unsafe_nested {
+                        return true;
+                    }
+                } else {
+                    let mut unsafe_nested = false;
+                    let _ = parser.parse_nested_block(|nested| {
+                        if scan_browser_fallback_css_tokens(nested, depth + 1) {
+                            unsafe_nested = true;
+                        }
+                        Ok::<_, cssparser::ParseError<()>>(())
+                    });
+                    if unsafe_nested {
+                        return true;
+                    }
+                }
+            }
+            Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
+                let mut unsafe_nested = false;
+                let _ = parser.parse_nested_block(|nested| {
+                    if scan_browser_fallback_css_tokens(nested, depth + 1) {
+                        unsafe_nested = true;
+                    }
+                    Ok::<_, cssparser::ParseError<()>>(())
+                });
+                if unsafe_nested {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Scans the argument list of `image-set(...)` / `-webkit-image-set(...)`, where bare quoted
+/// strings are treated as image URLs by CSS Images Level 4 and must be `http://` or `https://`.
+fn scan_browser_fallback_image_set_tokens(parser: &mut Parser<'_>, depth: usize) -> bool {
+    if depth > MAX_CSS_DEPTH {
+        return true;
+    }
+    while let Ok(token) = parser.next_including_whitespace() {
+        match token {
+            Token::QuotedString(s) | Token::UnquotedUrl(s) => {
+                if extract_remote_http_url(s.as_ref()).is_none() {
+                    return true;
+                }
+            }
+            Token::BadUrl(_) | Token::BadString(_) => return true,
             Token::AtKeyword(kw) if kw.eq_ignore_ascii_case("import") => return true,
             Token::Function(name) => {
                 if name.eq_ignore_ascii_case("expression") {
@@ -1246,20 +1335,34 @@ mod tests {
 
     #[test]
     fn browser_fallback_blocks_comment_and_hex_escape_css_bypasses_and_deep_nesting() {
-        // Commented & hex-escaped property/value bypasses in both <style> and inline style.
+        // Commented & hex-escaped property/value bypasses, -webkit-sticky, bare quoted image-set(),
+        // and commented/escaped @media preludes in both <style> and inline style.
         let html = r#"
             <style>
               .a { position: /*x*/ fixed; color: #111; }
               .b { position: f\69xed; behavi\6fr: url(https://cdn.example/x.htc); pos\69tion: sticky; }
+              .c { position: -webkit-sticky; background-image: image-set("data:image/svg+xml,evil" 1x); }
+              .d { background-image: -webkit-image-set("javascript:alert(1)" 1x); }
+              .e { background-image: image-set("https://cdn.example/hi.webp" type("image/webp")); }
+              @media/*c*/(max-width: 600px) { .m1 { color: #555; } }
+              @m\65 dia screen { .m2 { color: #666; } }
             </style>
-            <p style="position: /*x*/ fixed; position: f\69xed; behavi\6fr: url(https://cdn.example/y.htc); color: #222">Safe</p>
+            <p style="position: /*x*/ fixed; position: f\69xed; position: -webkit-sticky; behavi\6fr: url(https://cdn.example/y.htc); color: #222">Safe</p>
         "#;
         let doc = build_browser_fallback_html(html, &HashMap::new()).expect("fallback ok");
         let lower = doc.to_ascii_lowercase();
         assert!(lower.contains("color: #111"));
         assert!(lower.contains("color: #222"));
-        assert!(!lower.contains("position:"), "commented/escaped position must be stripped: {doc}");
+        assert!(lower.contains("color: #555"), "commented @media rule must be preserved: {doc}");
+        assert!(lower.contains("color: #666"), "escaped @media rule must be preserved: {doc}");
+        assert!(
+            lower.contains("https://cdn.example/hi.webp"),
+            "valid https image-set() with type() must be preserved: {doc}"
+        );
+        assert!(!lower.contains("position:"), "commented/escaped/-webkit-sticky position must be stripped: {doc}");
         assert!(!lower.contains("behavior:"), "escaped behavior must be stripped: {doc}");
+        assert!(!lower.contains("svg+xml"), "bare quoted data:image/svg+xml in image-set must be stripped: {doc}");
+        assert!(!lower.contains("javascript:"), "bare quoted javascript: in -webkit-image-set must be stripped: {doc}");
         assert!(!lower.contains("x.htc") && !lower.contains("y.htc"));
 
         // Native inline style also strips hex-escaped properties.

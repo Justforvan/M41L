@@ -560,4 +560,45 @@ mod tests {
         core.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn fetch_remote_images_delegates_and_rejects_after_shutdown() {
+        let root = std::env::temp_dir().join(format!(
+            "m41l-fetch-remote-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let core = CoreHandle::boot_with_ports(
+            paths,
+            Arc::new(InMemoryCredentialStore::default()),
+            Arc::new(NoopImap),
+            Arc::new(NoopSmtp),
+        )
+        .await
+        .expect("boot core");
+
+        // While running, delegates to production RemoteImageFetcher (blocks loopback SSRF cleanly).
+        let fetched = core
+            .fetch_remote_images(vec![String::from("http://127.0.0.1/blocked.png")])
+            .await
+            .expect("fetch_remote_images succeeds with blocked URL omitted");
+        assert!(fetched.is_empty());
+
+        core.shutdown().await.expect("shutdown");
+
+        // After shutdown, returns CoreError::Runtime { op: "fetch_remote_images", reason: "core_shut_down" }.
+        let err = core
+            .fetch_remote_images(vec![String::from("https://cdn.example/a.png")])
+            .await
+            .expect_err("fetch_remote_images must fail after shutdown");
+        assert!(matches!(
+            err,
+            CoreError::Runtime {
+                op: "fetch_remote_images",
+                reason: "core_shut_down",
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

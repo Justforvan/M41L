@@ -467,12 +467,73 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
     );
     state.error_banner = None;
 
-    // 5. Exiting thread clears ephemeral allow_remote_images, plain_text_mode, and notice.
+    // 5. OpenThread clears non-default ephemeral state, bumps sequences, and ignores stale callbacks.
+    state.message_view.loading_remote_images.insert(mid_html.clone());
+    state.message_view.plain_text_mode = true;
+    state.message_view.browser_fallback_notice = Some(String::from("stale notice"));
+    let old_remote_seq = state.message_view.remote_images_seq;
+    let old_fb_seq = state.message_view.browser_fallback_seq;
+    let opened_count_before = state.opened_external_urls.len();
+
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: tid_plain.clone(),
+    });
+    assert!(state.message_view.allow_remote_images.is_empty());
+    assert!(state.message_view.loading_remote_images.is_empty());
+    assert!(!state.message_view.plain_text_mode);
+    assert!(state.message_view.browser_fallback_notice.is_none());
+    assert!(state.message_view.remote_images_seq > old_remote_seq);
+    assert!(state.message_view.browser_fallback_seq > old_fb_seq);
+
+    // Stale RemoteImagesLoaded and BrowserFallbackExported with old sequences are ignored.
+    let _ = state.update(Message::RemoteImagesLoaded(
+        old_remote_seq,
+        mid_html.clone(),
+        Ok(HashMap::from([(
+            String::from("https://cdn.example/chart.png"),
+            png_bytes.clone(),
+        )])),
+    ));
+    assert!(state.message_view.allow_remote_images.is_empty());
+    let _ = state.update(Message::BrowserFallbackExported(
+        old_fb_seq,
+        Ok(exported_path.clone()),
+    ));
+    assert!(state.message_view.browser_fallback_notice.is_none());
+    assert_eq!(state.opened_external_urls.len(), opened_count_before);
+
+    // 6. Exiting thread clears non-default ephemeral state, bumps sequences, and ignores stale callbacks.
+    state.message_view.allow_remote_images.insert(mid_html.clone());
+    state.message_view.loading_remote_images.insert(mid_html.clone());
+    state.message_view.plain_text_mode = true;
+    state.message_view.browser_fallback_notice = Some(String::from("exit notice"));
+    let pre_exit_remote_seq = state.message_view.remote_images_seq;
+    let pre_exit_fb_seq = state.message_view.browser_fallback_seq;
+
     let _ = state.update(Message::BackFromMessageView);
     assert!(state.message_view.allow_remote_images.is_empty());
     assert!(state.message_view.loading_remote_images.is_empty());
     assert!(!state.message_view.plain_text_mode);
     assert!(state.message_view.browser_fallback_notice.is_none());
+    assert!(state.message_view.remote_images_seq > pre_exit_remote_seq);
+    assert!(state.message_view.browser_fallback_seq > pre_exit_fb_seq);
+
+    let _ = state.update(Message::RemoteImagesLoaded(
+        pre_exit_remote_seq,
+        mid_html.clone(),
+        Ok(HashMap::from([(
+            String::from("https://cdn.example/chart.png"),
+            png_bytes,
+        )])),
+    ));
+    assert!(state.message_view.allow_remote_images.is_empty());
+    let _ = state.update(Message::BrowserFallbackExported(
+        pre_exit_fb_seq,
+        Ok(exported_path),
+    ));
+    assert!(state.message_view.browser_fallback_notice.is_none());
+    assert_eq!(state.opened_external_urls.len(), opened_count_before);
 
     rt.block_on(core.shutdown()).expect("shutdown");
     let _ = std::fs::remove_dir_all(root);
