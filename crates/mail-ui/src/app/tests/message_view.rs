@@ -846,19 +846,23 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
         Some(MessageHtmlState::Preparing)
     ));
 
-    // (b) Stale html_seq HtmlSessionPrepared is ignored cleanly.
-    let stale_seq = state.message_view.html_seq.wrapping_sub(1);
-    let _ = state.update(Message::HtmlSessionPrepared(
-        stale_seq,
+    // Duplicate BodyFetched for an already-prepared HTML message does not reset or re-spawn.
+    let dup_task = state.update(Message::BodyFetched(
+        fetch_seq,
         mid_fetched.clone(),
-        Err("stale_ignored"),
+        Ok(FetchedBodyDetail {
+            message_id: mid_fetched.clone(),
+            body_state: MessageBodyState::Cached,
+            body_plain: String::from("Fetched plain"),
+            raw_plain: Some(String::from("Fetched plain")),
+            raw_html: Some(String::from("<p>Fetched <b>HTML</b></p>")),
+            snippet: String::from("Fetched plain"),
+            has_attachments: false,
+        }),
     ));
-    assert!(matches!(
-        state.message_view.html_states.get(&mid_fetched),
-        Some(MessageHtmlState::Preparing)
-    ));
+    assert_eq!(dup_task.units(), 0);
 
-    // (c) OpenHyperlink is ignored while a confirmation modal is open.
+    // (b) OpenHyperlink is ignored while a confirmation modal is open.
     state.message_view.folder = StandardFolder::Trash;
     let _ = state.update(Message::ReadingViewTriageRequested(
         ThreadTriageAction::ExpungeFromTrash,
@@ -869,6 +873,38 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
         "https://blocked-by-modal.example/path",
     )));
     assert_eq!(state.opened_external_urls.len(), prev_urls_len);
+    state.modal = None;
+
+    // (c) Real OpenThread and BackFromMessageView transitions clear html_states and bump html_seq.
+    let old_seq = state.message_view.html_seq;
+    assert!(!state.message_view.html_states.is_empty());
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: ThreadId::new_v7(),
+    });
+    assert!(state.message_view.html_states.is_empty());
+    assert_ne!(state.message_view.html_seq, old_seq);
+    let _ = state.update(Message::HtmlSessionPrepared(
+        old_seq,
+        mid_fetched.clone(),
+        Err("stale_ignored"),
+    ));
+    assert!(state.message_view.html_states.is_empty());
+
+    let seq_before_back = state.message_view.html_seq;
+    state
+        .message_view
+        .html_states
+        .insert(mid_fetched.clone(), MessageHtmlState::Preparing);
+    let _ = state.update(Message::BackFromMessageView);
+    assert!(state.message_view.html_states.is_empty());
+    assert_ne!(state.message_view.html_seq, seq_before_back);
+    let _ = state.update(Message::HtmlSessionPrepared(
+        seq_before_back,
+        mid_fetched.clone(),
+        Err("stale_after_back"),
+    ));
+    assert!(state.message_view.html_states.is_empty());
 
     rt.block_on(core.shutdown()).expect("shutdown");
     let _ = std::fs::remove_dir_all(root);

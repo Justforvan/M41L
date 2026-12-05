@@ -378,7 +378,9 @@ impl AppState {
                         ));
                     }
                 }
-                if let Some((account_id, raw_html, raw_plain)) = html_prep_args {
+                if let Some((account_id, raw_html, raw_plain)) = html_prep_args
+                    && !self.message_view.html_states.contains_key(&message_id)
+                {
                     return self.spawn_prepare_html_task(
                         account_id,
                         message_id,

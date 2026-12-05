@@ -831,6 +831,23 @@ fn collect_inline_only(
                         }
                         continue;
                     }
+                    "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    | "blockquote" | "pre" => {
+                        if !spans.is_empty()
+                            && !spans.last().is_some_and(|s| s.text.ends_with('\n'))
+                        {
+                            push_line_break(spans, &next);
+                        }
+                    }
+                    "td" | "th" => {
+                        if !spans.is_empty()
+                            && !spans
+                                .last()
+                                .is_some_and(|s| s.text.ends_with(|c: char| c.is_whitespace()))
+                        {
+                            push_inline_text(spans, " ", &next);
+                        }
+                    }
                     "strong" | "b" => next.bold = true,
                     "em" | "i" => next.italic = true,
                     "code" | "kbd" | "samp" | "tt" => next.code = true,
@@ -860,6 +877,16 @@ fn collect_table_rows(
     for &child in &nodes[node_id].children {
         if let DomNodeKind::Element { name, .. } = &nodes[child].kind {
             match name.local.as_ref() {
+                "caption" => {
+                    let mut caption_style = style.clone();
+                    caption_style.bold = true;
+                    let mut caption_spans = Vec::new();
+                    collect_inline_only(nodes, child, caption_style, &mut caption_spans, table_images);
+                    trim_spans(&mut caption_spans);
+                    if !caption_spans.is_empty() {
+                        rows.push(vec![caption_spans]);
+                    }
+                }
                 "tr" => {
                     let mut cells = Vec::new();
                     for &cell_id in &nodes[child].children {
@@ -1119,6 +1146,12 @@ mod tests {
         );
         assert!(session.document().blocks.iter().any(|b| matches!(
             b,
+            SemanticBlock::Paragraph { spans }
+                if spans.iter().any(|s| s.bold && s.text.contains("team"))
+                    && spans.iter().any(|s| s.link.as_deref() == Some("https://example.com/report") && s.text == "report")
+        )));
+        assert!(session.document().blocks.iter().any(|b| matches!(
+            b,
             SemanticBlock::Image {
                 cid: Some(cid),
                 ..
@@ -1129,10 +1162,16 @@ mod tests {
     #[test]
     fn preserves_table_cid_images_inline_kbd_and_direct_nested_lists() {
         let html = r#"
-            <table><tr>
-                <td><img src="cid:table-logo" alt="Table Logo"></td>
-                <td><kbd>Ctrl+C</kbd></td>
-            </tr></table>
+            <table>
+                <caption>Summary Caption</caption>
+                <tr>
+                    <td><img src="cid:table-logo" alt="Table Logo"><p>First</p><p>Second</p></td>
+                    <td><kbd>Ctrl+C</kbd> <a href="https://example.com/docs">Docs</a></td>
+                </tr>
+            </table>
+            <blockquote><p>Quoted line</p></blockquote>
+            <pre>let x = 1;</pre>
+            <hr>
             <ul>
                 <li>Outer</li>
                 <ul><li>Nested</li></ul>
@@ -1152,7 +1191,22 @@ mod tests {
         assert!(session.document().blocks.iter().any(|b| matches!(
             b,
             SemanticBlock::Table { rows }
-                if rows.iter().any(|r| r.iter().any(|c| c.iter().any(|s| s.code && s.text == "Ctrl+C")))
+                if rows.iter().any(|r| r.iter().any(|c| c.iter().any(|s| s.bold && s.text == "Summary Caption")))
+                    && rows.iter().any(|r| r.iter().any(|c| c.iter().map(|s| s.text.as_str()).collect::<String>() == "First\nSecond"))
+                    && rows.iter().any(|r| r.iter().any(|c| c.iter().any(|s| s.code && s.text == "Ctrl+C")))
+                    && rows.iter().any(|r| r.iter().any(|c| c.iter().any(|s| s.link.as_deref() == Some("https://example.com/docs") && s.text == "Docs")))
+        )));
+        assert!(session.document().blocks.iter().any(|b| matches!(
+            b,
+            SemanticBlock::Blockquote { blocks: inner } if !inner.is_empty()
+        )));
+        assert!(session.document().blocks.iter().any(|b| matches!(
+            b,
+            SemanticBlock::CodeBlock { text: code } if code.contains("let x = 1;")
+        )));
+        assert!(session.document().blocks.iter().any(|b| matches!(
+            b,
+            SemanticBlock::Divider
         )));
         assert!(session.document().blocks.iter().any(|b| matches!(
             b,

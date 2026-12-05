@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
-use std::os::windows::fs::MetadataExt;
+use std::io::{Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
 
 use crate::domain::{AccountId, MessageId};
 use crate::error::CoreError;
@@ -238,11 +240,18 @@ impl AppPaths {
         }
 
         let final_path = message_dir.join(format!("{blob_uuid}.bin"));
-        let meta = match fs::symlink_metadata(&final_path) {
-            Ok(m) => m,
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&final_path)
+        {
+            Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(CoreError::from_io("read_blob_verified_meta", &err)),
+            Err(err) => return Err(CoreError::from_io("read_blob_verified_open", &err)),
         };
+        let meta = file
+            .metadata()
+            .map_err(|err| CoreError::from_io("read_blob_verified_meta", &err))?;
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
             return Err(CoreError::PathRejected {
                 op: "read_blob_verified",
@@ -253,11 +262,10 @@ impl AppPaths {
             return Ok(None);
         }
 
-        match fs::read(&final_path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(CoreError::from_io("read_blob_verified", &err)),
-        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|err| CoreError::from_io("read_blob_verified", &err))?;
+        Ok(Some(bytes))
     }
 
     /// Startup orphan-blob garbage collector for `blobs/<account_id>/<message_id>/<blob_uuid>.bin`.

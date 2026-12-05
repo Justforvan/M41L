@@ -41,11 +41,11 @@ pub fn normalize_cid(raw: &str) -> Option<String> {
     if has_cid_prefix(s) {
         s = s[4..].trim();
     }
-    if let Some(inner) = s.strip_prefix('<').and_then(|v| v.strip_suffix('>')) {
-        s = inner.trim();
-    }
     let decoded = percent_decode_cid_utf8(s);
-    let trimmed = decoded.trim();
+    let mut trimmed = decoded.trim();
+    if let Some(inner) = trimmed.strip_prefix('<').and_then(|v| v.strip_suffix('>')) {
+        trimmed = inner.trim();
+    }
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
@@ -210,10 +210,15 @@ pub fn sanitize_native_html(raw_html: &str) -> Result<SanitizeNativeResult, Rend
             return None;
         }
 
-        // Reject `cid:` on every attribute/tag other than `<img src>`.
-        let trimmed = value.trim();
-        if has_cid_prefix(trimmed) {
-            return None;
+        // Reject `cid:` on every URL-bearing attribute other than `<img src>`.
+        if matches!(
+            attribute.to_ascii_lowercase().as_str(),
+            "href" | "src" | "action" | "formaction" | "poster" | "cite" | "longdesc" | "usemap"
+        ) {
+            let trimmed = value.trim();
+            if has_cid_prefix(trimmed) {
+                return None;
+            }
         }
 
         Some(Cow::Borrowed(value))
@@ -247,7 +252,7 @@ pub(crate) fn sanitize_inline_style(
 
     // Use cssparser to tokenize each `;`-delimited declaration accurately.
     for decl_slice in split_css_declarations(raw_style) {
-        let decl_trimmed = decl_slice.trim();
+        let decl_trimmed = strip_leading_css_comments(decl_slice);
         if decl_trimmed.is_empty() {
             continue;
         }
@@ -364,27 +369,54 @@ fn scan_css_tokens(parser: &mut Parser<'_>, out_urls: &mut Vec<String>) -> bool 
     found_unsafe
 }
 
-/// Splits an inline CSS declaration list on top-level `;` while respecting quotes and parentheses.
+fn strip_leading_css_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(rest) = s.strip_prefix("/*") else {
+            return s.trim_end();
+        };
+        match rest.find("*/") {
+            Some(end) => s = &rest[end + 2..],
+            None => return "",
+        }
+    }
+}
+
+/// Splits an inline CSS declaration list on top-level `;` while respecting comments, quotes, and parentheses.
 fn split_css_declarations(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
     let mut paren_depth: usize = 0;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
+    let mut i = 0;
 
-    for (i, b) in raw.bytes().enumerate() {
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
         if b == b'\\' {
             escaped = true;
+            i += 1;
             continue;
         }
         if let Some(q) = quote {
             if b == q {
                 quote = None;
             }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
             continue;
         }
         match b {
@@ -397,6 +429,7 @@ fn split_css_declarations(raw: &str) -> Vec<&str> {
             }
             _ => {}
         }
+        i += 1;
     }
     if start < raw.len() {
         parts.push(&raw[start..]);
@@ -529,6 +562,10 @@ mod tests {
             Some("logo@example.com".to_owned())
         );
         assert_eq!(
+            normalize_cid("cid:%3Clogo@example.com%3E"),
+            Some("logo@example.com".to_owned())
+        );
+        assert_eq!(
             normalize_cid("  <IMG-1@host>  "),
             Some("img-1@host".to_owned())
         );
@@ -555,6 +592,30 @@ mod tests {
                 "https://tracker.example/set1x.png".to_owned(),
                 "https://tracker.example/set2x.png".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn strips_css_expression_and_import_preserves_css_comments_and_non_url_cid_alt() {
+        let html = r#"
+            <p style="@import url('https://tracker.example/imp.css'); width: expression(alert(1)); /* don't; break */ color: #111">Safe</p>
+            <img src="cid:logo@example.com" alt="cid:literal-alt" title="cid:literal-title">
+        "#;
+        let res = sanitize_native_html(html).expect("sanitize succeeds");
+        let lower = res.sanitized_html.to_ascii_lowercase();
+        assert!(!lower.contains("@import"));
+        assert!(!lower.contains("expression("));
+        assert!(!lower.contains("tracker.example"));
+        assert!(
+            lower.contains("color:#111") || lower.contains("color: #111"),
+            "expected color:#111 in sanitized HTML, got: {}",
+            res.sanitized_html
+        );
+        assert!(res.sanitized_html.contains("alt=\"cid:literal-alt\""));
+        assert!(res.sanitized_html.contains("title=\"cid:literal-title\""));
+        assert_eq!(
+            res.remote_image_urls,
+            vec!["https://tracker.example/imp.css".to_owned()]
         );
     }
 }

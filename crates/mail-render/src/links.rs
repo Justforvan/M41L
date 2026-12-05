@@ -68,26 +68,34 @@ fn parse_mailto(url: &Url) -> Option<MailtoTarget> {
     let decoded_path = percent_decode_utf8(url.path())?;
     push_recipients(&decoded_path, &mut to)?;
 
-    for (key, value) in url.query_pairs() {
-        let key_lower = key.to_ascii_lowercase();
-        let val = value.as_ref();
-        match key_lower.as_str() {
-            "to" => push_recipients(val, &mut to)?,
-            "cc" => push_recipients(val, &mut cc)?,
-            "bcc" => push_recipients(val, &mut bcc)?,
-            "subject" => {
-                let cleaned = sanitize_single_line(val);
-                if !cleaned.is_empty() {
-                    subject = Some(cleaned);
-                }
+    if let Some(query) = url.query() {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
             }
-            "body" => {
-                let cleaned = sanitize_multiline(val);
-                if !cleaned.is_empty() {
-                    body = Some(cleaned);
+            let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = percent_decode_utf8(raw_key)?;
+            let value = percent_decode_utf8(raw_val)?;
+            let key_lower = key.to_ascii_lowercase();
+            let val = value.as_str();
+            match key_lower.as_str() {
+                "to" => push_recipients(val, &mut to)?,
+                "cc" => push_recipients(val, &mut cc)?,
+                "bcc" => push_recipients(val, &mut bcc)?,
+                "subject" => {
+                    let cleaned = sanitize_single_line(val);
+                    if !cleaned.is_empty() {
+                        subject = Some(cleaned);
+                    }
                 }
+                "body" => {
+                    let cleaned = sanitize_multiline(val);
+                    if !cleaned.is_empty() {
+                        body = Some(cleaned);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -209,6 +217,38 @@ mod tests {
                 body: Some("Line1\nLine2".to_owned()),
             }))
         );
+
+        // RFC 6068 preserves literal `+` in query parameters (e.g. plus-addressed emails).
+        let plus_link = validate_hyperlink(
+            "mailto:?to=alice+tag@example.com&subject=C++%20Guide&body=1+1%3D2",
+        );
+        assert_eq!(
+            plus_link,
+            Some(ValidatedLink::Mailto(MailtoTarget {
+                to: vec!["alice+tag@example.com".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: Some("C++ Guide".to_owned()),
+                body: Some("1+1=2".to_owned()),
+            }))
+        );
+
+        // Percent-encoded CRLF in subject is stripped; percent-encoded control chars in recipients reject.
+        let crlf_subject = validate_hyperlink(
+            "mailto:alice@example.com?subject=Hi%0D%0ABcc:evil@example.com",
+        );
+        assert_eq!(
+            crlf_subject,
+            Some(ValidatedLink::Mailto(MailtoTarget {
+                to: vec!["alice@example.com".to_owned()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: Some("HiBcc:evil@example.com".to_owned()),
+                body: None,
+            }))
+        );
+        assert_eq!(validate_hyperlink("mailto:alice%0A@example.com"), None);
+        assert_eq!(validate_hyperlink("mailto:alice%00@example.com"), None);
     }
 
     #[test]
