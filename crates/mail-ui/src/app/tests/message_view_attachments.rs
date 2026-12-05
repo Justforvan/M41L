@@ -268,3 +268,144 @@ fn story_3_4_attachment_rows_safe_open_vs_save_only_and_offline_notice() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn message_view_preserves_remote_images_and_attachment_state_across_mailbox_updated_and_thread_merged()
+{
+    use std::collections::HashMap;
+    use mail_core::service::{CoreEvent, RefreshSignal};
+
+    use crate::app::message_view::prepare_html_session_blocking;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("mv-cross-story-events", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let acct = dummy_account();
+    let acct_id = acct.account_id.clone();
+    snap.accounts = vec![acct];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+
+    let tid = ThreadId::new_v7();
+    let surviving_tid = ThreadId::new_v7();
+    let mid = MessageId::new_v7();
+    let busy_att_id = AttachmentId::new_v7();
+    let offline_att_id = AttachmentId::new_v7();
+
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: tid.clone(),
+    });
+
+    let html_body = r#"<p>Report</p><img src="https://cdn.example/chart.png" alt="Chart">"#;
+    let mut detail = sample_detail(&acct_id, &tid, &mid, MessageBodyState::Cached, false);
+    detail.messages[0].raw_html = Some(html_body.to_owned());
+    detail.messages[0].has_attachments = true;
+    detail.messages[0].attachments = vec![
+        AttachmentSummary {
+            attachment_id: busy_att_id.clone(),
+            filename: String::from("report.pdf"),
+            mime_type: String::from("application/pdf"),
+            size_bytes: 2048,
+            blob_state: AttachmentBlobState::RemoteOnly,
+        },
+        AttachmentSummary {
+            attachment_id: offline_att_id.clone(),
+            filename: String::from("archive.zip"),
+            mime_type: String::from("application/zip"),
+            size_bytes: 4096,
+            blob_state: AttachmentBlobState::RemoteOnly,
+        },
+    ];
+
+    let seq = state.message_view.detail_seq;
+    let _ = state.update(Message::ThreadDetailLoaded(seq, Ok(Some(detail))));
+
+    let session = prepare_html_session_blocking(
+        html_body.to_owned(),
+        Some(String::from("Report")),
+        HashMap::new(),
+    )
+    .expect("session prepared");
+    let html_seq = state.message_view.html_seq;
+    let _ = state.update(Message::HtmlSessionPrepared(html_seq, mid.clone(), Ok(session)));
+
+    // Activate opt-in remote images and set one attachment Busy + one attachment Offline.
+    let _ = state.update(Message::LoadRemoteImages(mid.clone()));
+    let remote_seq = state.message_view.remote_images_seq;
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let _ = state.update(Message::RemoteImagesLoaded(
+        remote_seq,
+        mid.clone(),
+        Ok(HashMap::from([(
+            String::from("https://cdn.example/chart.png"),
+            png,
+        )])),
+    ));
+    let _ = state.update(Message::OpenAttachment {
+        account_id: acct_id.clone(),
+        message_id: mid.clone(),
+        attachment_id: busy_att_id.clone(),
+    });
+    let att_seq = state.message_view.attachment_seq;
+    let _ = state.update(Message::AttachmentSaved(
+        att_seq,
+        offline_att_id.clone(),
+        Err(AttachmentActionError::Offline),
+    ));
+
+    assert!(state.message_view.allow_remote_images.contains(&mid));
+    assert_eq!(
+        state.message_view.attachment_states.get(&busy_att_id),
+        Some(&AttachmentActionState::Busy)
+    );
+    assert_eq!(
+        state.message_view.attachment_states.get(&offline_att_id),
+        Some(&AttachmentActionState::Offline)
+    );
+
+    // 1. `RefreshSignal::MailboxUpdated` spawns reload tasks while preserving MessageView state.
+    let refresh_task = state.update(Message::CoreRefresh(RefreshSignal::MailboxUpdated(
+        acct_id.clone(),
+    )));
+    assert!(refresh_task.units() > 0);
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&tid));
+    assert!(state.message_view.allow_remote_images.contains(&mid));
+    assert_eq!(
+        state.message_view.attachment_states.get(&busy_att_id),
+        Some(&AttachmentActionState::Busy)
+    );
+    assert_eq!(
+        state.message_view.attachment_states.get(&offline_att_id),
+        Some(&AttachmentActionState::Offline)
+    );
+    let _ = state.view();
+
+    // 2. `CoreEvent::ThreadMerged` retargets `thread_id` to `surviving_thread_id` while
+    //    preserving `allow_remote_images` and `attachment_states` cleanly.
+    let merge_task = state.update(Message::CoreControl(CoreEvent::ThreadMerged {
+        account_id: acct_id.clone(),
+        surviving_thread_id: surviving_tid.clone(),
+        merged_thread_ids: vec![tid.clone()],
+    }));
+    assert!(merge_task.units() > 0);
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&surviving_tid));
+    assert!(state.message_view.allow_remote_images.contains(&mid));
+    assert_eq!(
+        state.message_view.attachment_states.get(&busy_att_id),
+        Some(&AttachmentActionState::Busy)
+    );
+    assert_eq!(
+        state.message_view.attachment_states.get(&offline_att_id),
+        Some(&AttachmentActionState::Offline)
+    );
+    let _ = state.view();
+
+    rt.block_on(core.shutdown()).expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

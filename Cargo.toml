@@ -21,7 +21,7 @@ futures-util = "0.3.34"
 html5ever = "0.39.0"
 iced = { version = "0.14.0", features = ["tokio", "image", "svg"] }
 iced_selection = "0.5.0"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 jiff = "1.0.3"
 keyring-core = "1.1.0"
 lettre = { version = "0.11.24", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier", "builder", "smtp-transport", "pool", "hostname"] }

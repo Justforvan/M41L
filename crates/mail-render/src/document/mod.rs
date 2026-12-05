@@ -43,6 +43,7 @@ pub struct PreparedEmail {
     pub sanitized_html: String,
     pub plain_fallback: String,
     pub remote_image_urls: Vec<String>,
+    pub stripped_css_remote_urls: Vec<String>,
     pub cid_ids: Vec<String>,
 }
 
@@ -179,6 +180,10 @@ impl EmailDocumentSession {
         &self.prepared.remote_image_urls
     }
 
+    pub fn stripped_css_remote_urls(&self) -> &[String] {
+        &self.prepared.stripped_css_remote_urls
+    }
+
     pub fn cid_ids(&self) -> &[String] {
         &self.prepared.cid_ids
     }
@@ -201,6 +206,7 @@ pub fn prepare_email(
         sanitized_html: sanitized.sanitized_html,
         plain_fallback,
         remote_image_urls: sanitized.remote_image_urls,
+        stripped_css_remote_urls: sanitized.stripped_css_remote_urls,
         cid_ids: sanitized.cid_ids,
     })
 }
@@ -209,28 +215,5 @@ pub fn prepare_email(
 ///
 /// Rejects SVG (`image/svg+xml`, `<svg`, `<?xml`) and all other non-raster payloads.
 pub fn is_safe_raster_image(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
-    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return true;
-    }
-    // JPEG: FF D8 FF
-    if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return true;
-    }
-    // GIF87a / GIF89a
-    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        return true;
-    }
-    // WebP: RIFF....WEBP
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return true;
-    }
-    // BMP: "BM" + 14-byte BITMAPFILEHEADER minimum
-    if bytes.len() >= 14 && bytes.starts_with(b"BM") {
-        return true;
-    }
-    false
+    crate::sanitize::raster_image_mime(bytes).is_some()
 }

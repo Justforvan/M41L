@@ -385,12 +385,7 @@ fn try_reserve_budget(counter: &AtomicUsize, delta: usize, max_total: usize) -> 
     }
 }
 
-/// Validates raster magic bytes (`PNG`/`JPEG`/`GIF`/`WebP` only, rejecting `svg+xml`) and
-/// checks decoded image dimensions (`<= 8192×8192 px`, `<= 16,777,216` px) BEFORE full RGBA decode.
-pub fn validate_raster_image_bytes(bytes: &[u8]) -> bool {
-    if mail_render::sanitize::raster_image_mime(bytes).is_none() {
-        return false;
-    }
+fn has_safe_raster_dimensions(bytes: &[u8]) -> bool {
     let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
         return false;
     };
@@ -403,6 +398,24 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> bool {
     }
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     pixels <= MAX_IMAGE_PIXELS
+}
+
+/// Validates raster magic bytes (`PNG`/`JPEG`/`GIF`/`WebP` only, rejecting `svg+xml` and `BMP`)
+/// and checks decoded image dimensions (`<= 8192×8192 px`, `<= 16,777,216` px) BEFORE full RGBA decode.
+pub fn validate_raster_image_bytes(bytes: &[u8]) -> bool {
+    let is_remote_raster = matches!(
+        mail_render::sanitize::raster_image_mime(bytes),
+        Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+    );
+    is_remote_raster && has_safe_raster_dimensions(bytes)
+}
+
+/// Validates local inline `cid:` raster magic bytes (`PNG`/`JPEG`/`GIF`/`WebP`/`BMP`, rejecting
+/// `svg+xml`) and checks decoded image dimensions (`<= 8192×8192 px`, `<= 16,777,216` px) BEFORE
+/// full RGBA decode.
+pub(crate) fn validate_cid_raster_image_bytes(bytes: &[u8]) -> Option<&'static str> {
+    let mime = mail_render::sanitize::raster_image_mime(bytes)?;
+    has_safe_raster_dimensions(bytes).then_some(mime)
 }
 
 #[cfg(test)]
@@ -521,6 +534,24 @@ mod tests {
         // 4096x4096 = 16,777,216 pixels (exact cap boundary -> allowed).
         let exact_cap = crafted_png_header(4096, 4096);
         assert!(validate_raster_image_bytes(&exact_cap));
+
+        // Local cid: validator shares dimension caps and also accepts BMP, while remote validator
+        // remains strictly PNG/JPEG/GIF/WebP.
+        let mut bmp_buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut bmp_buf, image::ImageFormat::Bmp)
+        .expect("encode 1x1 bmp");
+        let valid_bmp = bmp_buf.into_inner();
+        assert!(!validate_raster_image_bytes(&valid_bmp));
+        assert_eq!(validate_cid_raster_image_bytes(&valid_bmp), Some("image/bmp"));
+        assert_eq!(validate_cid_raster_image_bytes(&valid_png), Some("image/png"));
+        assert_eq!(validate_cid_raster_image_bytes(svg), None);
+        assert_eq!(validate_cid_raster_image_bytes(&huge_dim), None);
+        assert_eq!(validate_cid_raster_image_bytes(&huge_pixels), None);
     }
 
     #[tokio::test]

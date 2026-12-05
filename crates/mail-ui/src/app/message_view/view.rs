@@ -336,12 +336,28 @@ impl AppState {
                                         .message_view
                                         .loading_remote_images
                                         .contains(&msg.message_id);
+                                    let mut controls_row = row![view_load_remote_images_button(
+                                        msg.message_id.clone(),
+                                        is_loading,
+                                        interactions_enabled,
+                                    )]
+                                    .spacing(tokens::SPACE_3)
+                                    .align_y(Alignment::Center);
+                                    if let Some(notice) = self
+                                        .message_view
+                                        .remote_image_notices
+                                        .get(&msg.message_id)
+                                    {
+                                        controls_row = controls_row.push(
+                                            text(*notice)
+                                                .size(tokens::LABEL_MD.size)
+                                                .line_height(tokens::LABEL_MD.line_height)
+                                                .font(tokens::LABEL_MD.font)
+                                                .color(tokens::INK_MUTED),
+                                        );
+                                    }
                                     column![
-                                        view_load_remote_images_button(
-                                            msg.message_id.clone(),
-                                            is_loading,
-                                            interactions_enabled,
-                                        ),
+                                        controls_row,
                                         view_html_paper_frame(prepared),
                                     ]
                                     .spacing(tokens::SPACE_2)

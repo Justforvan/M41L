@@ -1,7 +1,6 @@
 //! On-demand attachment download, safe-open allowlist enforcement, and MotW export/save facade.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mail_render::attachments::{
@@ -9,10 +8,8 @@ use mail_render::attachments::{
 };
 
 use super::{CoreHandle, RefreshSignal};
-use crate::credentials::CredentialSlot;
 use crate::domain::{AccountId, AttachmentBlobState, AttachmentId, MessageId};
 use crate::error::CoreError;
-use crate::net::ConnectionParams;
 use crate::storage_paths::AppPaths;
 use crate::store::AttachmentFetchTarget;
 use crate::sync::ingest::extract_attachment_bytes_by_section;
@@ -194,76 +191,17 @@ impl CoreHandle {
             return Err(CoreError::AttachmentUnavailableOffline);
         };
 
-        let account = {
-            let aid = target.account_id.clone();
-            self.read_pool
-                .read("fetch_attachment_account", move |conn| {
-                    crate::store::load_account_summary_sync(conn, &aid)
-                })
-                .await?
-        }
-        .ok_or(CoreError::Validation("Account not found"))?;
-
-        let imap_password = {
-            let _edit_guard = self.keyring_edit_lock.lock().await;
-            let creds = Arc::clone(&self.credentials);
-            let aid = target.account_id.clone();
-            tokio::task::spawn_blocking(move || creds.get(&aid, CredentialSlot::ImapPass))
-                .await
-                .map_err(|_| CoreError::Runtime {
-                    op: "fetch_attachment_keyring",
-                    reason: "keyring_task_panicked",
-                })??
-        };
-
-        let params = ConnectionParams {
-            host: account.imap_host,
-            port: account.imap_port,
-            tls_mode: account.imap_tls_mode,
-            username: account.imap_username,
-            password: imap_password,
-        };
-
-        let map_offline = |err: CoreError| match err {
-            CoreError::ConnectionFailed { .. }
-            | CoreError::TlsError { .. }
-            | CoreError::Io { .. } => CoreError::AttachmentUnavailableOffline,
-            other => other,
-        };
-
-        let mut session = self
-            .imap
-            .open_sync_session(&params)
-            .await
-            .map_err(map_offline)?;
-
-        let selected = match session.select_mailbox(remote_folder_name).await {
-            Ok(sel) => sel,
-            Err(err) => {
-                let _ = session.logout().await;
-                return Err(map_offline(err));
-            }
-        };
-
-        if let Some(expected_uv) = target.uidvalidity
-            && selected.uidvalidity != expected_uv
-        {
-            let _ = session.logout().await;
-            return Err(CoreError::AttachmentUnavailableOffline);
-        }
-
-        let fetched = match session.uid_fetch_rfc822(&[uid]).await {
-            Ok(items) => items,
-            Err(err) => {
-                let _ = session.logout().await;
-                return Err(map_offline(err));
-            }
-        };
-        let _ = session.logout().await;
-
-        let Some(full) = fetched.into_iter().find(|m| m.uid == uid) else {
-            return Err(CoreError::AttachmentUnavailableOffline);
-        };
+        let (_, full) = self
+            .fetch_remote_rfc822_on_priority_slot(
+                &target.account_id,
+                remote_folder_name,
+                uid,
+                target.uidvalidity,
+                "fetch_attachment_account",
+                "fetch_attachment_keyring",
+                || CoreError::AttachmentUnavailableOffline,
+            )
+            .await?;
 
         let Some(bytes) = extract_attachment_bytes_by_section(
             &full.rfc822_bytes,

@@ -12,7 +12,7 @@ use crate::domain::{
     ThreadId,
 };
 use crate::error::CoreError;
-use crate::net::ConnectionParams;
+use crate::net::{ConnectionParams, FetchedFullMessage};
 use crate::sync::ingest::{RawImapMessage, parse_imap_message_for_on_demand_body};
 
 impl CoreHandle {
@@ -69,7 +69,10 @@ impl CoreHandle {
                     continue;
                 };
                 match paths.read_blob_verified(&aid, &mid, &att.blob_uuid) {
-                    Ok(Some(bytes)) if mail_render::document::is_safe_raster_image(&bytes) => {
+                    Ok(Some(bytes))
+                        if crate::net::remote_images::validate_cid_raster_image_bytes(&bytes)
+                            .is_some() =>
+                    {
                         out.insert(norm_cid, bytes);
                     }
                     Ok(Some(_)) => {
@@ -259,76 +262,17 @@ impl CoreHandle {
             return Err(CoreError::BodyUnavailableOffline);
         };
 
-        let account = {
-            let aid = account_id.clone();
-            self.read_pool
-                .read("fetch_body_account", move |conn| {
-                    crate::store::load_account_summary_sync(conn, &aid)
-                })
-                .await?
-        }
-        .ok_or(CoreError::Validation("Account not found"))?;
-
-        let imap_password = {
-            let _edit_guard = self.keyring_edit_lock.lock().await;
-            let creds = Arc::clone(&self.credentials);
-            let aid = account_id.clone();
-            tokio::task::spawn_blocking(move || creds.get(&aid, CredentialSlot::ImapPass))
-                .await
-                .map_err(|_| CoreError::Runtime {
-                    op: "fetch_body_keyring",
-                    reason: "keyring_task_panicked",
-                })??
-        };
-
-        let params = ConnectionParams {
-            host: account.imap_host,
-            port: account.imap_port,
-            tls_mode: account.imap_tls_mode,
-            username: account.imap_username,
-            password: imap_password,
-        };
-
-        let map_offline = |err: CoreError| match err {
-            CoreError::ConnectionFailed { .. }
-            | CoreError::TlsError { .. }
-            | CoreError::Io { .. } => CoreError::BodyUnavailableOffline,
-            other => other,
-        };
-
-        let mut session = self
-            .imap
-            .open_sync_session(&params)
-            .await
-            .map_err(map_offline)?;
-
-        let selected = match session.select_mailbox(&remote_folder_name).await {
-            Ok(sel) => sel,
-            Err(err) => {
-                let _ = session.logout().await;
-                return Err(map_offline(err));
-            }
-        };
-
-        if let Some(expected_uv) = target.uidvalidity
-            && selected.uidvalidity != expected_uv
-        {
-            let _ = session.logout().await;
-            return Err(CoreError::BodyUnavailableOffline);
-        }
-
-        let fetched = match session.uid_fetch_rfc822(&[uid]).await {
-            Ok(items) => items,
-            Err(err) => {
-                let _ = session.logout().await;
-                return Err(map_offline(err));
-            }
-        };
-        let _ = session.logout().await;
-
-        let Some(full) = fetched.into_iter().find(|m| m.uid == uid) else {
-            return Err(CoreError::BodyUnavailableOffline);
-        };
+        let (selected_uidvalidity, full) = self
+            .fetch_remote_rfc822_on_priority_slot(
+                account_id,
+                &remote_folder_name,
+                uid,
+                target.uidvalidity,
+                "fetch_body_account",
+                "fetch_body_keyring",
+                || CoreError::BodyUnavailableOffline,
+            )
+            .await?;
 
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(CoreError::Runtime {
@@ -342,7 +286,7 @@ impl CoreHandle {
         let raw_msg = RawImapMessage {
             standard_folder: target.standard_folder,
             remote_folder_name,
-            uidvalidity: selected.uidvalidity,
+            uidvalidity: selected_uidvalidity,
             uid,
             internal_date_ms: full.internal_date_ms,
             size_bytes: full.size_bytes,
@@ -431,6 +375,97 @@ impl CoreHandle {
             }
         }
     }
+
+    /// Executes an on-demand RFC 822 fetch on an already-acquired 1-permit interactive priority
+    /// IMAP slot, preserving account lookup, serialized keyring access, UIDVALIDITY validation,
+    /// clean logout, and caller-specific offline error mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn fetch_remote_rfc822_on_priority_slot<F>(
+        &self,
+        account_id: &AccountId,
+        remote_folder_name: &str,
+        uid: u32,
+        expected_uidvalidity: Option<u32>,
+        account_op: &'static str,
+        keyring_op: &'static str,
+        offline_err: F,
+    ) -> Result<(u32, FetchedFullMessage), CoreError>
+    where
+        F: Fn() -> CoreError,
+    {
+        let account = {
+            let aid = account_id.clone();
+            self.read_pool
+                .read(account_op, move |conn| {
+                    crate::store::load_account_summary_sync(conn, &aid)
+                })
+                .await?
+        }
+        .ok_or(CoreError::Validation("Account not found"))?;
+
+        let imap_password = {
+            let _edit_guard = self.keyring_edit_lock.lock().await;
+            let creds = Arc::clone(&self.credentials);
+            let aid = account_id.clone();
+            tokio::task::spawn_blocking(move || creds.get(&aid, CredentialSlot::ImapPass))
+                .await
+                .map_err(|_| CoreError::Runtime {
+                    op: keyring_op,
+                    reason: "keyring_task_panicked",
+                })??
+        };
+
+        let params = ConnectionParams {
+            host: account.imap_host,
+            port: account.imap_port,
+            tls_mode: account.imap_tls_mode,
+            username: account.imap_username,
+            password: imap_password,
+        };
+
+        let map_offline = |err: CoreError| match err {
+            CoreError::ConnectionFailed { .. }
+            | CoreError::TlsError { .. }
+            | CoreError::Io { .. } => offline_err(),
+            other => other,
+        };
+
+        let mut session = self
+            .imap
+            .open_sync_session(&params)
+            .await
+            .map_err(map_offline)?;
+
+        let selected = match session.select_mailbox(remote_folder_name).await {
+            Ok(sel) => sel,
+            Err(err) => {
+                let _ = session.logout().await;
+                return Err(map_offline(err));
+            }
+        };
+
+        if let Some(expected_uv) = expected_uidvalidity
+            && selected.uidvalidity != expected_uv
+        {
+            let _ = session.logout().await;
+            return Err(offline_err());
+        }
+
+        let fetched = match session.uid_fetch_rfc822(&[uid]).await {
+            Ok(items) => items,
+            Err(err) => {
+                let _ = session.logout().await;
+                return Err(map_offline(err));
+            }
+        };
+        let _ = session.logout().await;
+
+        let Some(full) = fetched.into_iter().find(|m| m.uid == uid) else {
+            return Err(offline_err());
+        };
+
+        Ok((selected.uidvalidity, full))
+    }
 }
 
 #[cfg(test)]
@@ -483,7 +518,7 @@ mod tests {
         let acct_id = AccountId::new_v7();
         let msg_id = MessageId::new_v7();
         let blob_uuid = uuid::Uuid::new_v4().to_string();
-        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let png = valid_1x1_png();
 
         paths
             .write_blob_atomic(&acct_id, &msg_id, &blob_uuid, &png)
@@ -557,7 +592,7 @@ mod tests {
 
         let html = std::fs::read_to_string(&exported).expect("read exported html");
         assert!(
-            html.contains("src=\"data:image/png;base64,iVBORw0KGgoBAgME\""),
+            html.contains("src=\"data:image/png;base64,iVBORw0KGgo"),
             "expected inlined PNG cid data URI in exported snapshot:\n{html}"
         );
 
@@ -617,6 +652,160 @@ mod tests {
             }
         ));
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn valid_1x1_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 128, 255, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .expect("encode 1x1 png");
+        buf.into_inner()
+    }
+
+    fn crafted_png_bomb(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, type_and_data: &[u8]) {
+            let len = (type_and_data.len() - 4) as u32;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(type_and_data);
+            out.extend_from_slice(&crc32(type_and_data).to_be_bytes());
+        }
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut out, &ihdr);
+        push_chunk(&mut out, b"IDAT");
+        push_chunk(&mut out, b"IEND");
+        out
+    }
+
+    #[tokio::test]
+    async fn load_inline_cid_blobs_rejects_pixel_bomb_and_loads_valid_png() {
+        let root = std::env::temp_dir().join(format!(
+            "m41l-cid-pixel-bomb-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = AppPaths::from_root(root.join("m41-mail"));
+        let core = CoreHandle::boot_with_ports(
+            paths.clone(),
+            Arc::new(InMemoryCredentialStore::default()),
+            Arc::new(NoopImap),
+            Arc::new(NoopSmtp),
+        )
+        .await
+        .expect("boot core");
+
+        let acct_id = AccountId::new_v7();
+        let msg_id = MessageId::new_v7();
+        let valid_uuid = uuid::Uuid::new_v4().to_string();
+        let bomb_uuid = uuid::Uuid::new_v4().to_string();
+        let valid_png = valid_1x1_png();
+        let bomb_png = crafted_png_bomb(9000, 9000);
+
+        paths
+            .write_blob_atomic(&acct_id, &msg_id, &valid_uuid, &valid_png)
+            .expect("write valid png");
+        paths
+            .write_blob_atomic(&acct_id, &msg_id, &bomb_uuid, &bomb_png)
+            .expect("write bomb png");
+
+        {
+            let guard = core.store.lock().await;
+            let store = guard.as_ref().expect("store open");
+            let aid = acct_id.as_str().to_owned();
+            let mid = msg_id.as_str().to_owned();
+            let tid = crate::domain::ThreadId::new_v7().as_str().to_owned();
+            let v_uuid = valid_uuid.clone();
+            let b_uuid = bomb_uuid.clone();
+            let v_len = valid_png.len() as i64;
+            let b_len = bomb_png.len() as i64;
+            store
+                .write_immediate("seed_cid_pixel_bomb", move |tx| {
+                    tx.execute(
+                        "INSERT INTO accounts (
+                            account_id, display_name, provider_kind,
+                            imap_host, imap_port, imap_tls_mode, imap_username,
+                            smtp_host, smtp_port, smtp_tls_mode, smtp_username,
+                            auto_saves_sent, envelope_from_mode, sync_interval, notifications_enabled,
+                            created_at, created_at_ms, updated_at, updated_at_ms
+                         ) VALUES (?1, 'Test', 'custom', 'imap.test', 993, 'implicit_tls', 'u',
+                                   'smtp.test', 587, 'required_starttls', 'u', 0, 'sender_identity',
+                                   '5m', 1, '2026-12-05T00:00:00Z', 1000, '2026-12-05T00:00:00Z', 1000)",
+                        rusqlite::params![aid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO threads (
+                            thread_id, account_id, subject, snippet, latest_message_at,
+                            latest_message_at_ms, is_unread, is_starred, message_count,
+                            created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, 'Subj', 'Snip', '2026-12-05T00:00:00Z',
+                                   1000, 0, 0, 1, 1000, 1000)",
+                        rusqlite::params![tid, aid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO messages (
+                            message_id, account_id, thread_id, standard_folder,
+                            from_name, from_address, to_json, cc_json,
+                            subject, snippet, received_at, received_at_ms,
+                            size_bytes, is_unread, is_starred, has_attachments,
+                            body_state, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, 'inbox',
+                                   'Alice', 'a@test', '[]', '[]',
+                                   'Subj', 'Snip', '2026-12-05T00:00:00Z', 1000,
+                                   512, 0, 0, 0, 'Cached', 1000, 1000)",
+                        rusqlite::params![mid, aid, tid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO attachments (
+                            attachment_id, account_id, message_id, content_id, filename,
+                            mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                         ) VALUES ('att-valid', ?1, ?2, '<ok@test>', 'ok.png',
+                                   'image/png', ?3, 1, ?4, 'Cached')",
+                        rusqlite::params![aid, mid, v_len, v_uuid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO attachments (
+                            attachment_id, account_id, message_id, content_id, filename,
+                            mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                         ) VALUES ('att-bomb', ?1, ?2, '<bomb@test>', 'bomb.png',
+                                   'image/png', ?3, 1, ?4, 'Cached')",
+                        rusqlite::params![aid, mid, b_len, b_uuid],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("seed cid blobs");
+        }
+
+        let loaded = core
+            .load_inline_cid_blobs(&acct_id, &msg_id)
+            .await
+            .expect("load_inline_cid_blobs succeeds");
+        assert_eq!(loaded.get("ok@test"), Some(&valid_png));
+        assert!(
+            !loaded.contains_key("bomb@test"),
+            "9000x9000 PNG pixel-bomb cid blob must be rejected before decode"
+        );
+
+        core.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(root);
     }
 }

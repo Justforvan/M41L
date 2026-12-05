@@ -370,3 +370,253 @@ async fn open_and_save_attachment_on_demand_priority_slot_caches_blob_writes_mot
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn old_headers_only_html_fetch_body_loads_inline_cid_and_opens_remote_pdf() {
+    let (root, paths) = temp_paths("cross-story-fetch-body-cid-and-pdf");
+    let now_ms = Timestamp::now().as_millisecond();
+    // > 90 days old so initial sync stores it as `HeadersOnly`.
+    let old_ms = now_ms - 120 * 24 * 60 * 60 * 1_000;
+
+    // Valid 1x1 PNG (68 bytes) encoded as standard base64.
+    let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 128, 255, 255]));
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .expect("encode 1x1 png");
+    let expected_png = png_buf.into_inner();
+    let png_b64 = encode_base64_test(&expected_png);
+
+    let header_bytes = concat!(
+        "From: Reports <reports@example.com>\r\n",
+        "To: Alice <alice@example.com>\r\n",
+        "Subject: Archived HTML report\r\n",
+        "Message-ID: <old-html-cid-pdf@example.com>\r\n",
+        "Date: Thu, 06 Aug 2026 10:00:00 +0000\r\n",
+        "\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let rfc822_bytes = format!(
+        concat!(
+            "From: Reports <reports@example.com>\r\n",
+            "To: Alice <alice@example.com>\r\n",
+            "Subject: Archived HTML report\r\n",
+            "Message-ID: <old-html-cid-pdf@example.com>\r\n",
+            "Date: Thu, 06 Aug 2026 10:00:00 +0000\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix-outer\"\r\n",
+            "\r\n",
+            "--mix-outer\r\n",
+            "Content-Type: multipart/related; boundary=\"rel-inner\"\r\n",
+            "\r\n",
+            "--rel-inner\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>Archived report</p><img src=\"cid:logo@example.com\" alt=\"Logo\">\r\n",
+            "--rel-inner\r\n",
+            "Content-Type: image/png; name=\"logo.png\"\r\n",
+            "Content-ID: <logo@example.com>\r\n",
+            "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "{png_b64}\r\n",
+            "--rel-inner--\r\n",
+            "--mix-outer\r\n",
+            "Content-Type: application/pdf; name=\"annual.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"annual.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "aGVsbG8gcGRmIQ==\r\n",
+            "--mix-outer--\r\n"
+        ),
+        png_b64 = png_b64
+    )
+    .into_bytes();
+
+    let mut folders = HashMap::new();
+    folders.insert(
+        String::from("INBOX"),
+        MockFolder {
+            uidvalidity: 77,
+            special_use: None,
+            messages: vec![MockMessage {
+                uid: 201,
+                internal_date_ms: old_ms,
+                size_bytes: rfc822_bytes.len() as u64,
+                is_unread: true,
+                is_starred: false,
+                bodystructure: String::new(),
+                header_bytes,
+                rfc822_bytes,
+            }],
+        },
+    );
+
+    let imap = Arc::new(MockImapBackend::new(MockImapState {
+        folders,
+        supports_idle: false,
+        ..MockImapState::default()
+    }));
+    let creds = Arc::new(InMemoryCredentialStore::default());
+    let smtp = Arc::new(OkSmtpBackend);
+    let timing = SyncTimingConfig {
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(200),
+        max_idle_cycle: Duration::from_millis(200),
+        poll_override: Some(Duration::from_secs(3600)),
+    };
+
+    let core = Arc::new(
+        CoreHandle::boot_with_ports_hook_and_timing(
+            paths.clone(),
+            creds,
+            Arc::clone(&imap) as Arc<dyn crate::net::ImapBackend>,
+            smtp,
+            Arc::new(NoopAccountRemovalHook),
+            timing,
+        )
+        .await
+        .expect("boot core"),
+    );
+
+    let account = core
+        .add_account(sample_add_request())
+        .await
+        .expect("add account");
+    let _ = core
+        .update_account_preferences(
+            &account.account_id,
+            crate::domain::AccountPreferenceUpdate::SetSyncInterval {
+                sync_interval: SyncInterval::Manual,
+            },
+        )
+        .await
+        .expect("set manual");
+    core.manual_sync(Some(account.account_id.clone()))
+        .await
+        .expect("initial manual sync");
+
+    let mut thread_id = None;
+    for _ in 0..40 {
+        let page = core
+            .list_threads_page(ThreadListQuery {
+                scope: MailboxScope::Account(account.account_id.clone()),
+                folder: StandardFolder::Inbox,
+                limit: 10,
+                offset: 0,
+                unread_only: false,
+                starred_only: false,
+                search_query: None,
+            })
+            .await
+            .expect("list threads");
+        if let Some(row) = page.rows.first() {
+            thread_id = Some(row.thread_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let thread_id = thread_id.expect("synced old thread");
+
+    // 1. Initial sync stored the >90-day message as `HeadersOnly`.
+    let initial_detail = core
+        .load_thread_detail(&thread_id, StandardFolder::Inbox)
+        .await
+        .expect("load detail")
+        .expect("detail");
+    let msg = &initial_detail.messages[0];
+    assert_eq!(msg.body_state, crate::domain::MessageBodyState::HeadersOnly);
+    assert!(msg.attachments.is_empty());
+
+    // 2. On-demand `fetch_body` caches the HTML body + inline CID blob and records only the
+    //    non-inline PDF as `RemoteOnly` in `attachments`.
+    let fetched = core
+        .fetch_body(&account.account_id, &msg.message_id)
+        .await
+        .expect("fetch_body succeeds");
+    assert_eq!(fetched.body_state, crate::domain::MessageBodyState::Cached);
+    assert!(
+        fetched
+            .raw_html
+            .as_deref()
+            .is_some_and(|h| h.contains("cid:logo@example.com"))
+    );
+    assert_eq!(fetched.attachments.len(), 1);
+    let pdf_att = &fetched.attachments[0];
+    assert_eq!(pdf_att.filename, "annual.pdf");
+    assert_eq!(pdf_att.blob_state, AttachmentBlobState::RemoteOnly);
+
+    // 3. `load_inline_cid_blobs` loads the validated inline 1x1 PNG from local blobs/.
+    let cid_blobs = core
+        .load_inline_cid_blobs(&account.account_id, &msg.message_id)
+        .await
+        .expect("load_inline_cid_blobs succeeds");
+    assert_eq!(cid_blobs.get("logo@example.com"), Some(&expected_png));
+
+    // 4. `open_attachment` downloads, caches, and stages `annual.pdf` with MotW `:Zone.Identifier`,
+    //    leaving the inline CID excluded from non-inline `attachments`.
+    let staged_pdf = core
+        .open_attachment(&account.account_id, &msg.message_id, &pdf_att.attachment_id)
+        .await
+        .expect("open_attachment succeeds");
+    assert_eq!(
+        std::fs::read(&staged_pdf).expect("read staged pdf"),
+        b"hello pdf!"
+    );
+    let mut ads = staged_pdf.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    assert_eq!(
+        std::fs::read_to_string(PathBuf::from(ads)).expect("read MotW"),
+        "[ZoneTransfer]\r\nZoneId=3\r\n"
+    );
+    assert!(
+        paths
+            .blob_path(
+                &account.account_id,
+                &msg.message_id,
+                pdf_att.attachment_id.as_str()
+            )
+            .exists()
+    );
+
+    let final_detail = core
+        .load_thread_detail(&thread_id, StandardFolder::Inbox)
+        .await
+        .expect("reload detail")
+        .expect("detail");
+    assert_eq!(final_detail.messages[0].attachments.len(), 1);
+    assert_eq!(final_detail.messages[0].attachments[0].filename, "annual.pdf");
+    assert_eq!(
+        final_detail.messages[0].attachments[0].blob_state,
+        AttachmentBlobState::Cached
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn encode_base64_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}

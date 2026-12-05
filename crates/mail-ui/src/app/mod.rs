@@ -754,7 +754,7 @@ fn default_open_external_url(url: &str) {
 
 fn default_open_local_path(path: &Path) -> bool {
     if open::that_detached(path).is_err() {
-        tracing::warn!(target: "mail_ui::browser_fallback", "browser_fallback_open_failed");
+        tracing::warn!(target: "mail_ui::os_open", "local_path_open_failed");
         false
     } else {
         true

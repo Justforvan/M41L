@@ -114,10 +114,11 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
     assert!(session.cid_image("evil-svg").is_none());
     assert_eq!(
         session.remote_image_urls(),
-        &[
-            String::from("https://tracker.example/p.gif"),
-            String::from("https://cdn.example/remote.png"),
-        ]
+        &[String::from("https://cdn.example/remote.png")]
+    );
+    assert_eq!(
+        session.stripped_css_remote_urls(),
+        &[String::from("https://tracker.example/p.gif")]
     );
 
     let html_seq = state.message_view.html_seq;
@@ -397,11 +398,35 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
         0
     );
 
+    // Offline / empty remote image fetch keeps `allow_remote_images` unset so `Load images`
+    // remains visible and retryable, and surfaces a calm per-message notice.
+    let remote_seq = state.message_view.remote_images_seq;
+    let _ = state.update(Message::RemoteImagesLoaded(
+        remote_seq,
+        mid_html.clone(),
+        Ok(HashMap::new()),
+    ));
+    assert!(!state.message_view.allow_remote_images.contains(&mid_html));
+    assert!(!state.message_view.loading_remote_images.contains(&mid_html));
+    assert_eq!(
+        state
+            .message_view
+            .remote_image_notices
+            .get(&mid_html)
+            .copied(),
+        Some(crate::app::message_view::REMOTE_IMAGES_UNAVAILABLE_NOTICE)
+    );
+    let _ = state.view();
+
+    // Retry succeeds: clears notice and populates `allow_remote_images` + `remote_handles`.
+    let retry_task = state.update(Message::LoadRemoteImages(mid_html.clone()));
+    assert!(retry_task.units() > 0);
+    assert!(!state.message_view.remote_image_notices.contains_key(&mid_html));
+
     // Deliver validated PNG blob keyed by exact pre-redirect URL.
     let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
     let mut blobs = HashMap::new();
     blobs.insert(String::from("https://cdn.example/chart.png"), png_bytes.clone());
-    let remote_seq = state.message_view.remote_images_seq;
     let _ = state.update(Message::RemoteImagesLoaded(
         remote_seq,
         mid_html.clone(),
@@ -409,6 +434,7 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
     ));
     assert!(state.message_view.allow_remote_images.contains(&mid_html));
     assert!(!state.message_view.loading_remote_images.contains(&mid_html));
+    assert!(!state.message_view.remote_image_notices.contains_key(&mid_html));
     if let Some(MessageHtmlState::Ready(prepared)) = state.message_view.html_states.get(&mid_html) {
         assert_eq!(
             prepared.session.remote_image("https://cdn.example/chart.png"),

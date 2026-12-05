@@ -650,7 +650,14 @@ async fn core_handle_load_inline_cid_blobs_filters_raster_handles_partial_failur
     let tid = ThreadId::new_v7();
     let mid = MessageId::new_v7();
 
-    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9, 0];
+    let png_bytes = {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 128, 255, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .expect("encode 1x1 png");
+        buf.into_inner()
+    };
     let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".to_vec();
     let png_uuid = uuid::Uuid::now_v7().to_string();
     let svg_uuid = uuid::Uuid::now_v7().to_string();
