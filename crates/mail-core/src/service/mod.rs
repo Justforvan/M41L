@@ -262,6 +262,77 @@ impl CoreHandle {
             .await
     }
 
+    /// Loads cached local inline `cid:` raster blobs for one message strictly from local `blobs/`
+    /// with junction/reparse-point verification and zero network calls.
+    ///
+    /// Returns a map keyed by normalized lowercased Content-ID (`cid:` and `<...>` stripped),
+    /// accepting only verified raster formats (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`).
+    pub async fn load_inline_cid_blobs(
+        &self,
+        account_id: &AccountId,
+        message_id: &MessageId,
+    ) -> Result<std::collections::HashMap<String, Vec<u8>>, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "load_inline_cid_blobs",
+                reason: "core_shut_down",
+            });
+        }
+        let aid = account_id.clone();
+        let mid = message_id.clone();
+        let attachments = self
+            .read_pool
+            .read("load_inline_cid_attachments", move |conn| {
+                crate::store::load_inline_cid_attachments_sync(conn, &aid, &mid)
+            })
+            .await?;
+
+        if attachments.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+
+        let paths = self.paths.clone();
+        let aid = account_id.clone();
+        let mid = message_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut out = std::collections::HashMap::new();
+            for att in attachments {
+                let Some(norm_cid) = mail_render::document::normalize_cid(&att.content_id) else {
+                    continue;
+                };
+                match paths.read_blob_verified(&aid, &mid, &att.blob_uuid) {
+                    Ok(Some(bytes)) if mail_render::document::is_safe_raster_image(&bytes) => {
+                        out.insert(norm_cid, bytes);
+                    }
+                    Ok(Some(_)) => {
+                        tracing::debug!(
+                            target: "mail_core::cid",
+                            account_id = %aid,
+                            message_id = %mid,
+                            "inline_cid_non_raster_rejected"
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mail_core::cid",
+                            account_id = %aid,
+                            message_id = %mid,
+                            error = %err,
+                            "inline_cid_blob_read_rejected"
+                        );
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|_| CoreError::Runtime {
+            op: "load_inline_cid_blobs",
+            reason: "blob_task_panicked",
+        })?
+    }
+
     /// Loads an uncached `HeadersOnly` message body on demand using the `1`-permit interactive
     /// priority IMAP slot, writes inline blobs via Copy-Commit-Sweep, persists `message_bodies`,
     /// `body_state = 'Cached'`, and `messages_fts` (`<= 256 KB` UTF-8) in one `BEGIN IMMEDIATE`

@@ -2,7 +2,10 @@
 //!
 //! Enforces zero GUI, network, disk, SQLite, or `mail-core` dependencies.
 
+pub mod document;
+pub mod links;
 pub mod plain;
+pub mod sanitize;
 
 use thiserror::Error;
 

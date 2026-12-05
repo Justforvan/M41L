@@ -26,6 +26,8 @@ use mail_core::domain::{
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
+use mail_render::document::EmailDocumentSession;
+use mail_render::links::MailtoTarget;
 
 #[cfg(test)]
 use self::events::{CoreSubKey, core_event_stream};
@@ -78,6 +80,9 @@ pub struct AppState {
     restored_focus: Option<FocusTarget>,
     mailbox: MailboxListState,
     message_view: MessageViewState,
+    last_mailto_effect: Option<MailtoTarget>,
+    #[cfg(test)]
+    opened_external_urls: Vec<String>,
 }
 
 /// Messages driving `AppState` transitions.
@@ -183,6 +188,8 @@ pub enum Message {
     BodyFetched(u64, MessageId, Result<FetchedBodyDetail, BodyFetchError>),
     ReadingViewTriageRequested(ThreadTriageAction),
     ReadingViewTriageCompleted(Result<TriageOutcome, String>),
+    HtmlSessionPrepared(u64, MessageId, Result<EmailDocumentSession, &'static str>),
+    OpenHyperlink(String),
 }
 
 impl AppState {
@@ -217,6 +224,9 @@ impl AppState {
             restored_focus: None,
             mailbox: MailboxListState::new(),
             message_view: MessageViewState::new(),
+            last_mailto_effect: None,
+            #[cfg(test)]
+            opened_external_urls: Vec::new(),
         };
         let init_task = if state.surface == ActiveSurface::MailboxList {
             state.reload_mailbox_data_task()
@@ -589,6 +599,22 @@ impl AppState {
             Message::ReadingViewTriageCompleted(result) => {
                 self.handle_message_view_triage_completed(result)
             }
+            Message::HtmlSessionPrepared(seq, message_id, result) => {
+                self.handle_html_session_prepared(seq, message_id, result)
+            }
+            Message::OpenHyperlink(raw_url) => self.handle_open_hyperlink(raw_url),
+        }
+    }
+
+    pub(in crate::app) fn open_external_url(&mut self, url: &str) {
+        #[cfg(test)]
+        {
+            let _ = default_open_external_url;
+            self.opened_external_urls.push(url.to_owned());
+        }
+        #[cfg(not(test))]
+        {
+            default_open_external_url(url);
         }
     }
 
@@ -623,6 +649,12 @@ impl AppState {
         self.error_banner
             .as_deref()
             .map(widgets::view_error_banner)
+    }
+}
+
+fn default_open_external_url(url: &str) {
+    if open::that_detached(url).is_err() {
+        tracing::warn!(target: "mail_ui::links", "external_url_open_failed");
     }
 }
 

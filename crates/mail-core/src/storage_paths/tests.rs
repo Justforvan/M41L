@@ -777,3 +777,63 @@ fn write_blob_atomic_and_gc_orphan_blobs_enforce_traversal_junction_and_lock_gua
     let _ = std::fs::remove_dir(&acct_junction);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn read_blob_verified_rejects_junctions_and_ads_colon() {
+    use crate::domain::MessageId;
+
+    let root = unique_temp_dir("read-blob-verified-junction");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let acct = AccountId::new_v7();
+    let msg = MessageId::new_v7();
+
+    // Reject Windows NTFS Alternate Data Stream `:` in blob_uuid on both write and read.
+    let ads_read_err = paths
+        .read_blob_verified(&acct, &msg, "good:Zone.Identifier")
+        .expect_err("colon in blob_uuid must be rejected on read");
+    assert!(matches!(
+        ads_read_err,
+        CoreError::PathRejected {
+            op: "read_blob_verified",
+            reason: "invalid_blob_uuid"
+        }
+    ));
+    let ads_write_err = paths
+        .write_blob_atomic(&acct, &msg, "good:Zone.Identifier", b"x")
+        .expect_err("colon in blob_uuid must be rejected on write");
+    assert!(matches!(
+        ads_write_err,
+        CoreError::PathRejected {
+            op: "write_blob_atomic",
+            reason: "invalid_blob_uuid"
+        }
+    ));
+
+    // Reject NTFS junction in account blobs directory.
+    let external_target = root.join("external-target");
+    std::fs::create_dir_all(external_target.join(msg.as_str())).expect("create external target");
+    std::fs::write(
+        external_target.join(msg.as_str()).join("valid-uuid.bin"),
+        b"secret",
+    )
+    .expect("write external file");
+
+    let acct_junction = paths.blobs_dir().join(acct.as_str());
+    create_junction(&acct_junction, &external_target);
+
+    let junc_err = paths
+        .read_blob_verified(&acct, &msg, "valid-uuid")
+        .expect_err("junction dir must be rejected on read");
+    assert!(matches!(
+        junc_err,
+        CoreError::PathRejected {
+            op: "read_blob_verified",
+            ..
+        }
+    ));
+
+    let _ = std::fs::remove_dir(&acct_junction);
+    let _ = std::fs::remove_dir_all(&root);
+}

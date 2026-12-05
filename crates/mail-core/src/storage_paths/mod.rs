@@ -155,7 +155,7 @@ impl AppPaths {
         bytes: &[u8],
     ) -> Result<PathBuf, CoreError> {
         if blob_uuid.is_empty()
-            || blob_uuid.contains(['/', '\\', '.', '\0'])
+            || blob_uuid.contains(['/', '\\', '.', ':', '\0'])
             || blob_uuid.chars().any(char::is_control)
         {
             return Err(CoreError::PathRejected {
@@ -202,6 +202,62 @@ impl AppPaths {
         }
 
         Ok(final_path)
+    }
+
+    /// Reads a cached blob from `blobs/<account_id>/<message_id>/<blob_uuid>.bin` while rejecting
+    /// invalid UUIDs and NTFS reparse points along the directory chain and file itself.
+    pub fn read_blob_verified(
+        &self,
+        account_id: &AccountId,
+        message_id: &MessageId,
+        blob_uuid: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        if blob_uuid.is_empty()
+            || blob_uuid.contains(['/', '\\', '.', ':', '\0'])
+            || blob_uuid.chars().any(char::is_control)
+        {
+            return Err(CoreError::PathRejected {
+                op: "read_blob_verified",
+                reason: "invalid_blob_uuid",
+            });
+        }
+
+        let blobs_root = self.blobs_dir();
+        let account_dir = blobs_root.join(account_id.as_str());
+        let message_dir = account_dir.join(message_id.as_str());
+
+        for dir in [
+            self.root.as_path(),
+            blobs_root.as_path(),
+            account_dir.as_path(),
+            message_dir.as_path(),
+        ] {
+            if check_non_reparse_dir(dir, "read_blob_verified")?.is_none() {
+                return Ok(None);
+            }
+        }
+
+        let final_path = message_dir.join(format!("{blob_uuid}.bin"));
+        let meta = match fs::symlink_metadata(&final_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::from_io("read_blob_verified_meta", &err)),
+        };
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(CoreError::PathRejected {
+                op: "read_blob_verified",
+                reason: "reparse_point_rejected",
+            });
+        }
+        if !meta.is_file() {
+            return Ok(None);
+        }
+
+        match fs::read(&final_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CoreError::from_io("read_blob_verified", &err)),
+        }
     }
 
     /// Startup orphan-blob garbage collector for `blobs/<account_id>/<message_id>/<blob_uuid>.bin`.

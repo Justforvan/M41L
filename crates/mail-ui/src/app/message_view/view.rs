@@ -6,7 +6,8 @@ use mail_core::domain::{
     MessageBodyState, StandardFolder, ThreadDetail, ThreadMessageDetail, ThreadTriageAction,
 };
 
-use super::MessageBodyFetchStatus;
+use super::html_view::{view_html_paper_frame, view_selectable_plain_body};
+use super::{MessageBodyFetchStatus, MessageHtmlState};
 use crate::app::mailbox_list::{
     RowTriageControl, format_row_timestamp, triage_controls_for_folder,
 };
@@ -258,17 +259,20 @@ impl AppState {
             .width(Fill);
 
         let body_el: Element<'a, Message> = match msg.body_state {
-            MessageBodyState::Cached => container(
-                text(msg.body_plain.as_str())
-                    .size(tokens::BODY_LG.size)
-                    .line_height(tokens::BODY_LG.line_height)
-                    .font(tokens::BODY_LG.font)
-                    .color(tokens::INK_PRIMARY)
-                    .width(Fill),
-            )
-            .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
-            .width(Fill)
-            .into(),
+            MessageBodyState::Cached => {
+                let has_html = msg.raw_html.as_deref().is_some_and(|h| !h.trim().is_empty());
+                if has_html {
+                    match self.message_view.html_states.get(&msg.message_id) {
+                        Some(MessageHtmlState::Ready(prepared)) => view_html_paper_frame(prepared),
+                        Some(MessageHtmlState::DegradedPlain(fallback)) => {
+                            view_selectable_plain_body(fallback.as_str())
+                        }
+                        Some(MessageHtmlState::Preparing) | None => view_body_skeleton_lines(),
+                    }
+                } else {
+                    view_selectable_plain_body(msg.body_plain.as_str())
+                }
+            }
             MessageBodyState::HeadersOnly => match self.message_view.body_statuses.get(&msg.message_id)
             {
                 Some(MessageBodyFetchStatus::Offline) => container(view_info_banner_with_action(

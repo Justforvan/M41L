@@ -18,6 +18,41 @@ use crate::store::sync::{
 };
 use crate::sync::ingest::{BodyState, ParsedMessage};
 
+/// Inline cached attachment coordinate used to load local `cid:` image bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineCidAttachment {
+    pub content_id: String,
+    pub blob_uuid: String,
+}
+
+/// Loads cached inline `cid:` attachment coordinates for one message strictly on `ReadPool`.
+pub(crate) fn load_inline_cid_attachments_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    message_id: &MessageId,
+) -> rusqlite::Result<Vec<InlineCidAttachment>> {
+    with_read_txn(conn, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT content_id, blob_uuid \
+             FROM attachments \
+             WHERE account_id = ?1 \
+               AND message_id = ?2 \
+               AND is_inline = 1 \
+               AND blob_state = 'Cached' \
+               AND content_id IS NOT NULL \
+               AND blob_uuid IS NOT NULL \
+             ORDER BY attachment_id ASC",
+        )?;
+        stmt.query_map(params![account_id.as_str(), message_id.as_str()], |row| {
+            Ok(InlineCidAttachment {
+                content_id: row.get(0)?,
+                blob_uuid: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })
+}
+
 /// Metadata needed to perform an on-demand IMAP `UID FETCH` for a single message.
 #[derive(Debug, Clone)]
 pub(crate) struct MessageFetchTarget {

@@ -162,6 +162,7 @@ pub const CANVAS_GUTTER_TOP: f32 = 28.0;
 /// `76ch` plain-text reading prose cap at `16px` Plus Jakarta Sans.
 pub const CANVAS_PROSE_MAX_WIDTH: f32 = 668.0;
 pub const CANVAS_HTML_FRAME: f32 = 920.0;
+pub const HTML_PAPER_MAX_WIDTH: f32 = CANVAS_HTML_FRAME;
 pub const CANVAS_MAX_AUTH: f32 = 440.0;
 pub const MODAL_MAX_WIDTH: f32 = 420.0;
 
@@ -292,6 +293,7 @@ mod tests {
     #[test]
     fn layout_tokens_match_design_spine() {
         assert_eq!(CANVAS_PROSE_MAX_WIDTH, 668.0);
+        assert_eq!(HTML_PAPER_MAX_WIDTH, 920.0);
         assert_eq!(CANVAS_MAX_AUTH, 440.0);
         assert_eq!(MODAL_MAX_WIDTH, 420.0);
         const { assert!(LAYER_3_SHADOW.blur_radius > 0.0) };

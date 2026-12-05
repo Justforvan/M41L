@@ -421,3 +421,295 @@ fn on_demand_body_over_25mb_caches_body_without_inline_attachments() {
             .is_some_and(|s| s.contains("Readable body over cap."))
     );
 }
+
+#[tokio::test]
+async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_svg() {
+    use crate::store::load_inline_cid_attachments_sync;
+
+    let (root, paths) = temp_paths("inline-cid-blobs");
+    let store = SqliteStore::open(paths.clone()).await.expect("open store");
+    let acct_id = AccountId::new_v7();
+    let tid = ThreadId::new_v7();
+    let mid = MessageId::new_v7();
+
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec();
+    let png_blob_uuid = uuid::Uuid::now_v7().to_string();
+    let svg_blob_uuid = uuid::Uuid::now_v7().to_string();
+
+    paths
+        .write_blob_atomic(&acct_id, &mid, &png_blob_uuid, &png_bytes)
+        .expect("write png blob");
+    paths
+        .write_blob_atomic(&acct_id, &mid, &svg_blob_uuid, &svg_bytes)
+        .expect("write svg blob");
+
+    {
+        let acct = acct_id.clone();
+        let tid_c = tid.clone();
+        let mid_c = mid.clone();
+        let png_uuid = png_blob_uuid.clone();
+        let svg_uuid = svg_blob_uuid.clone();
+        store
+            .write_immediate("seed_inline_cids", move |conn| {
+                insert_test_account(conn, acct.as_str())?;
+                conn.execute(
+                    "INSERT INTO threads (
+                        thread_id, account_id, subject, snippet, latest_message_at,
+                        latest_message_at_ms, is_unread, is_starred, message_count,
+                        created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, 'Inline CID test', '', '2026-12-05T10:00:00Z',
+                               1000, 0, 0, 1, 1000, 1000)",
+                    params![tid_c.as_str(), acct.as_str()],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        from_name, from_address, to_json, cc_json,
+                        subject, snippet, received_at, received_at_ms,
+                        size_bytes, is_unread, is_starred, has_attachments,
+                        body_state, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, 'inbox',
+                               'Sender', 'sender@example.test', '[]', '[]',
+                               'Inline CID test', '', '2026-12-05T10:00:00Z', 1000,
+                               512, 0, 0, 1, 'Cached', 1000, 1000)",
+                    params![mid_c.as_str(), acct.as_str(), tid_c.as_str()],
+                )?;
+                // Cached inline PNG
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('att-1', ?1, ?2, '<Logo@Example.COM>', 'logo.png',
+                               'image/png', 12, 1, ?3, 'Cached')",
+                    params![acct.as_str(), mid_c.as_str(), png_uuid],
+                )?;
+                // Cached inline SVG (should be rejected by raster check)
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('att-2', ?1, ?2, '<Evil@Example.COM>', 'evil.svg',
+                               'image/svg+xml', 64, 1, ?3, 'Cached')",
+                    params![acct.as_str(), mid_c.as_str(), svg_uuid],
+                )?;
+                // Non-inline attachment (must be excluded by query)
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('att-3', ?1, ?2, '<Doc@Example.COM>', 'doc.pdf',
+                               'application/pdf', 100, 0, NULL, 'RemoteOnly')",
+                    params![acct.as_str(), mid_c.as_str()],
+                )?;
+                // RemoteOnly inline attachment (must be excluded by query)
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('att-4', ?1, ?2, '<Remote@Example.COM>', 'remote.png',
+                               'image/png', 100, 1, NULL, 'RemoteOnly')",
+                    params![acct.as_str(), mid_c.as_str()],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed inline cids");
+    }
+
+    let aid_q = acct_id.clone();
+    let mid_q = mid.clone();
+    let rows = store
+        .read_pool()
+        .read("load_inline_cid_attachments", move |conn| {
+            load_inline_cid_attachments_sync(conn, &aid_q, &mid_q)
+        })
+        .await
+        .expect("query inline cid rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].content_id, "<Logo@Example.COM>");
+    assert_eq!(rows[1].content_id, "<Evil@Example.COM>");
+
+    // Verified blob read accepts valid UUID and rejects traversal UUID.
+    assert_eq!(
+        paths
+            .read_blob_verified(&acct_id, &mid, &png_blob_uuid)
+            .expect("read png"),
+        Some(png_bytes.clone())
+    );
+    assert!(
+        paths
+            .read_blob_verified(&acct_id, &mid, "../escape")
+            .is_err()
+    );
+
+    // SVG is rejected by raster validator while PNG is accepted.
+    let svg_read = paths
+        .read_blob_verified(&acct_id, &mid, &svg_blob_uuid)
+        .expect("read svg")
+        .expect("svg bytes present");
+    assert!(mail_render::document::is_safe_raster_image(&png_bytes));
+    assert!(!mail_render::document::is_safe_raster_image(&svg_read));
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn core_handle_load_inline_cid_blobs_filters_raster_handles_partial_failure_and_rejects_after_shutdown() {
+    use std::sync::Arc;
+
+    use crate::credentials::InMemoryCredentialStore;
+    use crate::error::CoreError;
+    use crate::net::{BoxFuture, ConnectionParams, ImapBackend, SmtpBackend};
+    use crate::service::CoreHandle;
+
+    struct NoopImap;
+    impl ImapBackend for NoopImap {
+        fn verify_connection<'a>(
+            &'a self,
+            _params: &'a ConnectionParams,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct NoopSmtp;
+    impl SmtpBackend for NoopSmtp {
+        fn verify_connection<'a>(
+            &'a self,
+            _params: &'a ConnectionParams,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let (root, paths) = temp_paths("core-load-inline-cid-blobs");
+    let acct_id = AccountId::new_v7();
+    let tid = ThreadId::new_v7();
+    let mid = MessageId::new_v7();
+
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9, 0];
+    let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".to_vec();
+    let png_uuid = uuid::Uuid::now_v7().to_string();
+    let svg_uuid = uuid::Uuid::now_v7().to_string();
+    let missing_uuid = uuid::Uuid::now_v7().to_string();
+
+    // Seed DB + local blobs before booting CoreHandle.
+    {
+        let store = SqliteStore::open(paths.clone()).await.expect("open store");
+        paths
+            .write_blob_atomic(&acct_id, &mid, &png_uuid, &png_bytes)
+            .expect("write png");
+        paths
+            .write_blob_atomic(&acct_id, &mid, &svg_uuid, &svg_bytes)
+            .expect("write svg");
+
+        let acct = acct_id.clone();
+        let tid_c = tid.clone();
+        let mid_c = mid.clone();
+        let png_u = png_uuid.clone();
+        let svg_u = svg_uuid.clone();
+        let miss_u = missing_uuid.clone();
+        store
+            .write_immediate("seed_service_cid", move |conn| {
+                insert_test_account(conn, acct.as_str())?;
+                conn.execute(
+                    "INSERT INTO threads (
+                        thread_id, account_id, subject, snippet, latest_message_at,
+                        latest_message_at_ms, is_unread, is_starred, message_count,
+                        created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, 'CID service', '', '2026-12-05T10:00:00Z',
+                               1000, 0, 0, 1, 1000, 1000)",
+                    params![tid_c.as_str(), acct.as_str()],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        from_name, from_address, to_json, cc_json,
+                        subject, snippet, received_at, received_at_ms,
+                        size_bytes, is_unread, is_starred, has_attachments,
+                        body_state, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, 'inbox',
+                               'Sender', 'sender@example.test', '[]', '[]',
+                               'CID service', '', '2026-12-05T10:00:00Z', 1000,
+                               512, 0, 0, 1, 'Cached', 1000, 1000)",
+                    params![mid_c.as_str(), acct.as_str(), tid_c.as_str()],
+                )?;
+                // Valid inline PNG
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('s-1', ?1, ?2, '<Logo%40Example.COM>', 'logo.png',
+                               'image/png', 12, 1, ?3, 'Cached')",
+                    params![acct.as_str(), mid_c.as_str(), png_u],
+                )?;
+                // Inline SVG (must be filtered out)
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('s-2', ?1, ?2, '<Evil@Example.COM>', 'evil.svg',
+                               'image/svg+xml', 44, 1, ?3, 'Cached')",
+                    params![acct.as_str(), mid_c.as_str(), svg_u],
+                )?;
+                // Missing blob file on disk (partial failure must not abort valid PNG)
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('s-3', ?1, ?2, '<Missing@Example.COM>', 'missing.png',
+                               'image/png', 12, 1, ?3, 'Cached')",
+                    params![acct.as_str(), mid_c.as_str(), miss_u],
+                )?;
+                // Bad blob_uuid with ADS colon (partial error must not abort valid PNG)
+                conn.execute(
+                    "INSERT INTO attachments (
+                        attachment_id, account_id, message_id, content_id, filename,
+                        mime_type, size_bytes, is_inline, blob_uuid, blob_state
+                     ) VALUES ('s-4', ?1, ?2, '<Bad@Example.COM>', 'bad.png',
+                               'image/png', 12, 1, 'bad:stream', 'Cached')",
+                    params![acct.as_str(), mid_c.as_str()],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed");
+        store.shutdown().await.expect("close seed store");
+    }
+
+    let core = CoreHandle::boot_with_ports(
+        paths,
+        Arc::new(InMemoryCredentialStore::new()),
+        Arc::new(NoopImap),
+        Arc::new(NoopSmtp),
+    )
+    .await
+    .expect("boot core");
+
+    let blobs = core
+        .load_inline_cid_blobs(&acct_id, &mid)
+        .await
+        .expect("load_inline_cid_blobs succeeds");
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(blobs.get("logo@example.com"), Some(&png_bytes));
+    assert!(!blobs.contains_key("evil@example.com"));
+    assert!(!blobs.contains_key("missing@example.com"));
+    assert!(!blobs.contains_key("bad@example.com"));
+
+    core.shutdown().await.expect("shutdown");
+
+    let post_shutdown = core
+        .load_inline_cid_blobs(&acct_id, &mid)
+        .await
+        .expect_err("must reject after shutdown");
+    assert!(matches!(
+        post_shutdown,
+        CoreError::Runtime {
+            reason: "core_shut_down",
+            ..
+        }
+    ));
+
+    let _ = std::fs::remove_dir_all(root);
+}

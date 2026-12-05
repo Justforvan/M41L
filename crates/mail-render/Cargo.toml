@@ -12,4 +12,8 @@ default = []
 blitz = []
 
 [dependencies]
+ammonia = { workspace = true }
+cssparser = { workspace = true }
+html5ever = { workspace = true }
 thiserror = { workspace = true }
+url = { workspace = true }

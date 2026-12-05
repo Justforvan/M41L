@@ -1,5 +1,6 @@
 //! Focused single-canvas thread reading view state and MVU handlers.
 
+mod html_view;
 mod view;
 
 use std::collections::HashMap;
@@ -12,7 +13,14 @@ use mail_core::domain::{
     ThreadId, ThreadTriageAction, TriageOutcome,
 };
 use mail_core::error::CoreError;
+use mail_render::document::EmailDocumentSession;
+use mail_render::links::{ValidatedLink, validate_hyperlink};
 
+pub use self::html_view::{MessageHtmlState, PreparedHtmlSession};
+#[cfg(test)]
+pub(in crate::app) use self::html_view::{
+    prepare_html_session_blocking, run_with_panic_containment,
+};
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
 
 /// Redacted error classification for on-demand `fetch_body` calls.
@@ -42,6 +50,8 @@ pub struct MessageViewState {
     pub manual_unread_requested: bool,
     pub body_fetch_seq: u64,
     pub body_statuses: HashMap<MessageId, MessageBodyFetchStatus>,
+    pub html_seq: u64,
+    pub html_states: HashMap<MessageId, MessageHtmlState>,
     pub in_flight_triage: usize,
     pub scrollable_id: Id,
 }
@@ -59,6 +69,8 @@ impl MessageViewState {
             manual_unread_requested: false,
             body_fetch_seq: 0,
             body_statuses: HashMap::new(),
+            html_seq: 0,
+            html_states: HashMap::new(),
             in_flight_triage: 0,
             scrollable_id: Id::unique(),
         }
@@ -74,6 +86,8 @@ impl MessageViewState {
         self.manual_unread_requested = false;
         self.body_fetch_seq = self.body_fetch_seq.wrapping_add(1);
         self.body_statuses.clear();
+        self.html_seq = self.html_seq.wrapping_add(1);
+        self.html_states.clear();
     }
 }
 
@@ -115,6 +129,8 @@ impl AppState {
         self.message_view.manual_unread_requested = false;
         self.message_view.body_statuses.clear();
         self.message_view.body_fetch_seq = self.message_view.body_fetch_seq.wrapping_add(1);
+        self.message_view.html_states.clear();
+        self.message_view.html_seq = self.message_view.html_seq.wrapping_add(1);
 
         let mut tasks = Vec::with_capacity(2);
         let row_is_unread = self
@@ -244,11 +260,23 @@ impl AppState {
                     detail.is_unread = detail.messages.iter().any(|m| m.is_unread);
                 }
 
-                // Clear status entries for messages that are now cached, and auto-fetch any
-                // newly observed `HeadersOnly` messages via the priority IMAP slot.
+                // Clear status entries for messages that are now cached, auto-fetch any newly
+                // observed `HeadersOnly` messages, and prepare sanitized HTML sessions on
+                // `spawn_blocking` for cached HTML messages.
                 for msg in &detail.messages {
                     if msg.body_state == MessageBodyState::Cached {
                         self.message_view.body_statuses.remove(&msg.message_id);
+                        if let Some(raw_html) =
+                            msg.raw_html.as_deref().filter(|h| !h.trim().is_empty())
+                            && !self.message_view.html_states.contains_key(&msg.message_id)
+                        {
+                            tasks.push(self.spawn_prepare_html_task(
+                                msg.account_id.clone(),
+                                msg.message_id.clone(),
+                                raw_html.to_owned(),
+                                msg.raw_plain.clone(),
+                            ));
+                        }
                     } else if !self.message_view.body_statuses.contains_key(&msg.message_id) {
                         tasks.push(self.spawn_fetch_body_task(
                             msg.account_id.clone(),
@@ -327,6 +355,7 @@ impl AppState {
         match result {
             Ok(fetched) => {
                 self.message_view.body_statuses.remove(&message_id);
+                let mut html_prep_args: Option<(AccountId, String, Option<String>)> = None;
                 if let Some(detail) = self.message_view.detail.as_mut()
                     && let Some(msg) = detail
                         .messages
@@ -339,6 +368,23 @@ impl AppState {
                     msg.raw_html = fetched.raw_html;
                     msg.snippet = fetched.snippet;
                     msg.has_attachments = fetched.has_attachments;
+                    if let Some(raw_html) =
+                        msg.raw_html.as_deref().filter(|h| !h.trim().is_empty())
+                    {
+                        html_prep_args = Some((
+                            msg.account_id.clone(),
+                            raw_html.to_owned(),
+                            msg.raw_plain.clone(),
+                        ));
+                    }
+                }
+                if let Some((account_id, raw_html, raw_plain)) = html_prep_args {
+                    return self.spawn_prepare_html_task(
+                        account_id,
+                        message_id,
+                        raw_html,
+                        raw_plain,
+                    );
                 }
             }
             Err(BodyFetchError::Offline) => {
@@ -351,6 +397,91 @@ impl AppState {
                     .body_statuses
                     .insert(message_id, MessageBodyFetchStatus::Failed(err));
             }
+        }
+        Task::none()
+    }
+
+    fn spawn_prepare_html_task(
+        &mut self,
+        account_id: AccountId,
+        message_id: MessageId,
+        raw_html: String,
+        raw_plain: Option<String>,
+    ) -> Task<Message> {
+        self.message_view
+            .html_states
+            .insert(message_id.clone(), MessageHtmlState::Preparing);
+        let seq = self.message_view.html_seq;
+        let msg_for_cb = message_id.clone();
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                let cid_blobs = core
+                    .load_inline_cid_blobs(&account_id, &message_id)
+                    .await
+                    .unwrap_or_default();
+                tokio::task::spawn_blocking(move || {
+                    html_view::prepare_html_session_blocking(raw_html, raw_plain, cid_blobs)
+                })
+                .await
+                .unwrap_or(Err("html_blocking_task_panicked"))
+            },
+            move |res| Message::HtmlSessionPrepared(seq, msg_for_cb, res),
+        )
+    }
+
+    pub(in crate::app) fn handle_html_session_prepared(
+        &mut self,
+        seq: u64,
+        message_id: MessageId,
+        result: Result<EmailDocumentSession, &'static str>,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.surface != ActiveSurface::MessageView
+            || seq != self.message_view.html_seq
+        {
+            return Task::none();
+        }
+
+        match result {
+            Ok(session) => {
+                self.message_view.html_states.insert(
+                    message_id,
+                    MessageHtmlState::Ready(Box::new(PreparedHtmlSession::new(session))),
+                );
+            }
+            Err(_) => {
+                let fallback = self
+                    .message_view
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.messages.iter().find(|m| m.message_id == message_id))
+                    .map(|m| m.body_plain.clone())
+                    .unwrap_or_default();
+                self.message_view
+                    .html_states
+                    .insert(message_id, MessageHtmlState::DegradedPlain(fallback));
+            }
+        }
+        Task::none()
+    }
+
+    /// Validates a clicked hyperlink via `mail_render::links::validate_hyperlink` (`url 2.5.7`):
+    /// - `http`/`https` with non-empty host -> opens in system default browser via `open 5.4.5`.
+    /// - `mailto:` -> records validated internal `OpenMailto` effect (`last_mailto_effect`).
+    /// - All other schemes (`file:`, `javascript:`, `data:`, UNC, control chars) -> rejected silently.
+    pub(in crate::app) fn handle_open_hyperlink(&mut self, raw_url: String) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        match validate_hyperlink(&raw_url) {
+            Some(ValidatedLink::ExternalHttp(url)) => {
+                self.open_external_url(&url);
+            }
+            Some(ValidatedLink::Mailto(target)) => {
+                self.last_mailto_effect = Some(target);
+            }
+            None => {}
         }
         Task::none()
     }
