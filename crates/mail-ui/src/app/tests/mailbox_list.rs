@@ -3,15 +3,27 @@
 use std::sync::Arc;
 
 use iced::event::{self, Event};
+use iced::futures::StreamExt;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::window;
+use iced_runtime::{Action, task};
 use mail_core::domain::{
-    MailboxScope, StandardFolder, SyncConnectivity, SyncStatus, ThreadId, ThreadListPage,
-    ThreadListRow,
+    DraftId, DraftPrefill, MailboxScope, StandardFolder, SyncConnectivity, SyncStatus, ThreadId,
+    ThreadListPage, ThreadListRow,
 };
 use mail_core::service::{CoreEvent, RefreshSignal};
 
 use super::{boot_test_core, dummy_account};
+
+async fn drive_output_skipping_actions(task_val: iced::Task<Message>) -> Message {
+    let mut stream = task::into_stream(task_val).expect("task must produce stream");
+    loop {
+        match stream.next().await.expect("task stream must yield action") {
+            Action::Output(message) => return message,
+            _ => {}
+        }
+    }
+}
 use crate::app::mailbox_list::{
     FloatingMenu, VIRTUAL_OVERSCAN_ROWS, compute_virtual_window, format_row_timestamp,
     map_floating_menu_event,
@@ -218,12 +230,13 @@ fn empty_states_single_compose_cta_and_account_removal_fallback() {
     assert!(state.is_all_clear_visible());
     let _ = state.view();
 
-    // Compose pill gives honest inline feedback and dismisses cleanly.
+    // Compose pill opens the full-width Composer immediately (blank draft create is async).
     let _ = state.update(Message::ComposeRequested);
-    assert!(state.mailbox.compose_notice.is_some());
+    assert_eq!(state.surface, ActiveSurface::Composer);
+    assert!(state.composer.is_some());
     let _ = state.view();
-    let _ = state.update(Message::DismissComposeNotice);
-    assert!(state.mailbox.compose_notice.is_none());
+    state.composer = None;
+    state.surface = ActiveSurface::MailboxList;
 
     // (c) Empty Sent / Drafts / Archive / Trash / Junk -> muted Empty (All Clear false).
     for folder in [
@@ -704,4 +717,31 @@ fn offline_banner_is_scoped_counts_pending_ops_and_hides_for_online_syncing_and_
 
     rt.block_on(core.shutdown()).expect("shutdown");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn select_drafts_folder_loads_local_draft_rows() {
+    let (root, _paths, core, mut state) =
+        super::composer::state_with_account("mailbox-select-drafts").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(account_id),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("draft");
+
+    let task = state.update(Message::SelectFolder(StandardFolder::Drafts));
+    let loaded = drive_output_skipping_actions(task).await;
+    let _ = state.update(loaded);
+    assert_eq!(state.mailbox.folder, StandardFolder::Drafts);
+    assert!(state.mailbox.draft_page_loaded);
+    assert_eq!(state.mailbox.draft_page.rows.len(), 1);
+    assert_eq!(state.mailbox.draft_page.rows[0].draft_id, draft_id);
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
 }

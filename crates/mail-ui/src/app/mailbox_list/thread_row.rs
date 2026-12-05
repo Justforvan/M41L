@@ -3,7 +3,7 @@
 use iced::mouse;
 use iced::widget::{column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding};
-use mail_core::domain::{StandardFolder, ThreadListRow, ThreadTriageAction};
+use mail_core::domain::{DraftSummary, StandardFolder, ThreadListRow, ThreadTriageAction};
 
 use super::super::Message;
 use super::super::widgets::{IconButtonStyle, account_monogram, hairline_rule, tooltip_icon_button};
@@ -378,6 +378,168 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
     column![interactive_band, hairline_rule()]
         .width(Fill)
         .into()
+}
+
+/// View parameters for rendering one local Drafts row.
+pub(super) struct DraftRowViewState<'a> {
+    pub item: &'a DraftSummary,
+    pub show_account_tag: bool,
+    pub row_focused: bool,
+    pub discard_focused: bool,
+    pub interactions_enabled: bool,
+    pub button_size: f32,
+}
+
+/// Renders one local Draft row with subject, recipients, timestamp, reopen, and discard.
+pub(super) fn view_draft_row<'a>(state: DraftRowViewState<'a>) -> Element<'a, Message> {
+    let item = state.item;
+    let subject = if item.subject.trim().is_empty() {
+        "(No subject)"
+    } else {
+        item.subject.as_str()
+    };
+
+    let mut line_1 = row![
+        text(subject)
+            .size(tokens::BODY_MD.size)
+            .line_height(tokens::BODY_MD.line_height)
+            .font(tokens::FONT_SANS_SEMI_BOLD)
+            .color(tokens::INK_PRIMARY)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(tokens::SPACE_2)
+    .align_y(Alignment::Center)
+    .width(Fill);
+
+    if state.show_account_tag && !item.account_display_name.trim().is_empty() {
+        let tag = container(
+            text(item.account_display_name.as_str())
+                .size(tokens::LABEL_SM.size)
+                .line_height(tokens::LABEL_SM.line_height)
+                .font(tokens::LABEL_SM.font)
+                .color(tokens::INK_SECONDARY),
+        )
+        .padding(Padding {
+            top: 2.0,
+            bottom: 2.0,
+            left: tokens::SPACE_2,
+            right: tokens::SPACE_2,
+        })
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(tokens::SURFACE_WELL)),
+            border: Border {
+                color: tokens::BORDER_HAIRLINE,
+                width: tokens::HAIRLINE_WIDTH,
+                radius: tokens::ROUNDED_XS.into(),
+            },
+            ..container::Style::default()
+        });
+        line_1 = line_1.push(tag);
+    }
+
+    let recipients = if item.to_addrs.is_empty() {
+        String::from("(No recipients)")
+    } else {
+        item.to_addrs.join(", ")
+    };
+    let mut line_2 = row![
+        text(recipients)
+            .size(tokens::BODY_SM.size)
+            .line_height(tokens::BODY_SM.line_height)
+            .font(tokens::BODY_SM.font)
+            .color(tokens::INK_MUTED)
+            .width(Fill)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(tokens::SPACE_2)
+    .align_y(Alignment::Center)
+    .width(Fill);
+    if item.has_attachments {
+        line_2 = line_2.push(icons::icon(
+            icons::IconKind::Attach,
+            icons::ICON_SIZE_SM,
+            tokens::INK_MUTED,
+        ));
+    }
+    line_2 = line_2.push(
+        text(format_row_timestamp(&item.updated_at))
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::LABEL_MD.font)
+            .color(tokens::INK_MUTED),
+    );
+
+    let text_col = container(column![line_1, line_2].spacing(tokens::SPACE_1).width(Fill))
+        .width(Fill)
+        .clip(true);
+
+    let discard_btn = tooltip_icon_button(
+        icons::IconKind::Discard,
+        icons::ICON_SIZE_SM,
+        state.button_size,
+        "Discard draft",
+        IconButtonStyle::Danger {
+            focused: state.discard_focused,
+        },
+        state
+            .interactions_enabled
+            .then(|| Message::DiscardDraftRequested(item.draft_id.clone())),
+        tooltip::Position::Top,
+    );
+
+    let title_area: Element<'a, Message> = if state.interactions_enabled {
+        mouse_area(
+            container(text_col)
+                .height(Fill)
+                .center_y(tokens::THREAD_ROW_HEIGHT),
+        )
+        .on_press(Message::OpenDraft {
+            account_id: item.account_id.clone(),
+            draft_id: item.draft_id.clone(),
+        })
+        .interaction(mouse::Interaction::Pointer)
+        .into()
+    } else {
+        text_col.into()
+    };
+
+    let show_row_focus_ring = state.row_focused && !state.discard_focused;
+    let band = container(
+        row![title_area, discard_btn]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill),
+    )
+    .width(Fill)
+    .height(tokens::THREAD_ROW_HEIGHT)
+    .center_y(tokens::THREAD_ROW_HEIGHT)
+    .padding(Padding {
+        top: 0.0,
+        bottom: 0.0,
+        left: tokens::SPACE_1,
+        right: tokens::SPACE_1,
+    })
+    .style(move |_theme| container::Style {
+        background: state
+            .row_focused
+            .then_some(Background::Color(tokens::SURFACE_WELL)),
+        border: Border {
+            color: if show_row_focus_ring {
+                tokens::PRIMARY
+            } else {
+                Color::TRANSPARENT
+            },
+            width: if show_row_focus_ring {
+                tokens::FOCUS_RING_WIDTH
+            } else {
+                0.0
+            },
+            radius: tokens::RADIUS_SM.into(),
+        },
+        ..container::Style::default()
+    });
+
+    column![band, hairline_rule()].width(Fill).into()
 }
 
 fn build_triage_button<'a>(

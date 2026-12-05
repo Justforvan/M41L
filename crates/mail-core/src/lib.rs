@@ -4,6 +4,7 @@
 
 pub mod credentials;
 pub mod domain;
+pub mod drafts;
 pub mod error;
 pub mod logging;
 pub mod net;

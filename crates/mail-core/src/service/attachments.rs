@@ -153,7 +153,7 @@ impl CoreHandle {
 
     /// Returns verified local bytes for `target`, downloading on demand via the 1-permit
     /// interactive priority IMAP slot and persisting via Copy-Commit-Sweep when `RemoteOnly`.
-    async fn ensure_attachment_cached(
+    pub(crate) async fn ensure_attachment_cached(
         &self,
         target: &AttachmentFetchTarget,
     ) -> Result<Vec<u8>, CoreError> {

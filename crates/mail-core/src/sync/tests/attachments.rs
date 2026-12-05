@@ -15,7 +15,8 @@ use super::{
 };
 use crate::credentials::InMemoryCredentialStore;
 use crate::domain::{
-    AttachmentBlobState, MailboxScope, StandardFolder, SyncInterval, ThreadListQuery,
+    AttachmentBlobState, DraftId, DraftListQuery, DraftPrefill, MailboxScope, StandardFolder,
+    SyncInterval, ThreadListQuery,
 };
 use crate::error::CoreError;
 use crate::service::{CoreHandle, NoopAccountRemovalHook};
@@ -619,4 +620,185 @@ fn encode_base64_test(input: &[u8]) -> String {
         });
     }
     out
+}
+
+#[tokio::test]
+async fn forward_draft_copies_remote_only_attachment_through_priority_slot() {
+    let (root, paths) = temp_paths("forward-remote-draft");
+    let now_ms = Timestamp::now().as_millisecond();
+    let rfc822_bytes = concat!(
+        "From: Sender <sender@example.com>\r\n",
+        "To: Alice <alice@example.com>\r\n",
+        "Subject: Forward this report\r\n",
+        "Message-ID: <forward-remote@example.com>\r\n",
+        "Date: Mon, 01 Dec 2026 10:00:00 +0000\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"fwd1\"\r\n",
+        "\r\n",
+        "--fwd1\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Forwarded source body.\r\n",
+        "--fwd1\r\n",
+        "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+        "Content-Disposition: attachment; filename=\"report.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "aGVsbG8gcGRmIQ==\r\n",
+        "--fwd1--\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let mut folders = HashMap::new();
+    folders.insert(
+        String::from("INBOX"),
+        MockFolder {
+            uidvalidity: 77,
+            special_use: None,
+            messages: vec![MockMessage {
+                uid: 301,
+                internal_date_ms: now_ms,
+                size_bytes: rfc822_bytes.len() as u64,
+                is_unread: false,
+                is_starred: false,
+                bodystructure: String::new(),
+                header_bytes: rfc822_bytes.clone(),
+                rfc822_bytes,
+            }],
+        },
+    );
+
+    let imap = Arc::new(MockImapBackend::new(MockImapState {
+        folders,
+        supports_idle: false,
+        ..MockImapState::default()
+    }));
+    let creds = Arc::new(InMemoryCredentialStore::default());
+    let smtp = Arc::new(OkSmtpBackend);
+    let timing = SyncTimingConfig {
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(200),
+        max_idle_cycle: Duration::from_millis(200),
+        poll_override: Some(Duration::from_secs(3600)),
+    };
+
+    let core = Arc::new(
+        CoreHandle::boot_with_ports_hook_and_timing(
+            paths.clone(),
+            creds,
+            Arc::clone(&imap) as Arc<dyn crate::net::ImapBackend>,
+            smtp,
+            Arc::new(NoopAccountRemovalHook),
+            timing,
+        )
+        .await
+        .expect("boot core"),
+    );
+
+    let account = core
+        .add_account(sample_add_request())
+        .await
+        .expect("add account");
+    let _ = core
+        .update_account_preferences(
+            &account.account_id,
+            crate::domain::AccountPreferenceUpdate::SetSyncInterval {
+                sync_interval: SyncInterval::Manual,
+            },
+        )
+        .await
+        .expect("set manual");
+    core.manual_sync(Some(account.account_id.clone()))
+        .await
+        .expect("initial manual sync");
+
+    let mut thread_id = None;
+    for _ in 0..40 {
+        let page = core
+            .list_threads_page(ThreadListQuery {
+                scope: MailboxScope::Account(account.account_id.clone()),
+                folder: StandardFolder::Inbox,
+                limit: 10,
+                offset: 0,
+                unread_only: false,
+                starred_only: false,
+                search_query: None,
+            })
+            .await
+            .expect("list threads");
+        if let Some(row) = page.rows.first() {
+            thread_id = Some(row.thread_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let thread_id = thread_id.expect("synced thread");
+
+    let detail = core
+        .load_thread_detail(&thread_id, StandardFolder::Inbox)
+        .await
+        .expect("load detail")
+        .expect("detail");
+    let message = &detail.messages[0];
+    let attachment = message
+        .attachments
+        .iter()
+        .find(|attachment| attachment.filename == "report.pdf")
+        .expect("remote pdf attachment");
+    assert_eq!(attachment.blob_state, AttachmentBlobState::RemoteOnly);
+    assert!(!paths
+        .blob_path(
+            &account.account_id,
+            &message.message_id,
+            attachment.attachment_id.as_str(),
+        )
+        .exists());
+
+    let draft_id = DraftId::new_v7();
+    let draft = core
+        .create_draft(
+            draft_id.clone(),
+            Some(account.account_id.clone()),
+            DraftPrefill::Forward {
+                thread_id: thread_id.clone(),
+                source_message_id: Some(message.message_id.clone()),
+            },
+        )
+        .await
+        .expect("forward remote attachment");
+    assert_eq!(draft.attachments.len(), 1);
+    assert!(draft.attachments[0].blob_available);
+    assert_eq!(draft.attachments[0].filename, "report.pdf");
+    assert!(paths.draft_blob_exists(
+        &account.account_id,
+        &draft_id,
+        &draft.attachments[0].attachment_id,
+    ));
+    assert_eq!(
+        paths
+            .read_draft_blob_verified(
+                &account.account_id,
+                &draft_id,
+                &draft.attachments[0].attachment_id,
+            )
+            .expect("read draft blob")
+            .expect("draft blob present"),
+        b"hello pdf!"
+    );
+    let page = core
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(account.account_id.clone()),
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .expect("list drafts");
+    assert_eq!(page.total_count, 1);
+    assert_eq!(page.rows[0].draft_id, draft_id);
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    assert!(!paths.draft_blob_dir(&account.account_id, &draft_id).exists());
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
 }

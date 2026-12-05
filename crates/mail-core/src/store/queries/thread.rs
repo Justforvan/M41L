@@ -346,6 +346,68 @@ pub(crate) fn load_attachment_fetch_target_sync(
     })
 }
 
+/// Loads every non-inline attachment fetch target for one message in stable attachment_id order.
+pub(crate) fn load_attachment_fetch_targets_for_message_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    message_id: &MessageId,
+) -> rusqlite::Result<Vec<AttachmentFetchTarget>> {
+    with_read_txn(conn, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT \
+                 a.attachment_id, \
+                 a.account_id, \
+                 a.message_id, \
+                 a.filename, \
+                 a.mime_type, \
+                 a.blob_uuid, \
+                 a.blob_state, \
+                 a.imap_section, \
+                 m.remote_folder_name, \
+                 m.uidvalidity, \
+                 m.uid \
+             FROM attachments a \
+             JOIN messages m \
+               ON m.message_id = a.message_id AND m.account_id = a.account_id \
+             WHERE a.account_id = ?1 \
+               AND a.message_id = ?2 \
+               AND a.is_inline = 0 \
+             ORDER BY a.attachment_id ASC",
+        )?;
+        stmt.query_map(
+            params![account_id.as_str(), message_id.as_str()],
+            decode_attachment_fetch_target,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })
+}
+
+fn decode_attachment_fetch_target(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AttachmentFetchTarget> {
+    let att_raw: String = row.get(0)?;
+    let aid_raw: String = row.get(1)?;
+    let mid_raw: String = row.get(2)?;
+    let blob_state_raw: String = row.get(6)?;
+    let imap_section: Option<String> = row.get(7)?;
+    let uidvalidity_raw: Option<i64> = row.get(9)?;
+    let uid_raw: Option<i64> = row.get(10)?;
+    Ok(AttachmentFetchTarget {
+        attachment_id: AttachmentId::parse(&att_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        account_id: AccountId::parse(&aid_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        message_id: MessageId::parse(&mid_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        filename: row.get(3)?,
+        mime_type: row.get(4)?,
+        blob_uuid: row.get(5)?,
+        blob_state: AttachmentBlobState::from_db_str(&blob_state_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        imap_section: imap_section.unwrap_or_default(),
+        remote_folder_name: row.get(8)?,
+        uidvalidity: uidvalidity_raw.and_then(|v| u32::try_from(v).ok()),
+        uid: uid_raw.and_then(|v| u32::try_from(v).ok()),
+    })
+}
+
 /// Loads remote coordinates and current cache state for one message strictly on `ReadPool`.
 pub(crate) fn load_message_fetch_target_sync(
     conn: &SyncConnection,

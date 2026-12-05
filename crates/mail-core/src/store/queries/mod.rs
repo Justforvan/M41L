@@ -1,11 +1,17 @@
 //! Account, identity, and snapshot queries and atomic mutations for `SqliteStore`.
 
 mod accounts;
+mod drafts;
 mod mailbox;
 mod preferences;
 mod replay;
 mod thread;
 mod triage;
+
+pub(crate) use drafts::{
+    DraftSeedSource, expected_draft_blob_path, load_local_draft_sync, load_thread_account_sync,
+    load_thread_messages_for_draft_seed_sync, query_draft_list_page_sync,
+};
 
 pub use replay::{ConfirmedMove, PendingOpRecord};
 
@@ -13,7 +19,8 @@ pub(crate) use mailbox::{
     query_account_unread_counts_sync, query_folder_counts_sync, query_thread_list_page_sync,
 };
 pub(crate) use thread::{
-    AttachmentFetchTarget, load_attachment_fetch_target_sync, load_inline_cid_attachments_sync,
+    AttachmentFetchTarget, load_attachment_fetch_target_sync,
+    load_attachment_fetch_targets_for_message_sync, load_inline_cid_attachments_sync,
     load_message_fetch_target_sync, load_non_inline_attachments_sync, load_thread_detail_sync,
     resolve_display_body_plain,
 };

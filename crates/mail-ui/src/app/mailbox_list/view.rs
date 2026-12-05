@@ -7,7 +7,9 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow}
 use mail_core::domain::{MailboxScope, StandardFolder, SyncConnectivity};
 
 use super::FloatingMenu;
-use super::thread_row::{ThreadRowViewState, view_skeleton_rows, view_thread_row};
+use super::thread_row::{
+    DraftRowViewState, ThreadRowViewState, view_draft_row, view_skeleton_rows, view_thread_row,
+};
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, inline_status_strip,
@@ -183,8 +185,10 @@ impl AppState {
             header = header.push(compose_pill_button(icon_btn_size));
         }
 
-        let mut body = column![header, hairline_rule(), self.view_search_and_filter_bar()]
-            .spacing(tokens::SPACE_4);
+        let mut body = column![header, hairline_rule()].spacing(tokens::SPACE_4);
+        if self.mailbox.folder != StandardFolder::Drafts {
+            body = body.push(self.view_search_and_filter_bar());
+        }
 
         if let Some(banner) = self.view_error_banner() {
             body = body.push(banner);
@@ -247,6 +251,10 @@ impl AppState {
         icon_btn_size: f32,
         is_syncing: bool,
     ) -> Element<'_, Message> {
+        if self.mailbox.folder == StandardFolder::Drafts {
+            return self.view_draft_stream_area(icon_btn_size);
+        }
+
         if self.is_initial_sync_skeleton_active() {
             return view_skeleton_rows();
         }
@@ -375,6 +383,82 @@ impl AppState {
             }));
         }
 
+        if bottom_spacer_px > 0.0 {
+            list_col = list_col.push(space().height(bottom_spacer_px));
+        }
+
+        let padded_list = container(list_col).width(Fill).padding(Padding {
+            top: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+            right: tokens::SPACE_4,
+        });
+
+        scrollable(padded_list)
+            .id(self.mailbox.scrollable_id.clone())
+            .width(Fill)
+            .height(Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6.0)
+                    .scroller_width(4.0)
+                    .margin(0.0)
+                    .spacing(4.0),
+            ))
+            .style(|_theme, status| quiet_scrollbar_style(status))
+            .on_scroll(Message::MailboxScrolled)
+            .into()
+    }
+
+    fn view_draft_stream_area(&self, icon_btn_size: f32) -> Element<'_, Message> {
+        if !self.mailbox.draft_page_loaded && self.mailbox.draft_page.total_count == 0 {
+            return view_skeleton_rows();
+        }
+
+        if self.mailbox.draft_page.total_count == 0 {
+            return container(
+                text("Empty")
+                    .size(tokens::HEADLINE_MD.size)
+                    .line_height(tokens::HEADLINE_MD.line_height)
+                    .font(tokens::HEADLINE_MD.font)
+                    .color(tokens::INK_MUTED),
+            )
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill)
+            .into();
+        }
+
+        let stride = tokens::THREAD_ROW_STRIDE;
+        let top_spacer_px = (self.mailbox.draft_page.offset as f32) * stride;
+        let rendered_end = self
+            .mailbox
+            .draft_page
+            .offset
+            .saturating_add(self.mailbox.draft_page.rows.len() as u64)
+            .min(self.mailbox.draft_page.total_count);
+        let bottom_spacer_px =
+            (self.mailbox.draft_page.total_count.saturating_sub(rendered_end) as f32) * stride;
+        let show_account_tag = self.mailbox.scope == MailboxScope::AllMailboxes;
+        let interactions_enabled =
+            self.modal.is_none() && self.mailbox.floating_menu.is_none() && !self.shutting_down;
+
+        let mut list_col = column![].width(Fill);
+        if top_spacer_px > 0.0 {
+            list_col = list_col.push(space().height(top_spacer_px));
+        }
+        for row_item in &self.mailbox.draft_page.rows {
+            let is_focused = self.mailbox.focused_draft_row.as_ref() == Some(&row_item.draft_id);
+            list_col = list_col.push(view_draft_row(DraftRowViewState {
+                item: row_item,
+                show_account_tag,
+                row_focused: is_focused,
+                discard_focused: is_focused && self.mailbox.focused_draft_discard,
+                interactions_enabled,
+                button_size: icon_btn_size,
+            }));
+        }
         if bottom_spacer_px > 0.0 {
             list_col = list_col.push(space().height(bottom_spacer_px));
         }

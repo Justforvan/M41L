@@ -9,8 +9,9 @@ use crate::domain::{
 };
 use crate::error::{CoreError, StorageErrorKind};
 use crate::store::{
-    LATEST_SCHEMA_VERSION, MIGRATION_0002_MAILBOX_SYNC, MIGRATION_0003_PENDING_OPS,
-    MIGRATION_0004_MESSAGES_FTS, SqliteStore, apply_migrations, load_snapshot_sync,
+    LATEST_SCHEMA_VERSION, MIGRATION_0001_INIT, MIGRATION_0002_MAILBOX_SYNC,
+    MIGRATION_0003_PENDING_OPS, MIGRATION_0004_MESSAGES_FTS, MIGRATION_0005_LOCAL_DRAFTS,
+    SqliteStore, apply_migrations, load_snapshot_sync,
 };
 
 #[tokio::test]
@@ -47,6 +48,7 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
             "app_settings",
             "attachments",
             "folder_mappings",
+            "local_drafts",
             "message_bodies",
             "messages",
             "messages_fts",
@@ -86,6 +88,177 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
 }
 
 #[tokio::test]
+async fn v4_to_v5_creates_local_drafts_backup_indexes_and_fk_semantics() {
+    let (root, paths) = temp_paths("v4-to-v5");
+    paths.ensure_protected_dirs().expect("dirs");
+
+    let acct = AccountId::new_v7();
+    let thread = crate::domain::ThreadId::new_v7();
+    let identity = SenderIdentityId::new_v7();
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open v4 db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        conn.execute_batch(MIGRATION_0001_INIT).expect("v1");
+        conn.execute_batch(MIGRATION_0002_MAILBOX_SYNC).expect("v2");
+        conn.execute_batch(MIGRATION_0003_PENDING_OPS).expect("v3");
+        conn.execute_batch(MIGRATION_0004_MESSAGES_FTS).expect("v4");
+        conn.execute_batch("PRAGMA user_version = 4;").expect("ver 4");
+
+        insert_test_account(&conn, acct.as_str()).expect("account");
+        conn.execute(
+            "INSERT INTO sender_identities (
+                identity_id, account_id, display_name, email_address, is_default,
+                created_at, created_at_ms
+             ) VALUES (?1, ?2, 'Work', 'work@example.test', 1,
+                       '2026-12-01T00:00:00Z', 1000)",
+            rusqlite::params![identity.as_str(), acct.as_str()],
+        )
+        .expect("identity");
+        conn.execute(
+            "INSERT INTO threads (
+                thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, 'Thread', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 0, 1000, 1000)",
+            rusqlite::params![thread.as_str(), acct.as_str()],
+        )
+        .expect("thread");
+    }
+
+    let store = SqliteStore::open(paths.clone()).await.expect("migrate v5");
+    assert!(
+        paths.db_backup_path().exists(),
+        "v4 -> v5 migration must create a pre-migration backup"
+    );
+
+    let (version, indexes): (u32, Vec<String>) = store
+        .read_pool()
+        .read("check_v5_schema", |conn| {
+            let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type = 'index' AND tbl_name = 'local_drafts' ORDER BY name",
+            )?;
+            let indexes = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((ver, indexes))
+        })
+        .await
+        .expect("check v5 schema");
+    assert_eq!(version, 5);
+    assert!(
+        indexes
+            .iter()
+            .any(|name| name == "idx_local_drafts_quick_reply_thread"),
+        "partial QuickReply unique index must exist: {indexes:?}"
+    );
+
+    let acct_str = acct.as_str().to_owned();
+    let thread_str = thread.as_str().to_owned();
+    let identity_str = identity.as_str().to_owned();
+    store
+        .write_immediate("seed_local_draft", move |conn| {
+            conn.execute(
+                "INSERT INTO local_drafts (
+                    draft_id, account_id, thread_id, draft_kind, sender_identity_id,
+                    subject, body_text, updated_at, updated_at_ms
+                 ) VALUES (
+                    '00000000-0000-7000-8000-000000000001', ?1, ?2, 'Composer', ?3,
+                    'Draft', 'Body', '2026-12-01T00:00:00Z', 1000
+                 )",
+                rusqlite::params![acct_str, thread_str, identity_str],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert draft");
+
+    // The partial unique index permits only one QuickReply per account+thread.
+    let acct_for_quick = acct.as_str().to_owned();
+    let thread_for_quick = thread.as_str().to_owned();
+    store
+        .write_immediate("seed_quick_reply", move |conn| {
+            conn.execute(
+                "INSERT INTO local_drafts (
+                    draft_id, account_id, thread_id, draft_kind, updated_at, updated_at_ms
+                 ) VALUES (
+                    '00000000-0000-7000-8000-000000000002', ?1, ?2, 'QuickReply',
+                    '2026-12-01T00:00:00Z', 1000
+                 )",
+                rusqlite::params![acct_for_quick, thread_for_quick],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert quick reply");
+    let duplicate = store
+        .write_immediate("duplicate_quick_reply", {
+            let acct = acct.as_str().to_owned();
+            let thread = thread.as_str().to_owned();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO local_drafts (
+                        draft_id, account_id, thread_id, draft_kind, updated_at, updated_at_ms
+                     ) VALUES (
+                        '00000000-0000-7000-8000-000000000003', ?1, ?2, 'QuickReply',
+                        '2026-12-01T00:00:01Z', 1001
+                     )",
+                    rusqlite::params![acct, thread],
+                )?;
+                Ok(())
+            }
+        })
+        .await;
+    assert!(duplicate.is_err(), "duplicate QuickReply must be rejected");
+
+    // Deleting the thread detaches the draft (`ON DELETE SET NULL`), never cascades.
+    store
+        .write_immediate("delete_thread", move |conn| {
+            conn.execute(
+                "DELETE FROM threads WHERE thread_id = ?1",
+                rusqlite::params![thread.as_str()],
+            )
+        })
+        .await
+        .expect("delete thread");
+    let detached_thread: Option<String> = store
+        .read_pool()
+        .read("check_detached", |conn| {
+            conn.query_row(
+                "SELECT thread_id FROM local_drafts \
+                 WHERE draft_id = '00000000-0000-7000-8000-000000000001'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("check detached");
+    assert!(detached_thread.is_none());
+
+    // Deleting the account still cascades its live drafts.
+    store
+        .write_immediate("delete_account", move |conn| {
+            conn.execute(
+                "DELETE FROM accounts WHERE account_id = ?1",
+                rusqlite::params![acct.as_str()],
+            )
+        })
+        .await
+        .expect("delete account");
+    let remaining: i64 = store
+        .read_pool()
+        .read("count_drafts", |conn| {
+            conn.query_row("SELECT COUNT(*) FROM local_drafts", [], |row| row.get(0))
+        })
+        .await
+        .expect("count drafts");
+    assert_eq!(remaining, 0);
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
     let (root, paths) = temp_paths("pre-mig");
     paths.ensure_protected_dirs().expect("dirs");
@@ -111,6 +284,7 @@ async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
             MIGRATION_0002_MAILBOX_SYNC,
             MIGRATION_0003_PENDING_OPS,
             MIGRATION_0004_MESSAGES_FTS,
+            MIGRATION_0005_LOCAL_DRAFTS,
         )
         .expect_err("broken SQL must fail");
         let _ = err;

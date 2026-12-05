@@ -1,5 +1,6 @@
 //! MVU application state, `CoreHandle` event subscriptions, Light Calm surfaces, and shutdown hook.
 
+mod composer;
 mod events;
 mod mailbox_list;
 mod message_view;
@@ -15,21 +16,25 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use iced::widget::{container, scrollable, stack};
+use iced::widget::{container, scrollable, stack, text_editor};
 use iced::{Background, Element, Fill, Size, Task, Theme, window};
 
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
-    AttachmentId, FetchedBodyDetail, FolderCounts, MailboxScope, MessageId, ProviderKind,
-    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId,
-    ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
+    AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail,
+    FolderCounts, MailboxScope, MessageId, ProviderKind, SaveDraftRequest, SenderIdentityId,
+    StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId, ThreadListPage,
+    ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 use mail_render::document::EmailDocumentSession;
 use mail_render::links::MailtoTarget;
 
+use self::composer::{
+    ComposerField, ComposerOrigin, ComposerState, composer_save_request,
+};
 #[cfg(test)]
 use self::events::{CoreSubKey, core_event_stream};
 use self::mailbox_list::MailboxListState;
@@ -45,6 +50,7 @@ pub enum ActiveSurface {
     SignIn,
     MailboxList,
     MessageView,
+    Composer,
     Preferences,
 }
 
@@ -81,6 +87,7 @@ pub struct AppState {
     restored_focus: Option<FocusTarget>,
     mailbox: MailboxListState,
     message_view: MessageViewState,
+    composer: Option<ComposerState>,
     last_mailto_effect: Option<MailtoTarget>,
     #[cfg(test)]
     opened_external_urls: Vec<String>,
@@ -157,6 +164,36 @@ pub enum Message {
     LogoScrollToTop,
     ComposeRequested,
     DismissComposeNotice,
+    OpenDraft {
+        account_id: AccountId,
+        draft_id: DraftId,
+    },
+    ComposerBodyAction(text_editor::Action),
+    ComposerFieldChanged(ComposerField, String),
+    ComposerIdentitySelected(SenderIdentityId),
+    ComposerToggleCc,
+    ComposerToggleBcc,
+    ComposerFocusMove(isize),
+    ComposerActivateFocus,
+    ComposerClearFocus,
+    ComposerAutoSaveDue(DraftId, u64),
+    ComposerDraftCreated(DraftId, Result<mail_core::domain::LocalDraft, String>),
+    ComposerDraftLoaded(
+        DraftId,
+        Result<Option<mail_core::domain::LocalDraft>, String>,
+    ),
+    ComposerSaved(DraftId, u64, Result<mail_core::domain::LocalDraft, String>),
+    ComposerBack,
+    ComposerDiscardRequested,
+    ComposerDiscarded(DraftId, bool, Result<(), String>),
+    ComposerAttachRequested,
+    ComposerAttachmentPicked(DraftId, u64, Option<PathBuf>),
+    ComposerAttachmentAdded(DraftId, u64, Result<DraftAttachment, String>),
+    ComposerRemoveAttachment(AttachmentId),
+    ComposerAttachmentRemoved(DraftId, u64, AttachmentId, Result<(), String>),
+    DraftPageLoaded(u64, Result<DraftListPage, String>),
+    DiscardDraftRequested(DraftId),
+    DraftDiscarded(DraftId, Result<(), String>),
     ThreadPageLoaded(u64, Result<ThreadListPage, String>),
     MailboxCountsLoaded(u64, Result<(FolderCounts, Vec<AccountUnreadCount>), String>),
     ThreadRowHovered(ThreadId),
@@ -191,6 +228,9 @@ pub enum Message {
     BodyFetched(u64, MessageId, Result<FetchedBodyDetail, BodyFetchError>),
     ReadingViewTriageRequested(ThreadTriageAction),
     ReadingViewTriageCompleted(Result<TriageOutcome, String>),
+    ReplyFromMessageView,
+    ReplyAllFromMessageView,
+    ForwardFromMessageView,
     HtmlSessionPrepared(u64, MessageId, Result<EmailDocumentSession, &'static str>),
     OpenHyperlink(String),
     LoadRemoteImages(MessageId),
@@ -253,6 +293,7 @@ impl AppState {
             restored_focus: None,
             mailbox: MailboxListState::new(),
             message_view: MessageViewState::new(),
+            composer: None,
             last_mailto_effect: None,
             #[cfg(test)]
             opened_external_urls: Vec::new(),
@@ -307,19 +348,28 @@ impl AppState {
                 if size.height.is_finite() && size.height > 0.0 {
                     self.mailbox.viewport_height = size.height;
                 }
-                if self.surface == ActiveSurface::MailboxList && self.mailbox.needs_window_fetch() {
-                    self.reload_thread_page_task()
-                } else {
-                    Task::none()
+                if self.surface == ActiveSurface::MailboxList {
+                    if self.mailbox.folder == StandardFolder::Drafts
+                        && self.mailbox.needs_draft_window_fetch()
+                    {
+                        return self.reload_draft_page_task();
+                    }
+                    if self.mailbox.folder != StandardFolder::Drafts
+                        && self.mailbox.needs_window_fetch()
+                    {
+                        return self.reload_thread_page_task();
+                    }
                 }
+                Task::none()
             }
             Message::CloseRequested(window_id) => {
                 if self.shutting_down {
                     return Task::none();
                 }
                 self.shutting_down = true;
+                let plan = self.composer_close_plan();
                 let core = Arc::clone(&self.core);
-                Task::perform(shutdown_core(core), move |res| {
+                Task::perform(flush_composer_and_shutdown(core, plan), move |res| {
                     Message::ShutdownCompleted(window_id, res)
                 })
             }
@@ -580,6 +630,61 @@ impl AppState {
                 self.mailbox.compose_notice = None;
                 Task::none()
             }
+            Message::OpenDraft {
+                account_id,
+                draft_id,
+            } => self.open_draft(account_id, draft_id),
+            Message::ComposerBodyAction(action) => self.handle_composer_body_action(action),
+            Message::ComposerFieldChanged(field, value) => {
+                self.handle_composer_field_changed(field, value)
+            }
+            Message::ComposerIdentitySelected(identity_id) => {
+                self.handle_composer_identity_selected(identity_id)
+            }
+            Message::ComposerToggleCc => self.handle_composer_toggle_cc(),
+            Message::ComposerToggleBcc => self.handle_composer_toggle_bcc(),
+            Message::ComposerFocusMove(delta) => self.handle_composer_focus_move(delta),
+            Message::ComposerActivateFocus => self.handle_composer_activate_focus(),
+            Message::ComposerClearFocus => self.handle_composer_clear_focus(),
+            Message::ComposerAutoSaveDue(draft_id, seq) => {
+                self.handle_composer_auto_save_due(draft_id, seq)
+            }
+            Message::ComposerDraftCreated(draft_id, result) => {
+                self.handle_composer_draft_created(draft_id, result)
+            }
+            Message::ComposerDraftLoaded(draft_id, result) => {
+                self.handle_composer_draft_loaded(draft_id, result)
+            }
+            Message::ComposerSaved(draft_id, seq, result) => {
+                self.handle_composer_saved(draft_id, seq, result)
+            }
+            Message::ComposerBack => self.handle_composer_back(),
+            Message::ComposerDiscardRequested => self.handle_composer_discard(),
+            Message::ComposerDiscarded(draft_id, exit, result) => {
+                self.handle_composer_discarded(draft_id, exit, result)
+            }
+            Message::ComposerAttachRequested => self.handle_composer_attach_requested(),
+            Message::ComposerAttachmentPicked(draft_id, seq, path) => {
+                self.handle_composer_attachment_picked(draft_id, seq, path)
+            }
+            Message::ComposerAttachmentAdded(draft_id, seq, result) => {
+                self.handle_composer_attachment_added(draft_id, seq, result)
+            }
+            Message::ComposerRemoveAttachment(attachment_id) => {
+                self.handle_composer_remove_attachment(attachment_id)
+            }
+            Message::ComposerAttachmentRemoved(draft_id, seq, attachment_id, result) => {
+                self.handle_composer_attachment_removed(draft_id, seq, attachment_id, result)
+            }
+            Message::DraftPageLoaded(seq, result) => {
+                self.handle_draft_page_loaded(seq, result)
+            }
+            Message::DiscardDraftRequested(draft_id) => {
+                self.handle_discard_draft_requested(draft_id)
+            }
+            Message::DraftDiscarded(draft_id, result) => {
+                self.handle_draft_discarded(draft_id, result)
+            }
             Message::ThreadPageLoaded(seq, result) => self.handle_thread_page_loaded(seq, result),
             Message::MailboxCountsLoaded(seq, result) => {
                 self.handle_mailbox_counts_loaded(seq, result)
@@ -630,6 +735,9 @@ impl AppState {
             Message::ReadingViewTriageCompleted(result) => {
                 self.handle_message_view_triage_completed(result)
             }
+            Message::ReplyFromMessageView => self.handle_reply_from_message_view(false),
+            Message::ReplyAllFromMessageView => self.handle_reply_from_message_view(true),
+            Message::ForwardFromMessageView => self.handle_forward_from_message_view(),
             Message::HtmlSessionPrepared(seq, message_id, result) => {
                 self.handle_html_session_prepared(seq, message_id, result)
             }
@@ -717,6 +825,7 @@ impl AppState {
             ActiveSurface::SignIn => self.view_sign_in(),
             ActiveSurface::MailboxList => self.view_mailbox_list(),
             ActiveSurface::MessageView => self.view_message_view(),
+            ActiveSurface::Composer => self.view_composer(),
             ActiveSurface::Preferences => self.view_preferences(),
         };
 
@@ -746,6 +855,63 @@ impl AppState {
     }
 }
 
+enum ComposerClosePlan {
+    None,
+    Discard(DraftId),
+    Save(SaveDraftRequest),
+}
+
+impl AppState {
+    fn composer_close_plan(&self) -> ComposerClosePlan {
+        let Some(composer) = self.composer.as_ref() else {
+            return ComposerClosePlan::None;
+        };
+        if composer.origin == ComposerOrigin::New && !composer.user_edited {
+            return ComposerClosePlan::Discard(composer.draft_id.clone());
+        }
+        if !composer.dirty {
+            return ComposerClosePlan::None;
+        }
+        match composer_save_request(composer) {
+            Some(request) => ComposerClosePlan::Save(request),
+            None => ComposerClosePlan::None,
+        }
+    }
+}
+
+async fn flush_composer_and_shutdown(
+    core: Arc<CoreHandle>,
+    plan: ComposerClosePlan,
+) -> Result<(), String> {
+    match plan {
+        ComposerClosePlan::Discard(draft_id) => {
+            if let Err(err) = core.discard_draft(&draft_id).await {
+                tracing::warn!(target: "mail_ui::composer", "close_discard_failed={err}");
+            }
+            // Let an in-flight create finish, then sweep once more before the store closes.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if let Err(err) = core.discard_draft(&draft_id).await {
+                tracing::warn!(target: "mail_ui::composer", "close_discard_retry_failed={err}");
+            }
+        }
+        ComposerClosePlan::Save(request) => {
+            if let Err(err) = core.save_draft(request.clone()).await {
+                tracing::warn!(target: "mail_ui::composer", "close_flush_failed={err}");
+                // An in-flight create may insert the row just after the first save attempt.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Err(retry_err) = core.save_draft(request).await {
+                    tracing::warn!(
+                        target: "mail_ui::composer",
+                        "close_flush_retry_failed={retry_err}"
+                    );
+                }
+            }
+        }
+        ComposerClosePlan::None => {}
+    }
+    core.shutdown().await.map_err(|err| err.to_string())
+}
+
 fn default_open_external_url(url: &str) {
     if open::that_detached(url).is_err() {
         tracing::warn!(target: "mail_ui::links", "external_url_open_failed");
@@ -759,8 +925,4 @@ fn default_open_local_path(path: &Path) -> bool {
     } else {
         true
     }
-}
-
-async fn shutdown_core(core: Arc<CoreHandle>) -> Result<(), String> {
-    core.shutdown().await.map_err(|err| err.to_string())
 }

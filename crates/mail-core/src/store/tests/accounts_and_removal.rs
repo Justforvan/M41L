@@ -613,34 +613,35 @@ async fn inspect_account_removal_returns_zero_before_epic4_tables_and_counts_whe
         CoreError::Validation("Account not found")
     );
 
-    // On clean v1 DB (no local_drafts / outbox_items tables), returns exact 0 counts without mutating DB.
-    let v1_inspection = store
+    // Empty v5 `local_drafts` and no `outbox_items` still return exact 0 counts without mutation.
+    let empty_inspection = store
         .inspect_account_removal(&acct_a)
         .await
-        .expect("inspect v1 account");
-    assert_eq!(v1_inspection.account_id, acct_a);
-    assert_eq!(v1_inspection.display_name, "Alpha");
-    assert_eq!(v1_inspection.unsent_drafts_count, 0);
-    assert_eq!(v1_inspection.pending_outbox_count, 0);
+        .expect("inspect empty account");
+    assert_eq!(empty_inspection.account_id, acct_a);
+    assert_eq!(empty_inspection.display_name, "Alpha");
+    assert_eq!(empty_inspection.unsent_drafts_count, 0);
+    assert_eq!(empty_inspection.pending_outbox_count, 0);
 
-    // Simulate future Epic 4 tables with rows across target and other accounts plus Sent vs non-Sent states.
+    // Real v5 `local_drafts` rows for both accounts plus a forward-compatible `outbox_items` table.
     let acct_a_str = acct_a.as_str().to_owned();
     let acct_b_str = acct_b.as_str().to_owned();
     store
-        .write_immediate("seed_epic4_tables", move |conn| {
+        .write_immediate("seed_draft_and_outbox_rows", move |conn| {
             conn.execute_batch(
-                "CREATE TABLE local_drafts (
-                     draft_id TEXT PRIMARY KEY,
-                     account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE
-                 );
-                 CREATE TABLE outbox_items (
+                "CREATE TABLE outbox_items (
                      outbox_id TEXT PRIMARY KEY,
                      account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
                      state TEXT NOT NULL
                  );",
             )?;
             conn.execute(
-                "INSERT INTO local_drafts (draft_id, account_id) VALUES ('d1', ?1), ('d2', ?1), ('d3', ?2)",
+                "INSERT INTO local_drafts (
+                    draft_id, account_id, draft_kind, subject, updated_at, updated_at_ms
+                 ) VALUES
+                    ('00000000-0000-7000-8000-000000000001', ?1, 'Composer', 'One', '2026-12-01T00:00:00Z', 1000),
+                    ('00000000-0000-7000-8000-000000000002', ?1, 'Composer', 'Two', '2026-12-01T00:00:01Z', 1001),
+                    ('00000000-0000-7000-8000-000000000003', ?2, 'Composer', 'Three', '2026-12-01T00:00:02Z', 1002)",
                 rusqlite::params![acct_a_str, acct_b_str],
             )?;
             conn.execute(
@@ -655,7 +656,7 @@ async fn inspect_account_removal_returns_zero_before_epic4_tables_and_counts_whe
             Ok(())
         })
         .await
-        .expect("seed epic4 tables");
+        .expect("seed draft and outbox rows");
 
     let populated = store
         .inspect_account_removal(&acct_a)

@@ -38,8 +38,41 @@ impl AppState {
         if self.shutting_down
             || self.modal.is_some()
             || self.mailbox.floating_menu.is_some()
-            || self.mailbox.page.rows.is_empty()
         {
+            return Task::none();
+        }
+        if self.mailbox.folder == StandardFolder::Drafts {
+            if self.mailbox.draft_page.rows.is_empty() {
+                return Task::none();
+            }
+            self.restored_focus = None;
+            let len = self.mailbox.draft_page.rows.len();
+            let next_idx = match self
+                .mailbox
+                .focused_draft_row
+                .as_ref()
+                .and_then(|id| {
+                    self.mailbox
+                        .draft_page
+                        .rows
+                        .iter()
+                        .position(|row| &row.draft_id == id)
+                }) {
+                Some(cur) => ((cur as isize) + delta).rem_euclid(len as isize) as usize,
+                None => {
+                    if delta >= 0 {
+                        0
+                    } else {
+                        len - 1
+                    }
+                }
+            };
+            self.mailbox.focused_draft_row =
+                Some(self.mailbox.draft_page.rows[next_idx].draft_id.clone());
+            self.mailbox.focused_draft_discard = false;
+            return Task::none();
+        }
+        if self.mailbox.page.rows.is_empty() {
             return Task::none();
         }
         self.restored_focus = None;
@@ -69,6 +102,13 @@ impl AppState {
         delta: isize,
     ) -> Task<Message> {
         if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
+            return Task::none();
+        }
+        if self.mailbox.folder == StandardFolder::Drafts {
+            if self.mailbox.focused_draft_row.is_some() {
+                self.restored_focus = None;
+                self.mailbox.focused_draft_discard = !self.mailbox.focused_draft_discard;
+            }
             return Task::none();
         }
         if self.mailbox.focused_thread_row.is_none() {
@@ -101,6 +141,9 @@ impl AppState {
     pub(in crate::app) fn handle_mailbox_activate_focused_triage(&mut self) -> Task<Message> {
         if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
             return Task::none();
+        }
+        if self.mailbox.folder == StandardFolder::Drafts {
+            return self.handle_activate_focused_draft();
         }
         let Some(thread_id) = self.mailbox.focused_thread_row.clone() else {
             return Task::none();
@@ -162,6 +205,8 @@ impl AppState {
         }
         self.mailbox.focused_thread_row = None;
         self.mailbox.focused_triage_control = None;
+        self.mailbox.focused_draft_row = None;
+        self.mailbox.focused_draft_discard = false;
         if matches!(self.restored_focus, Some(FocusTarget::ThreadDeleteButton(_))) {
             self.restored_focus = None;
         }

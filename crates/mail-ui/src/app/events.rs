@@ -11,6 +11,7 @@ use iced::{Subscription, Task, stream, window};
 use mail_core::domain::{AccountId, AppSnapshot, MailboxScope, ThreadListPage};
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
+use super::composer::map_composer_key_event;
 use super::mailbox_list::{self, map_floating_menu_event, map_mailbox_row_key_event};
 use super::modal::{
     ConfirmationAction, FocusTarget, map_modal_event, map_restored_focus_event,
@@ -71,6 +72,17 @@ impl AppState {
             self.mailbox.scroll_offset_y = 0.0;
             self.mailbox.page = ThreadListPage::default();
             self.mailbox.page_loaded = false;
+        }
+
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| &composer.account_id == account_id)
+        {
+            self.composer = None;
+            if self.surface == ActiveSurface::Composer {
+                self.surface = ActiveSurface::MailboxList;
+            }
         }
 
         if self.surface == ActiveSurface::MessageView
@@ -159,6 +171,14 @@ impl AppState {
                     .is_some_and(|m| merged_thread_ids.iter().any(|id| m.targets_thread(id)))
                 {
                     self.modal = None;
+                }
+                if let Some(composer) = self.composer.as_mut()
+                    && composer
+                        .thread_id
+                        .as_ref()
+                        .is_some_and(|tid| merged_thread_ids.contains(tid))
+                {
+                    composer.thread_id = Some(surviving_thread_id.clone());
                 }
                 if self.surface == ActiveSurface::MessageView
                     && self.message_view.thread_id.as_ref().is_some_and(|tid| {
@@ -356,6 +376,16 @@ impl AppState {
             .account_unread_counts
             .retain(|id, _| live_ids.contains(id));
 
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| !live_ids.contains(&composer.account_id))
+        {
+            self.composer = None;
+            if self.surface == ActiveSurface::Composer {
+                self.surface = ActiveSurface::MailboxList;
+            }
+        }
         if self.surface == ActiveSurface::MessageView
             && self
                 .message_view
@@ -408,8 +438,12 @@ impl AppState {
             subs.push(event::listen_with(map_modal_event));
         } else if self.mailbox.floating_menu.is_some() {
             subs.push(event::listen_with(map_floating_menu_event));
+        } else if self.surface == ActiveSurface::Composer && self.composer.is_some() {
+            subs.push(event::listen_with(map_composer_key_event));
         } else if self.surface == ActiveSurface::MailboxList
-            && (!self.mailbox.page.rows.is_empty() || !self.mailbox.search_query.is_empty())
+            && (!self.mailbox.page.rows.is_empty()
+                || !self.mailbox.draft_page.rows.is_empty()
+                || !self.mailbox.search_query.is_empty())
             && matches!(
                 self.restored_focus,
                 None | Some(FocusTarget::ThreadDeleteButton(_))

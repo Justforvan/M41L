@@ -2,6 +2,7 @@
 
 mod accounts;
 mod attachments;
+mod drafts;
 mod guards;
 mod reading;
 #[cfg(test)]
@@ -149,11 +150,25 @@ impl CoreHandle {
         let store = SqliteStore::open(paths.clone()).await?;
         let _ = paths.purge_tmp_dir()?;
 
-        // Startup orphan-blob GC against live SQLite `attachments` references.
+        // Startup orphan-blob GC against live SQLite `attachments` and `local_drafts` references.
         let referenced_blobs = store.list_referenced_blobs().await?;
+        let referenced_draft_blobs = store.list_referenced_draft_blobs().await?;
         let gc_paths = paths.clone();
-        let _ = tokio::task::spawn_blocking(move || gc_paths.gc_orphan_blobs(&referenced_blobs))
-            .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = gc_paths.gc_orphan_blobs(&referenced_blobs);
+            match referenced_draft_blobs {
+                Some(referenced) => {
+                    let _ = gc_paths.gc_orphan_draft_blobs(&referenced);
+                }
+                None => {
+                    tracing::warn!(
+                        target: "mail_core::drafts",
+                        "draft_blob_gc_skipped_corrupt_attachments_json"
+                    );
+                }
+            }
+        })
+        .await;
 
         let initial_snapshot = store.load_snapshot().await?;
         let read_pool = store.read_pool().clone();

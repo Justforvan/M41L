@@ -1,0 +1,867 @@
+use std::sync::Arc;
+
+use super::{StubImap, StubSmtp, valid_icloud_request};
+use crate::credentials::InMemoryCredentialStore;
+use crate::domain::{
+    AccountId, AttachmentId, DraftAttachment, DraftId, DraftKind, DraftListQuery, DraftPrefill,
+    MailboxScope, MessageId, SaveDraftRequest, ThreadId,
+};
+use crate::error::CoreError;
+use crate::service::CoreHandle;
+use crate::storage_paths::AppPaths;
+
+fn temp_paths(label: &str) -> (std::path::PathBuf, AppPaths) {
+    let root = std::env::temp_dir().join(format!(
+        "m41l-drafts-{label}-{}",
+        AccountId::new_v7()
+    ));
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    (root, paths)
+}
+
+async fn boot_at(paths: AppPaths) -> Arc<CoreHandle> {
+    Arc::new(
+        CoreHandle::boot_with_ports(
+            paths,
+            Arc::new(InMemoryCredentialStore::new()),
+            Arc::new(StubImap::ok()),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("boot core"),
+    )
+}
+
+async fn boot(label: &str) -> (std::path::PathBuf, AppPaths, Arc<CoreHandle>) {
+    let (root, paths) = temp_paths(label);
+    let core = boot_at(paths.clone()).await;
+    (root, paths, core)
+}
+
+async fn attach_file(
+    core: &CoreHandle,
+    root: &std::path::Path,
+    draft_id: &DraftId,
+    name: &str,
+    bytes: &[u8],
+) -> DraftAttachment {
+    let path = root.join(name);
+    std::fs::write(&path, bytes).expect("write attachment source");
+    core.add_draft_attachment_from_path(draft_id, path)
+        .await
+        .expect("add draft attachment")
+}
+
+async fn seed_thread_with_message(
+    core: &CoreHandle,
+    account_id: &AccountId,
+    label: &str,
+    reply_to: Option<&str>,
+    to_json: &str,
+    cc_json: &str,
+    has_attachments: bool,
+    with_remote_coords: bool,
+) -> (ThreadId, MessageId) {
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    let acct = account_id.as_str().to_owned();
+    let tid = thread_id.as_str().to_owned();
+    let mid = message_id.as_str().to_owned();
+    let reply_to = reply_to.map(str::to_owned);
+    let to_json = to_json.to_owned();
+    let cc_json = cc_json.to_owned();
+    let subject = format!("{label} subject");
+    let guard = core.store.lock().await;
+    let store = guard.as_ref().expect("store");
+    store
+        .write_immediate("seed_draft_source", move |conn| {
+            conn.execute(
+                "INSERT INTO threads (
+                    thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                    is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, '', '2026-12-01T00:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+                rusqlite::params![&tid, &acct, &subject],
+            )?;
+            conn.execute(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    remote_folder_name, uidvalidity, uid,
+                    rfc_message_id, in_reply_to, references_json,
+                    from_name, from_address, to_json, cc_json,
+                    delivered_to, reply_to, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, 'inbox',
+                    ?4, ?5, ?6,
+                    'source@example.com', NULL, '[\"root@example.com\"]',
+                    'Alice', 'alice@example.com', ?7, ?8,
+                    'hello@m41domain.example', ?9, ?10, 'Source snippet',
+                    '2026-12-01T00:00:00Z', 1000, 512,
+                    0, 0, ?11, 'Cached',
+                    1000, 1000
+                 )",
+                rusqlite::params![
+                    &mid,
+                    &acct,
+                    &tid,
+                    if with_remote_coords { Some("INBOX") } else { None },
+                    if with_remote_coords { Some(1_i64) } else { None },
+                    if with_remote_coords { Some(7_i64) } else { None },
+                    &to_json,
+                    &cc_json,
+                    &reply_to,
+                    &subject,
+                    i64::from(has_attachments),
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms)
+                 VALUES (?1, NULL, 'Source plain body.', 1000)",
+                rusqlite::params![mid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed source message");
+    (thread_id, message_id)
+}
+
+#[tokio::test]
+async fn compose_prefill_is_blank_with_default_identity_and_requires_an_account() {
+    let (root, _paths, core) = boot("compose-seed").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let default_identity = account
+        .sender_identities
+        .iter()
+        .find(|identity| identity.is_default)
+        .expect("default identity")
+        .identity_id
+        .clone();
+
+    let draft = core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(account.account_id.clone()),
+            DraftPrefill::Compose,
+        )
+        .await
+        .expect("compose draft");
+    assert_eq!(draft.draft_kind, DraftKind::Composer);
+    assert!(draft.thread_id.is_none());
+    assert!(draft.to_addrs.is_empty());
+    assert!(draft.cc_addrs.is_empty());
+    assert!(draft.bcc_addrs.is_empty());
+    assert!(draft.subject.is_empty());
+    assert!(draft.body_text.is_empty());
+    assert!(draft.attachments.is_empty());
+    assert_eq!(draft.sender_identity_id, Some(default_identity));
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+
+    let (root, _paths, empty_core) = boot("compose-no-account").await;
+    let err = empty_core
+        .create_draft(DraftId::new_v7(), None, DraftPrefill::Compose)
+        .await
+        .expect_err("compose without an account must fail");
+    assert_eq!(err, CoreError::Validation("No account available"));
+    empty_core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn create_draft_rejects_existing_id_without_touching_existing_blobs() {
+    let (root, paths, core) = boot("create-existing-id").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("original draft");
+    let attachment = attach_file(&core, &root, &draft_id, "original.txt", b"original-bytes").await;
+    let blob_path = paths.draft_blob_path(&account_id, &draft_id, &attachment.attachment_id);
+    assert!(blob_path.exists());
+
+    let err = core
+        .create_draft(
+            draft_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Compose,
+        )
+        .await
+        .expect_err("existing draft id must be rejected");
+    assert_eq!(err, CoreError::Validation("Draft already exists"));
+    assert!(blob_path.exists(), "existing draft blob must be preserved");
+    let loaded = core
+        .load_draft(&draft_id)
+        .await
+        .expect("load original")
+        .expect("original draft");
+    assert_eq!(loaded.attachments.len(), 1);
+    assert!(loaded.attachments[0].blob_available);
+    assert_eq!(
+        paths
+            .read_draft_blob_verified(&account_id, &draft_id, &attachment.attachment_id)
+            .expect("read blob")
+            .expect("blob present"),
+        b"original-bytes"
+    );
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn add_draft_attachment_from_path_persists_metadata_and_bytes() {
+    let (root, paths, core) = boot("attach-from-path").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("draft");
+
+    let attachment = attach_file(&core, &root, &draft_id, "notes.txt", b"hello attachment").await;
+    assert_eq!(attachment.filename, "notes.txt");
+    assert_eq!(attachment.size_bytes, 16);
+    assert_eq!(attachment.mime_type, "text/plain");
+    assert!(attachment.blob_available);
+    let loaded = core
+        .load_draft(&draft_id)
+        .await
+        .expect("load draft")
+        .expect("draft");
+    assert_eq!(loaded.attachments.len(), 1);
+    assert_eq!(loaded.attachments[0].filename, "notes.txt");
+    assert_eq!(loaded.attachments[0].mime_type, "text/plain");
+    assert!(loaded.attachments[0].blob_available);
+    assert_eq!(
+        paths
+            .read_draft_blob_verified(&account_id, &draft_id, &attachment.attachment_id)
+            .expect("read draft blob")
+            .expect("draft blob"),
+        b"hello attachment"
+    );
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn boot_gc_keeps_referenced_draft_attachment_blob() {
+    let (root, paths, core) = boot("draft-gc-bridge").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("draft");
+    let attachment = attach_file(&core, &root, &draft_id, "keep.txt", b"keep-bytes").await;
+    let blob_path = paths.draft_blob_path(&account_id, &draft_id, &attachment.attachment_id);
+    assert!(blob_path.exists());
+    core.shutdown().await.expect("shutdown");
+
+    let second = boot_at(paths.clone()).await;
+    assert!(blob_path.exists(), "startup GC must keep referenced draft blobs");
+    let loaded = second
+        .load_draft(&draft_id)
+        .await
+        .expect("load draft")
+        .expect("draft");
+    assert_eq!(loaded.attachments.len(), 1);
+    assert!(loaded.attachments[0].blob_available);
+    second.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn boot_gc_skips_sweep_when_draft_attachments_json_is_corrupt() {
+    let (root, paths, core) = boot("draft-gc-corrupt").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("draft");
+    let attachment = attach_file(&core, &root, &draft_id, "corrupt.txt", b"corrupt-bytes").await;
+    let blob_path = paths.draft_blob_path(&account_id, &draft_id, &attachment.attachment_id);
+    assert!(blob_path.exists());
+    core.shutdown().await.expect("shutdown");
+
+    {
+        let conn = rusqlite::Connection::open(paths.db_path()).expect("open db");
+        conn.execute(
+            "UPDATE local_drafts SET attachments_json = 'not-json' WHERE draft_id = ?1",
+            rusqlite::params![draft_id.as_str()],
+        )
+        .expect("corrupt attachments_json");
+    }
+
+    let second = boot_at(paths.clone()).await;
+    assert!(
+        blob_path.exists(),
+        "corrupt attachments_json must skip draft blob GC"
+    );
+    second.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn reply_reply_all_forward_save_list_and_discard_follow_the_draft_contract() {
+    let (root, paths, core) = boot("reply-flow").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let own_address = account.sender_identities[0].email_address.clone();
+    let to_json = format!("[\"{own_address}\", \"team@example.com\"]");
+    let (thread_id, message_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Reply",
+        Some("first@example.com, second@example.com"),
+        &to_json,
+        "[\"boss@example.com\"]",
+        false,
+        true,
+    )
+    .await;
+
+    let reply_id = DraftId::new_v7();
+    let reply = core
+        .create_draft(
+            reply_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Reply {
+                thread_id: thread_id.clone(),
+                source_message_id: Some(message_id.clone()),
+            },
+        )
+        .await
+        .expect("reply draft");
+    assert_eq!(reply.to_addrs, vec!["first@example.com"]);
+    assert_eq!(reply.subject, "Re: Reply subject");
+    assert_eq!(reply.in_reply_to.as_deref(), Some("source@example.com"));
+    assert_eq!(
+        reply.references_header.as_deref(),
+        Some("root@example.com source@example.com")
+    );
+    assert_eq!(
+        reply.sender_identity_id.as_ref(),
+        Some(&account.sender_identities[0].identity_id)
+    );
+
+    let reply_all_id = DraftId::new_v7();
+    let reply_all = core
+        .create_draft(
+            reply_all_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::ReplyAll {
+                thread_id: thread_id.clone(),
+                source_message_id: Some(message_id.clone()),
+            },
+        )
+        .await
+        .expect("reply-all draft");
+    assert_eq!(
+        reply_all.to_addrs,
+        vec![
+            "first@example.com",
+            "second@example.com",
+            "team@example.com"
+        ]
+    );
+    assert_eq!(reply_all.cc_addrs, vec!["boss@example.com"]);
+    assert!(
+        !reply_all
+            .to_addrs
+            .iter()
+            .chain(reply_all.cc_addrs.iter())
+            .any(|addr| addr.eq_ignore_ascii_case(&own_address))
+    );
+
+    let saved = core
+        .save_draft(SaveDraftRequest {
+            draft_id: reply_all_id.clone(),
+            account_id: account_id.clone(),
+            sender_identity_id: Some(account.sender_identities[0].identity_id.clone()),
+            to_addrs: vec![String::from("changed@example.com")],
+            cc_addrs: Vec::new(),
+            bcc_addrs: vec![String::from("secret@example.com")],
+            subject: String::from("Changed subject"),
+            body_text: String::from("Changed body"),
+        })
+        .await
+        .expect("save draft");
+    assert_eq!(saved.subject, "Changed subject");
+    assert_eq!(saved.body_text, "Changed body");
+    assert_eq!(saved.to_addrs, vec!["changed@example.com"]);
+    assert_eq!(saved.bcc_addrs, vec!["secret@example.com"]);
+
+    let forward_id = DraftId::new_v7();
+    let forward = core
+        .create_draft(
+            forward_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Forward {
+                thread_id: thread_id.clone(),
+                source_message_id: Some(message_id.clone()),
+            },
+        )
+        .await
+        .expect("forward draft");
+    assert_eq!(forward.subject, "Fwd: Reply subject");
+    assert!(forward.body_text.starts_with("Forwarded message\n"));
+    assert!(forward.body_text.contains("From: Alice <alice@example.com>"));
+    assert!(forward.body_text.contains("Source plain body."));
+
+    let mailto_id = DraftId::new_v7();
+    let mailto = core
+        .create_draft(
+            mailto_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Mailto {
+                to_addrs: vec![String::from("to@example.com")],
+                cc_addrs: vec![String::from("cc@example.com")],
+                bcc_addrs: vec![String::from("bcc@example.com")],
+                subject: String::from("Mailto subject"),
+                body_text: String::from("Mailto body"),
+            },
+        )
+        .await
+        .expect("mailto draft");
+    assert_eq!(mailto.to_addrs, vec!["to@example.com"]);
+    assert_eq!(mailto.cc_addrs, vec!["cc@example.com"]);
+    assert_eq!(mailto.bcc_addrs, vec!["bcc@example.com"]);
+    assert_eq!(mailto.subject, "Mailto subject");
+    assert_eq!(mailto.body_text, "Mailto body");
+
+    let page = core
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(account_id.clone()),
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("list drafts");
+    assert_eq!(page.total_count, 4);
+
+    for id in [&reply_id, &reply_all_id, &forward_id, &mailto_id] {
+        core.discard_draft(id).await.expect("discard");
+    }
+    let page = core
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(account_id.clone()),
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("list drafts after discard");
+    assert_eq!(page.total_count, 0);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = paths;
+}
+
+#[tokio::test]
+async fn reply_skips_newer_sent_message_and_forward_uses_latest_source() {
+    let (root, _paths, core) = boot("reply-sent-selection").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let own_address = account.sender_identities[0].email_address.clone();
+    let to_json = format!("[\"{own_address}\", \"team@example.com\"]");
+    let (thread_id, _source_message_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Reply",
+        Some("first@example.com, second@example.com"),
+        &to_json,
+        "[\"boss@example.com\"]",
+        false,
+        true,
+    )
+    .await;
+
+    let sent_message_id = MessageId::new_v7();
+    let acct = account_id.as_str().to_owned();
+    let tid = thread_id.as_str().to_owned();
+    let mid = sent_message_id.as_str().to_owned();
+    let guard = core.store.lock().await;
+    guard
+        .as_ref()
+        .expect("store")
+        .write_immediate("seed_newer_sent", move |conn| {
+            conn.execute(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    remote_folder_name, uidvalidity, uid,
+                    rfc_message_id, in_reply_to, references_json,
+                    from_name, from_address, to_json, cc_json,
+                    delivered_to, reply_to, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, 'sent',
+                    NULL, NULL, NULL,
+                    'sent-newer@example.com', NULL, '[]',
+                    'Me', 'me@example.com', '[\"sent-target@example.com\"]', '[]',
+                    NULL, NULL, 'Sent newer subject', 'Sent newer snippet',
+                    '2026-12-01T00:00:02Z', 2000, 256,
+                    0, 0, 0, 'Cached',
+                    2000, 2000
+                 )",
+                rusqlite::params![mid, acct, tid],
+            )?;
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms)
+                 VALUES (?1, NULL, 'Sent newer body.', 2000)",
+                rusqlite::params![mid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed newer sent");
+    drop(guard);
+
+    let reply_id = DraftId::new_v7();
+    let reply = core
+        .create_draft(
+            reply_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Reply {
+                thread_id: thread_id.clone(),
+                source_message_id: None,
+            },
+        )
+        .await
+        .expect("reply draft");
+    let loaded_reply = core
+        .load_draft(&reply_id)
+        .await
+        .expect("load reply")
+        .expect("reply");
+    assert_eq!(loaded_reply.to_addrs, vec!["first@example.com"]);
+    assert_eq!(
+        loaded_reply.in_reply_to.as_deref(),
+        Some("source@example.com")
+    );
+    assert_eq!(
+        loaded_reply.references_header.as_deref(),
+        Some("root@example.com source@example.com")
+    );
+    assert_eq!(loaded_reply.subject, "Re: Reply subject");
+    assert_eq!(reply.in_reply_to, loaded_reply.in_reply_to);
+
+    let reply_all_id = DraftId::new_v7();
+    core.create_draft(
+        reply_all_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::ReplyAll {
+            thread_id: thread_id.clone(),
+            source_message_id: None,
+        },
+    )
+    .await
+    .expect("reply all draft");
+    let loaded_reply_all = core
+        .load_draft(&reply_all_id)
+        .await
+        .expect("load reply all")
+        .expect("reply all");
+    assert_eq!(
+        loaded_reply_all.to_addrs,
+        vec![
+            "first@example.com",
+            "second@example.com",
+            "team@example.com"
+        ]
+    );
+    assert_eq!(loaded_reply_all.cc_addrs, vec!["boss@example.com"]);
+    assert!(
+        !loaded_reply_all
+            .to_addrs
+            .iter()
+            .chain(loaded_reply_all.cc_addrs.iter())
+            .any(|addr| addr == "sent-target@example.com")
+    );
+
+    let forward_id = DraftId::new_v7();
+    core.create_draft(
+        forward_id.clone(),
+        Some(account_id.clone()),
+        DraftPrefill::Forward {
+            thread_id: thread_id.clone(),
+            source_message_id: None,
+        },
+    )
+    .await
+    .expect("forward draft");
+    let loaded_forward = core
+        .load_draft(&forward_id)
+        .await
+        .expect("load forward")
+        .expect("forward");
+    assert_eq!(loaded_forward.subject, "Fwd: Sent newer subject");
+    assert!(loaded_forward.to_addrs.is_empty());
+    assert!(loaded_forward.cc_addrs.is_empty());
+    assert!(loaded_forward.in_reply_to.is_none());
+    assert!(loaded_forward.references_header.is_none());
+    assert!(loaded_forward.body_text.contains("Sent newer body."));
+
+    for id in [&reply_id, &reply_all_id, &forward_id] {
+        core.discard_draft(id).await.expect("discard");
+    }
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn forward_draft_reload_reports_missing_draft_blob() {
+    let (root, paths, core) = boot("forward-missing-draft-blob").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let (thread_id, message_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Missing blob",
+        None,
+        "[]",
+        "[]",
+        true,
+        true,
+    )
+    .await;
+
+    let source_attachment_id = AttachmentId::new_v7();
+    let blob_uuid = source_attachment_id.as_str().to_owned();
+    paths
+        .write_blob_atomic(&account_id, &message_id, &blob_uuid, b"cached-bytes")
+        .expect("write source blob");
+    let acct = account_id.as_str().to_owned();
+    let mid = message_id.as_str().to_owned();
+    let att = source_attachment_id.as_str().to_owned();
+    let guard = core.store.lock().await;
+    guard
+        .as_ref()
+        .expect("store")
+        .write_immediate("seed_cached_source", move |conn| {
+            conn.execute(
+                "INSERT INTO attachments (
+                    attachment_id, account_id, message_id, content_id,
+                    filename, mime_type, size_bytes, is_inline,
+                    blob_uuid, blob_state, imap_section
+                 ) VALUES (?1, ?2, ?3, NULL, 'report.pdf', 'application/pdf', 12, 0,
+                           ?4, 'Cached', NULL)",
+                rusqlite::params![att, acct, mid, blob_uuid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed source attachment");
+    drop(guard);
+
+    let draft_id = DraftId::new_v7();
+    let draft = core
+        .create_draft(
+            draft_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Forward {
+                thread_id,
+                source_message_id: Some(message_id),
+            },
+        )
+        .await
+        .expect("forward draft");
+    assert_eq!(draft.attachments.len(), 1);
+    let attachment = draft.attachments[0].clone();
+    assert!(attachment.blob_available);
+    let draft_blob_path = paths.draft_blob_path(&account_id, &draft_id, &attachment.attachment_id);
+    assert!(draft_blob_path.exists());
+    std::fs::remove_file(&draft_blob_path).expect("delete draft blob");
+
+    let loaded = core
+        .load_draft(&draft_id)
+        .await
+        .expect("load draft")
+        .expect("draft row");
+    assert_eq!(loaded.attachments.len(), 1);
+    assert_eq!(loaded.attachments[0].attachment_id, attachment.attachment_id);
+    assert!(!loaded.attachments[0].blob_available);
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn forward_copies_cached_attachments_and_fails_cleanly_when_remote_only_is_offline() {
+    let (root, paths, core) = boot("forward-attachments").await;
+    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account_id = account.account_id.clone();
+    let (thread_id, message_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Cached",
+        None,
+        "[]",
+        "[]",
+        true,
+        true,
+    )
+    .await;
+
+    let cached_attachment_id = AttachmentId::new_v7();
+    let blob_uuid = cached_attachment_id.as_str().to_owned();
+    paths
+        .write_blob_atomic(&account_id, &message_id, &blob_uuid, b"cached-bytes")
+        .expect("write cached blob");
+    let acct = account_id.as_str().to_owned();
+    let mid = message_id.as_str().to_owned();
+    let att = cached_attachment_id.as_str().to_owned();
+    let guard = core.store.lock().await;
+    guard
+        .as_ref()
+        .expect("store")
+        .write_immediate("seed_cached_attachment", move |conn| {
+            conn.execute(
+                "INSERT INTO attachments (
+                    attachment_id, account_id, message_id, content_id,
+                    filename, mime_type, size_bytes, is_inline,
+                    blob_uuid, blob_state, imap_section
+                 ) VALUES (?1, ?2, ?3, NULL, 'report.pdf', 'application/pdf', 12, 0,
+                           ?4, 'Cached', NULL)",
+                rusqlite::params![att, acct, mid, blob_uuid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed attachment");
+    drop(guard);
+
+    let draft_id = DraftId::new_v7();
+    let draft = core
+        .create_draft(
+            draft_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Forward {
+                thread_id,
+                source_message_id: Some(message_id),
+            },
+        )
+        .await
+        .expect("forward cached attachment");
+    assert_eq!(draft.attachments.len(), 1);
+    assert!(draft.attachments[0].blob_available);
+    assert!(draft.attachments[0].filename.ends_with(".pdf"));
+    let loaded = core
+        .load_draft(&draft_id)
+        .await
+        .expect("load")
+        .expect("draft");
+    assert!(loaded.attachments[0].blob_available);
+    assert!(
+        paths.draft_blob_exists(
+            &account_id,
+            &draft_id,
+            &draft.attachments[0].attachment_id
+        )
+    );
+    core.remove_draft_attachment(&draft_id, &draft.attachments[0].attachment_id)
+        .await
+        .expect("remove draft attachment");
+    assert!(
+        !paths.draft_blob_exists(
+            &account_id,
+            &draft_id,
+            &draft.attachments[0].attachment_id
+        )
+    );
+
+    // A separate thread whose only attachment is RemoteOnly without remote coordinates.
+    let (offline_thread, offline_message) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Offline",
+        None,
+        "[]",
+        "[]",
+        true,
+        false,
+    )
+    .await;
+    let offline_att = AttachmentId::new_v7();
+    let acct = account_id.as_str().to_owned();
+    let mid = offline_message.as_str().to_owned();
+    let att = offline_att.as_str().to_owned();
+    let guard = core.store.lock().await;
+    guard
+        .as_ref()
+        .expect("store")
+        .write_immediate("seed_remote_attachment", move |conn| {
+            conn.execute(
+                "INSERT INTO attachments (
+                    attachment_id, account_id, message_id, content_id,
+                    filename, mime_type, size_bytes, is_inline,
+                    blob_uuid, blob_state, imap_section
+                 ) VALUES (?1, ?2, ?3, NULL, 'remote.bin', 'application/octet-stream', 99, 0,
+                           NULL, 'RemoteOnly', '2')",
+                rusqlite::params![att, acct, mid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed remote attachment");
+    drop(guard);
+
+    let failed_id = DraftId::new_v7();
+    let err = core
+        .create_draft(
+            failed_id.clone(),
+            Some(account_id.clone()),
+            DraftPrefill::Forward {
+                thread_id: offline_thread,
+                source_message_id: Some(offline_message),
+            },
+        )
+        .await
+        .expect_err("offline attachment must fail");
+    assert_eq!(err, CoreError::AttachmentUnavailableOffline);
+    let page = core
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(account_id.clone()),
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("list");
+    assert_eq!(page.total_count, 1, "failed forward must leave no draft row");
+    assert!(
+        !paths.draft_blob_dir(&account_id, &failed_id).exists(),
+        "failed forward must sweep its draft blobs"
+    );
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    assert!(!paths.draft_blob_dir(&account_id, &draft_id).exists());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

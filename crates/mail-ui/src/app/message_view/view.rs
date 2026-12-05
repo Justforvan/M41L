@@ -95,8 +95,40 @@ impl AppState {
             .as_ref()
             .is_some_and(|d| d.is_starred);
         let can_triage = interactions_enabled && self.message_view.detail.is_some();
+        let has_messages = self
+            .message_view
+            .detail
+            .as_ref()
+            .is_some_and(|detail| !detail.messages.is_empty());
 
         let mut actions = row![].spacing(tokens::SPACE_1).align_y(Alignment::Center);
+        actions = actions.push(tooltip_icon_button(
+            icons::IconKind::Reply,
+            icons::ICON_SIZE,
+            button_size,
+            "Reply",
+            IconButtonStyle::Normal { active: false },
+            (interactions_enabled && has_messages).then_some(Message::ReplyFromMessageView),
+            tooltip::Position::Bottom,
+        ));
+        actions = actions.push(tooltip_icon_button(
+            icons::IconKind::ReplyAll,
+            icons::ICON_SIZE,
+            button_size,
+            "Reply All",
+            IconButtonStyle::Normal { active: false },
+            (interactions_enabled && has_messages).then_some(Message::ReplyAllFromMessageView),
+            tooltip::Position::Bottom,
+        ));
+        actions = actions.push(tooltip_icon_button(
+            icons::IconKind::Forward,
+            icons::ICON_SIZE,
+            button_size,
+            "Forward",
+            IconButtonStyle::Normal { active: false },
+            (interactions_enabled && has_messages).then_some(Message::ForwardFromMessageView),
+            tooltip::Position::Bottom,
+        ));
         for &ctrl in controls {
             actions = actions.push(build_header_triage_button(
                 ctrl,

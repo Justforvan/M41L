@@ -97,7 +97,18 @@ impl AppState {
                 self.open_external_url(&url);
             }
             Some(ValidatedLink::Mailto(target)) => {
-                self.last_mailto_effect = Some(target);
+                let account_id = self.message_view.account_id.clone();
+                self.last_mailto_effect = Some(target.clone());
+                if account_id.is_some() {
+                    let prefill = mail_core::domain::DraftPrefill::Mailto {
+                        to_addrs: target.to,
+                        cc_addrs: target.cc,
+                        bcc_addrs: target.bcc,
+                        subject: target.subject.unwrap_or_default(),
+                        body_text: target.body.unwrap_or_default(),
+                    };
+                    return self.open_composer(account_id, prefill);
+                }
             }
             None => {}
         }

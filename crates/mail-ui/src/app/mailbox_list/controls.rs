@@ -122,19 +122,31 @@ impl AppState {
         self.mailbox.floating_menu = None;
         self.restored_focus = Some(FocusTarget::FolderTrigger);
         self.mailbox.compose_notice = None;
-        if self.mailbox.folder == folder && self.mailbox.page_loaded {
+        let already_loaded = if folder == StandardFolder::Drafts {
+            self.mailbox.draft_page_loaded
+        } else {
+            self.mailbox.page_loaded
+        };
+        if self.mailbox.folder == folder && already_loaded {
             return Task::none();
         }
         self.mailbox.folder = folder;
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.page = ThreadListPage::default();
+        self.mailbox.draft_page = mail_core::domain::DraftListPage::default();
         self.mailbox.page_loaded = false;
+        self.mailbox.draft_page_loaded = false;
         self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(
             self.mailbox.scrollable_id.clone(),
             AbsoluteOffset { x: 0.0, y: 0.0 },
         );
-        Task::batch([scroll_task, self.reload_thread_page_task()])
+        let load_task = if folder == StandardFolder::Drafts {
+            self.reload_draft_page_task()
+        } else {
+            self.reload_thread_page_task()
+        };
+        Task::batch([scroll_task, load_task])
     }
 
     pub(in crate::app) fn handle_select_mailbox_scope(
@@ -158,7 +170,9 @@ impl AppState {
         self.mailbox.scope = scope;
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.page = ThreadListPage::default();
+        self.mailbox.draft_page = mail_core::domain::DraftListPage::default();
         self.mailbox.page_loaded = false;
+        self.mailbox.draft_page_loaded = false;
         self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(
             self.mailbox.scrollable_id.clone(),
@@ -173,7 +187,13 @@ impl AppState {
         if h.is_finite() && h > 0.0 {
             self.mailbox.viewport_height = h;
         }
-        if self.mailbox.needs_window_fetch() {
+        if self.mailbox.folder == StandardFolder::Drafts {
+            if self.mailbox.needs_draft_window_fetch() {
+                self.reload_draft_page_task()
+            } else {
+                Task::none()
+            }
+        } else if self.mailbox.needs_window_fetch() {
             self.reload_thread_page_task()
         } else {
             Task::none()
@@ -213,10 +233,11 @@ impl AppState {
 
     pub(in crate::app) fn handle_compose_requested(&mut self) -> Task<Message> {
         self.mailbox.floating_menu = None;
-        // TODO(epic-4): Route to Composer surface once Epic 4 lands.
-        self.mailbox.compose_notice =
-            Some(String::from("Composer is coming in an upcoming update."));
-        Task::none()
+        let account_id = match &self.mailbox.scope {
+            MailboxScope::Account(id) => Some(id.clone()),
+            MailboxScope::AllMailboxes => None,
+        };
+        self.open_composer(account_id, mail_core::domain::DraftPrefill::Compose)
     }
 
     pub(in crate::app) fn handle_search_query_changed(&mut self, query: String) -> Task<Message> {

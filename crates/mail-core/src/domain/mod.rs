@@ -142,6 +142,12 @@ define_uuid_id!(
     "invalid attachment_id UUID"
 );
 
+define_uuid_id!(
+    /// Stable UUIDv7 identifier minted by `mail-ui` for a local draft.
+    DraftId,
+    "invalid draft_id UUID"
+);
+
 /// Supported local connection preset profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderKind {
@@ -712,6 +718,132 @@ pub struct ThreadDetail {
     pub is_unread: bool,
     pub is_starred: bool,
     pub messages: Vec<ThreadMessageDetail>,
+}
+
+/// Local draft editor that owns a `local_drafts` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftKind {
+    QuickReply,
+    Composer,
+}
+
+impl DraftKind {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::QuickReply => "QuickReply",
+            Self::Composer => "Composer",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "QuickReply" => Ok(Self::QuickReply),
+            "Composer" => Ok(Self::Composer),
+            _ => Err("unknown draft_kind"),
+        }
+    }
+}
+
+/// One draft attachment record persisted as escaped JSON in `local_drafts.attachments_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachment {
+    pub attachment_id: AttachmentId,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub blob_path: String,
+    /// Recomputed by `load_draft` from the canonical path; never persisted in JSON.
+    #[serde(skip)]
+    pub blob_available: bool,
+}
+
+/// Full local draft projection including headers and attachment records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDraft {
+    pub draft_id: DraftId,
+    pub account_id: AccountId,
+    pub thread_id: Option<ThreadId>,
+    pub draft_kind: DraftKind,
+    pub sender_identity_id: Option<SenderIdentityId>,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub bcc_addrs: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
+    pub in_reply_to: Option<String>,
+    pub references_header: Option<String>,
+    pub attachments: Vec<DraftAttachment>,
+    pub updated_at: String,
+    pub updated_at_ms: i64,
+}
+
+/// List projection for one local Drafts folder row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftSummary {
+    pub draft_id: DraftId,
+    pub account_id: AccountId,
+    pub account_display_name: String,
+    pub thread_id: Option<ThreadId>,
+    pub draft_kind: DraftKind,
+    pub subject: String,
+    pub to_addrs: Vec<String>,
+    pub has_attachments: bool,
+    pub updated_at: String,
+    pub updated_at_ms: i64,
+}
+
+/// Paginated local Drafts list query scoped to unified or single-account mailboxes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftListQuery {
+    pub scope: MailboxScope,
+    pub offset: u64,
+    pub limit: u64,
+}
+
+/// Virtualized local Drafts slice returned by `CoreHandle::list_drafts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftListPage {
+    pub total_count: u64,
+    pub offset: u64,
+    pub rows: Vec<DraftSummary>,
+}
+
+/// Seed instructions that `mail-core` turns into a new local draft row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftPrefill {
+    Compose,
+    Reply {
+        thread_id: ThreadId,
+        source_message_id: Option<MessageId>,
+    },
+    ReplyAll {
+        thread_id: ThreadId,
+        source_message_id: Option<MessageId>,
+    },
+    Forward {
+        thread_id: ThreadId,
+        source_message_id: Option<MessageId>,
+    },
+    Mailto {
+        to_addrs: Vec<String>,
+        cc_addrs: Vec<String>,
+        bcc_addrs: Vec<String>,
+        subject: String,
+        body_text: String,
+    },
+}
+
+/// Idempotent save payload updating only mutable draft fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveDraftRequest {
+    pub draft_id: DraftId,
+    pub account_id: AccountId,
+    pub sender_identity_id: Option<SenderIdentityId>,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub bcc_addrs: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
 }
 
 /// Result returned by on-demand `CoreHandle::fetch_body` after atomic persistence.

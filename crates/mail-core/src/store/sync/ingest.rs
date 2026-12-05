@@ -169,6 +169,17 @@ impl SqliteStore {
                             ],
                         )
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                        // Reparent drafts in the same transaction before the absorbed thread disappears.
+                        conn.execute(
+                            "UPDATE local_drafts SET thread_id = ?1 \
+                             WHERE thread_id = ?2 AND account_id = ?3",
+                            rusqlite::params![
+                                resolution.surviving_thread_id.as_str(),
+                                merged_id.as_str(),
+                                acct_id.as_str(),
+                            ],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                         conn.execute(
                             "DELETE FROM threads WHERE thread_id = ?1 AND account_id = ?2",
                             rusqlite::params![merged_id.as_str(), acct_id.as_str()],

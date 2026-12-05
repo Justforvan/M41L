@@ -11,8 +11,8 @@ use std::sync::Arc;
 use iced::Task;
 use iced::widget::{Id, operation, scrollable};
 use mail_core::domain::{
-    AccountId, AttachmentId, FetchedBodyDetail, MessageBodyState, MessageId, StandardFolder,
-    ThreadDetail, ThreadId, ThreadTriageAction, TriageOutcome,
+    AccountId, AttachmentId, DraftPrefill, FetchedBodyDetail, MessageBodyState, MessageId,
+    StandardFolder, ThreadDetail, ThreadId, ThreadMessageDetail, ThreadTriageAction, TriageOutcome,
 };
 use mail_core::error::CoreError;
 
@@ -147,6 +147,16 @@ fn is_in_flag_triage_scope(msg_folder: StandardFolder, active_folder: StandardFo
             StandardFolder::Trash | StandardFolder::Junk | StandardFolder::Drafts
         )
     }
+}
+
+/// Latest received message in the thread, falling back to the newest message.
+fn latest_reply_source(detail: &ThreadDetail) -> Option<&ThreadMessageDetail> {
+    detail
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.standard_folder != StandardFolder::Sent)
+        .or_else(|| detail.messages.last())
 }
 
 impl AppState {
@@ -441,6 +451,78 @@ impl AppState {
             }
         }
         Task::none()
+    }
+
+    pub(in crate::app) fn handle_reply_from_message_view(
+        &mut self,
+        reply_all: bool,
+    ) -> Task<Message> {
+        if self.surface != ActiveSurface::MessageView
+            || self.shutting_down
+            || self.modal.is_some()
+        {
+            return Task::none();
+        }
+        let (Some(account_id), Some(thread_id)) = (
+            self.message_view.account_id.clone(),
+            self.message_view.thread_id.clone(),
+        ) else {
+            return Task::none();
+        };
+        let Some(source) = self
+            .message_view
+            .detail
+            .as_ref()
+            .and_then(latest_reply_source)
+            .map(|msg| msg.message_id.clone())
+        else {
+            self.error_banner = Some(String::from("No message to reply to"));
+            return Task::none();
+        };
+        let prefill = if reply_all {
+            DraftPrefill::ReplyAll {
+                thread_id,
+                source_message_id: Some(source),
+            }
+        } else {
+            DraftPrefill::Reply {
+                thread_id,
+                source_message_id: Some(source),
+            }
+        };
+        self.open_composer(Some(account_id), prefill)
+    }
+
+    pub(in crate::app) fn handle_forward_from_message_view(&mut self) -> Task<Message> {
+        if self.surface != ActiveSurface::MessageView
+            || self.shutting_down
+            || self.modal.is_some()
+        {
+            return Task::none();
+        }
+        let (Some(account_id), Some(thread_id)) = (
+            self.message_view.account_id.clone(),
+            self.message_view.thread_id.clone(),
+        ) else {
+            return Task::none();
+        };
+        let Some(source) = self
+            .message_view
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.messages.last())
+            .map(|msg| msg.message_id.clone())
+        else {
+            self.error_banner = Some(String::from("No message to forward"));
+            return Task::none();
+        };
+        self.open_composer(
+            Some(account_id),
+            DraftPrefill::Forward {
+                thread_id,
+                source_message_id: Some(source),
+            },
+        )
     }
 
     pub(in crate::app) fn handle_message_view_triage_requested(

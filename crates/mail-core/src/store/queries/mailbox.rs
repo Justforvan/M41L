@@ -233,7 +233,7 @@ pub(crate) fn query_folder_counts_sync(
 ) -> rusqlite::Result<FolderCounts> {
     with_read_txn(conn, |conn| {
         let mut counts = FolderCounts::default();
-        match scope {
+        let local_drafts_count = match scope {
             MailboxScope::AllMailboxes => {
                 let mut stmt = conn.prepare(
                     "SELECT standard_folder, COUNT(DISTINCT thread_id) \
@@ -244,6 +244,9 @@ pub(crate) fn query_folder_counts_sync(
                 while let Some(row) = rows.next()? {
                     apply_folder_count(&mut counts, &row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
                 }
+                conn.query_row("SELECT COUNT(*) FROM local_drafts", [], |row| {
+                    row.get::<_, i64>(0)
+                })?
             }
             MailboxScope::Account(account_id) => {
                 let mut stmt = conn.prepare(
@@ -256,8 +259,16 @@ pub(crate) fn query_folder_counts_sync(
                 while let Some(row) = rows.next()? {
                     apply_folder_count(&mut counts, &row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
                 }
+                conn.query_row(
+                    "SELECT COUNT(*) FROM local_drafts WHERE account_id = ?1",
+                    params![account_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )?
             }
-        }
+        };
+        counts.drafts = counts
+            .drafts
+            .saturating_add(u64::try_from(local_drafts_count).unwrap_or(0));
         Ok(counts)
     })
 }

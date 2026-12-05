@@ -9,7 +9,9 @@ use super::{
     AppPaths, PurgeReport, apply_user_dacl, ensure_protected_dir, inspect_dacl_trustees,
     is_reparse_point, verify_protected_user_dacl,
 };
-use crate::domain::AccountId;
+use std::collections::HashSet;
+
+use crate::domain::{AccountId, AttachmentId, DraftId};
 use crate::error::CoreError;
 
 fn unique_temp_dir(label: &str) -> std::path::PathBuf {
@@ -1043,6 +1045,82 @@ fn save_attachment_to_path_writes_motw_and_succeeds_best_effort_on_ads_error() {
         leftover_parts.is_empty(),
         "no sibling .part temp files should remain after save"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn draft_blob_copy_commit_sweep_read_purge_and_orphan_gc() {
+    let root = unique_temp_dir("draft-blobs");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let account = AccountId::new_v7();
+    let draft = DraftId::new_v7();
+    let attachment = AttachmentId::new_v7();
+
+    let written = paths
+        .write_draft_blob_atomic(&account, &draft, &attachment, b"draft-bytes")
+        .expect("write draft blob");
+    assert!(written.exists());
+    assert!(paths.draft_blob_exists(&account, &draft, &attachment));
+    assert_eq!(
+        paths
+            .read_draft_blob_verified(&account, &draft, &attachment)
+            .expect("read draft blob")
+            .as_deref(),
+        Some(b"draft-bytes".as_slice())
+    );
+
+    let source = root.join("picked.pdf");
+    std::fs::write(&source, b"picked-file-bytes").expect("write source");
+    let attachment_2 = AttachmentId::new_v7();
+    let (copied, size) = paths
+        .copy_draft_blob_from_path(&account, &draft, &attachment_2, &source)
+        .expect("copy picked file");
+    assert_eq!(size, 17);
+    assert!(copied.exists());
+
+    // Orphan GC keeps only the referenced pair and removes `.part` leftovers.
+    let referenced = HashSet::from([(
+        account.as_str().to_owned(),
+        draft.as_str().to_owned(),
+        attachment.as_str().to_owned(),
+    )]);
+    let orphan_dir = paths.draft_blob_dir(&account, &DraftId::new_v7());
+    std::fs::create_dir_all(&orphan_dir).expect("orphan draft dir");
+    std::fs::write(orphan_dir.join("leftover.part"), b"part").expect("part file");
+    let report = paths.gc_orphan_draft_blobs(&referenced).expect("gc");
+    assert!(report.removed_files >= 2, "expected orphan draft files removed");
+    assert!(paths.draft_blob_exists(&account, &draft, &attachment));
+    assert!(!paths.draft_blob_exists(&account, &draft, &attachment_2));
+    assert!(!orphan_dir.exists());
+
+    let purge = paths
+        .purge_draft_blobs(&account, &draft)
+        .expect("purge draft blobs");
+    assert!(purge.removed_files >= 1);
+    assert!(!paths.draft_blob_exists(&account, &draft, &attachment));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn purge_draft_blobs_treats_missing_account_directory_as_success() {
+    let root = unique_temp_dir("purge-draft-missing-account");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let account = AccountId::new_v7();
+    let draft = DraftId::new_v7();
+    let account_dir = paths.draft_blobs_dir().join(account.as_str());
+    std::fs::create_dir_all(&account_dir).expect("create account dir");
+    std::fs::remove_dir(&account_dir).expect("remove account dir");
+
+    let report = paths
+        .purge_draft_blobs(&account, &draft)
+        .expect("missing account dir must succeed");
+    assert_eq!(report, PurgeReport::default());
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -21,15 +21,18 @@ mod tests;
 
 pub use queries::{ConfirmedMove, NewAccountRecord, PendingOpRecord, UpdateAccountConnectionRecord};
 pub(crate) use queries::{
-    AttachmentFetchTarget, inspect_account_removal_sync, load_account_summary_sync,
-    load_attachment_fetch_target_sync, load_inline_cid_attachments_sync,
+    AttachmentFetchTarget, DraftSeedSource, expected_draft_blob_path, inspect_account_removal_sync,
+    load_account_summary_sync,
+    load_attachment_fetch_target_sync, load_attachment_fetch_targets_for_message_sync,
+    load_inline_cid_attachments_sync, load_local_draft_sync,
     load_message_fetch_target_sync, load_non_inline_attachments_sync, load_snapshot_sync,
-    load_thread_detail_sync, query_account_unread_counts_sync, query_folder_counts_sync,
+    load_thread_account_sync, load_thread_detail_sync, load_thread_messages_for_draft_seed_sync,
+    query_account_unread_counts_sync, query_draft_list_page_sync, query_folder_counts_sync,
     query_thread_list_page_sync, resolve_display_body_plain,
 };
 
 /// Current local SQLite schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_SCHEMA_VERSION: u32 = 5;
 
 pub(crate) const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
 pub(crate) const MIGRATION_0002_MAILBOX_SYNC: &str =
@@ -38,6 +41,8 @@ pub(crate) const MIGRATION_0003_PENDING_OPS: &str =
     include_str!("migrations/0003_pending_ops.sql");
 pub(crate) const MIGRATION_0004_MESSAGES_FTS: &str =
     include_str!("migrations/0004_messages_fts.sql");
+pub(crate) const MIGRATION_0005_LOCAL_DRAFTS: &str =
+    include_str!("migrations/0005_local_drafts.sql");
 const READ_POOL_MAX_CONNECTIONS: usize = 4;
 
 /// Bounded pool of read-only `rusqlite` connections (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
@@ -202,6 +207,7 @@ impl SqliteStore {
                     MIGRATION_0002_MAILBOX_SYNC,
                     MIGRATION_0003_PENDING_OPS,
                     MIGRATION_0004_MESSAGES_FTS,
+                    MIGRATION_0005_LOCAL_DRAFTS,
                 )
             })
             .await
@@ -373,6 +379,7 @@ fn apply_migrations(
     v2_sql: &str,
     v3_sql: &str,
     v4_sql: &str,
+    v5_sql: &str,
 ) -> rusqlite::Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version >= LATEST_SCHEMA_VERSION {
@@ -404,6 +411,11 @@ fn apply_migrations(
             conn.execute_batch(v4_sql)?;
             fts::backfill_messages_fts_sync(conn)?;
             conn.execute_batch("PRAGMA user_version = 4;")?;
+            version = 4;
+        }
+        if version == 4 {
+            conn.execute_batch(v5_sql)?;
+            conn.execute_batch("PRAGMA user_version = 5;")?;
         }
         Ok(())
     })();

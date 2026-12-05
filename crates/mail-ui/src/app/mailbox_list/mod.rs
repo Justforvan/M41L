@@ -1,6 +1,7 @@
 //! Primary `MailboxList` surface: state, viewport virtualization, header chrome, and empty states.
 
 mod controls;
+mod drafts;
 mod popovers;
 mod thread_row;
 mod triage;
@@ -14,8 +15,8 @@ use iced::keyboard;
 use iced::widget::Id;
 use iced::{Task, window};
 use mail_core::domain::{
-    AccountId, AccountUnreadCount, FolderCounts, MailboxScope, StandardFolder, SyncConnectivity,
-    ThreadId, ThreadListPage, ThreadListQuery,
+    AccountId, AccountUnreadCount, DraftId, DraftListPage, DraftListQuery, FolderCounts,
+    MailboxScope, StandardFolder, SyncConnectivity, ThreadId, ThreadListPage, ThreadListQuery,
 };
 
 use super::{AppState, Message, format_user_error};
@@ -113,10 +114,13 @@ pub struct MailboxListState {
     pub search_query: String,
     pub floating_menu: Option<FloatingMenu>,
     pub page: ThreadListPage,
+    pub draft_page: DraftListPage,
     pub folder_counts: FolderCounts,
     pub account_unread_counts: HashMap<AccountId, u64>,
     pub page_loaded: bool,
+    pub draft_page_loaded: bool,
     pub page_seq: u64,
+    pub draft_page_seq: u64,
     pub counts_seq: u64,
     pub scroll_offset_y: f32,
     pub viewport_height: f32,
@@ -125,6 +129,8 @@ pub struct MailboxListState {
     pub hovered_thread: Option<ThreadId>,
     pub focused_thread_row: Option<ThreadId>,
     pub focused_triage_control: Option<RowTriageControl>,
+    pub focused_draft_row: Option<DraftId>,
+    pub focused_draft_discard: bool,
     pub in_flight_triage: usize,
 }
 
@@ -144,10 +150,13 @@ impl MailboxListState {
             search_query: String::new(),
             floating_menu: None,
             page: ThreadListPage::default(),
+            draft_page: DraftListPage::default(),
             folder_counts: FolderCounts::default(),
             account_unread_counts: HashMap::new(),
             page_loaded: false,
+            draft_page_loaded: false,
             page_seq: 0,
+            draft_page_seq: 0,
             counts_seq: 0,
             scroll_offset_y: 0.0,
             viewport_height: tokens::DEFAULT_WINDOW_HEIGHT,
@@ -156,6 +165,8 @@ impl MailboxListState {
             hovered_thread: None,
             focused_thread_row: None,
             focused_triage_control: None,
+            focused_draft_row: None,
+            focused_draft_discard: false,
             in_flight_triage: 0,
         }
     }
@@ -172,6 +183,8 @@ impl MailboxListState {
         self.hovered_thread = None;
         self.focused_thread_row = None;
         self.focused_triage_control = None;
+        self.focused_draft_row = None;
+        self.focused_draft_discard = false;
     }
 
     pub fn reconcile_row_interactions(&mut self) {
@@ -191,6 +204,12 @@ impl MailboxListState {
         {
             self.focused_triage_control = None;
         }
+        if let Some(id) = &self.focused_draft_row
+            && !self.draft_page.rows.iter().any(|row| &row.draft_id == id)
+        {
+            self.focused_draft_row = None;
+            self.focused_draft_discard = false;
+        }
     }
 
     pub fn reset_for_empty_accounts(&mut self) {
@@ -201,10 +220,13 @@ impl MailboxListState {
         self.search_query.clear();
         self.floating_menu = None;
         self.page = ThreadListPage::default();
+        self.draft_page = DraftListPage::default();
         self.folder_counts = FolderCounts::default();
         self.account_unread_counts.clear();
         self.page_loaded = false;
+        self.draft_page_loaded = false;
         self.page_seq = self.page_seq.wrapping_add(1);
+        self.draft_page_seq = self.draft_page_seq.wrapping_add(1);
         self.counts_seq = self.counts_seq.wrapping_add(1);
         self.scroll_offset_y = 0.0;
         self.compose_notice = None;
@@ -229,6 +251,42 @@ impl MailboxListState {
             VIRTUAL_OVERSCAN_ROWS,
         );
         (win.offset, win.limit.max(viewport_limit))
+    }
+
+    /// Computes the current query window for the local Drafts stream.
+    pub fn current_draft_query_window(&self) -> (u64, u64) {
+        let stride = tokens::THREAD_ROW_STRIDE;
+        let visible =
+            (self.viewport_height.max(tokens::MIN_WINDOW_HEIGHT) / stride).ceil() as u64 + 1;
+        let viewport_limit = visible
+            .saturating_add(VIRTUAL_OVERSCAN_ROWS.saturating_mul(2))
+            .max(30);
+        if self.draft_page.total_count == 0 {
+            return (0, viewport_limit);
+        }
+        let win = compute_virtual_window(
+            self.scroll_offset_y,
+            self.viewport_height,
+            self.draft_page.total_count,
+            VIRTUAL_OVERSCAN_ROWS,
+        );
+        (win.offset, win.limit.max(viewport_limit))
+    }
+
+    /// Returns `true` when the loaded draft slice does not cover the visible viewport.
+    pub fn needs_draft_window_fetch(&self) -> bool {
+        if self.draft_page.total_count == 0 {
+            return false;
+        }
+        let stride = tokens::THREAD_ROW_STRIDE;
+        let first_visible = (self.scroll_offset_y.max(0.0) / stride).floor() as u64;
+        let visible_rows = (self.viewport_height.max(1.0) / stride).ceil() as u64 + 1;
+        let visible_end = first_visible
+            .saturating_add(visible_rows)
+            .min(self.draft_page.total_count);
+        let loaded_start = self.draft_page.offset;
+        let loaded_end = loaded_start.saturating_add(self.draft_page.rows.len() as u64);
+        first_visible < loaded_start || visible_end > loaded_end
     }
 
     /// Returns `true` when the loaded slice does not cover the visible viewport at `scroll_offset_y`.
@@ -321,10 +379,73 @@ impl AppState {
         if self.shutting_down || self.snapshot.accounts.is_empty() {
             return Task::none();
         }
-        Task::batch([
-            self.reload_thread_page_task(),
-            self.reload_mailbox_counts_task(),
-        ])
+        if self.mailbox.folder == StandardFolder::Drafts {
+            Task::batch([
+                self.reload_draft_page_task(),
+                self.reload_mailbox_counts_task(),
+            ])
+        } else {
+            Task::batch([
+                self.reload_thread_page_task(),
+                self.reload_mailbox_counts_task(),
+            ])
+        }
+    }
+
+    pub(crate) fn reload_draft_page_task(&mut self) -> Task<Message> {
+        if self.shutting_down || self.snapshot.accounts.is_empty() {
+            return Task::none();
+        }
+        self.mailbox.draft_page_seq = self.mailbox.draft_page_seq.wrapping_add(1);
+        let seq = self.mailbox.draft_page_seq;
+        let (offset, limit) = self.mailbox.current_draft_query_window();
+        let query = DraftListQuery {
+            scope: self.mailbox.scope.clone(),
+            offset,
+            limit,
+        };
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.list_drafts(query)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::DraftPageLoaded(seq, res),
+        )
+    }
+
+    pub(super) fn handle_draft_page_loaded(
+        &mut self,
+        seq: u64,
+        result: Result<DraftListPage, String>,
+    ) -> Task<Message> {
+        if self.shutting_down || seq < self.mailbox.draft_page_seq {
+            return Task::none();
+        }
+        match result {
+            Ok(page) => {
+                self.mailbox.draft_page = page;
+                self.mailbox.draft_page_loaded = true;
+                if let Some(id) = &self.mailbox.focused_draft_row
+                    && !self
+                        .mailbox
+                        .draft_page
+                        .rows
+                        .iter()
+                        .any(|row| &row.draft_id == id)
+                {
+                    self.mailbox.focused_draft_row = None;
+                    self.mailbox.focused_draft_discard = false;
+                }
+            }
+            Err(err) => {
+                tracing::error!(target: "mail_ui::mailbox", "draft_page_load_failed={err}");
+                self.mailbox.draft_page_loaded = true;
+                self.error_banner = Some(err);
+            }
+        }
+        Task::none()
     }
 
     pub(crate) fn reload_thread_page_task(&mut self) -> Task<Message> {

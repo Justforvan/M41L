@@ -11,12 +11,13 @@ use mail_core::domain::{
 };
 use mail_render::links::MailtoTarget;
 
+use super::composer::state_with_account;
 use super::message_view::sample_detail;
-use super::{boot_test_core, dummy_account};
+use super::{boot_test_core, drive_output, dummy_account};
 use crate::app::message_view::{
     MessageHtmlState, prepare_html_session_blocking, run_with_panic_containment,
 };
-use crate::app::{AppState, Message};
+use crate::app::{ActiveSurface, AppState, Message};
 
 #[test]
 fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
@@ -180,6 +181,11 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
             body: None,
         })
     );
+
+    // The valid mailto opened the Composer; restore the reading view for fetch assertions.
+    assert_eq!(state.surface, ActiveSurface::Composer);
+    state.composer = None;
+    state.surface = ActiveSurface::MessageView;
 
     let prev_mailto = state.last_mailto_effect.clone();
     for rejected in [
@@ -567,4 +573,38 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
 
     rt.block_on(core.shutdown()).expect("shutdown");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn mailto_link_drives_composer_prefill() {
+    let (root, _paths, core, mut state) = state_with_account("ui-mailto-prefill").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id);
+
+    let task = state.update(Message::OpenHyperlink(String::from(
+        "mailto:to@example.com?cc=cc@example.com&bcc=bcc@example.com&subject=Hello&body=World%20body",
+    )));
+    let created = drive_output(task).await;
+    let _ = state.update(created);
+    let draft_id = state
+        .composer
+        .as_ref()
+        .expect("composer opened")
+        .draft_id
+        .clone();
+    let draft = core
+        .load_draft(&draft_id)
+        .await
+        .expect("load draft")
+        .expect("draft");
+    assert_eq!(draft.to_addrs, vec!["to@example.com"]);
+    assert_eq!(draft.cc_addrs, vec!["cc@example.com"]);
+    assert_eq!(draft.bcc_addrs, vec!["bcc@example.com"]);
+    assert_eq!(draft.subject, "Hello");
+    assert_eq!(draft.body_text, "World body");
+
+    core.discard_draft(&draft_id).await.expect("discard");
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
 }

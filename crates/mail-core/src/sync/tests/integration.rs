@@ -777,6 +777,27 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
         .await
         .expect("ingest descendants and decoy");
 
+    // A live local draft is attached to one absorbed thread before the late parent arrives.
+    let draft_id = crate::domain::DraftId::new_v7();
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db for draft");
+        let desc_tid: String = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE rfc_message_id = 'desc1@example.com'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("descendant thread");
+        conn.execute(
+            "INSERT INTO local_drafts (
+                draft_id, account_id, thread_id, draft_kind, subject, body_text,
+                updated_at, updated_at_ms
+             ) VALUES (?1, ?2, ?3, 'Composer', 'Draft', 'Body', '2026-12-01T00:00:00Z', 1000)",
+            rusqlite::params![draft_id.as_str(), acct_id.as_str(), desc_tid],
+        )
+        .expect("insert draft");
+    }
+
     // Ingest late-arriving root: must merge desc1 + desc2 via references_json, NOT decoy.
     store
         .ingest_parsed_messages(&acct_id, vec![parse_msg(StandardFolder::Inbox, "INBOX", 4, raw_root)])
@@ -833,6 +854,18 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
             solo_tids.len(),
             1,
             "duplicate standalone root across INBOX and Archive must share one thread"
+        );
+
+        let draft_thread: String = conn
+            .query_row(
+                "SELECT thread_id FROM local_drafts WHERE draft_id = ?1",
+                rusqlite::params![draft_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("draft survives merge");
+        assert_eq!(
+            draft_thread, merged_tids[0],
+            "local draft must be reparented onto the surviving thread"
         );
     }
 

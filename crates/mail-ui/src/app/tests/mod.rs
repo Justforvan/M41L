@@ -1,5 +1,6 @@
 //! Shared test harnesses for `mail-ui` MVU state, modal, and persistence tests.
 
+mod composer;
 mod mailbox_list;
 mod message_view;
 mod message_view_attachments;

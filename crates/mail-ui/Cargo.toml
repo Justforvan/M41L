@@ -30,3 +30,4 @@ winresource = { workspace = true }
 [dev-dependencies]
 iced_runtime = "0.14.0"
 mail-core = { path = "../mail-core", features = ["test-support"] }
+rusqlite = { workspace = true }

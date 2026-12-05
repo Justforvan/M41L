@@ -1,3 +1,4 @@
+mod drafts;
 mod edit;
 mod edit_concurrency;
 mod identities;

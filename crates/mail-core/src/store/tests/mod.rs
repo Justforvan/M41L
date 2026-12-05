@@ -3,6 +3,7 @@ use rusqlite::Connection as SyncConnection;
 use crate::storage_paths::AppPaths;
 
 mod accounts_and_removal;
+mod drafts;
 mod fts;
 mod fts_queries;
 mod mailbox_queries;
