@@ -73,7 +73,15 @@ impl AppState {
             self.mailbox.page_loaded = false;
         }
 
+        if self.surface == ActiveSurface::MessageView
+            && self.message_view.account_id.as_ref() == Some(account_id)
+        {
+            self.message_view.clear();
+            self.surface = ActiveSurface::MailboxList;
+        }
+
         if self.snapshot.accounts.is_empty() {
+            self.message_view.clear();
             self.mailbox.reset_for_empty_accounts();
             self.modal = None;
             self.inspecting_removal = None;
@@ -137,9 +145,31 @@ impl AppState {
                     self.reload_mailbox_data_task(),
                 ])
             }
-            CoreEvent::ThreadMerged { .. } => {
+            CoreEvent::ThreadMerged {
+                surviving_thread_id,
+                merged_thread_ids,
+                ..
+            } => {
                 if self.shutting_down {
                     return Task::none();
+                }
+                if self
+                    .modal
+                    .as_ref()
+                    .is_some_and(|m| merged_thread_ids.iter().any(|id| m.targets_thread(id)))
+                {
+                    self.modal = None;
+                }
+                if self.surface == ActiveSurface::MessageView
+                    && self.message_view.thread_id.as_ref().is_some_and(|tid| {
+                        tid == &surviving_thread_id || merged_thread_ids.contains(tid)
+                    })
+                {
+                    self.message_view.thread_id = Some(surviving_thread_id);
+                    return Task::batch([
+                        self.reload_thread_detail_task(),
+                        self.reload_mailbox_data_task(),
+                    ]);
                 }
                 self.reload_mailbox_data_task()
             }
@@ -154,9 +184,17 @@ impl AppState {
 
     pub(super) fn handle_core_refresh(&mut self, signal: RefreshSignal) -> Task<Message> {
         match signal {
-            RefreshSignal::MailboxUpdated(_) => {
+            RefreshSignal::MailboxUpdated(account_id) => {
                 if self.shutting_down {
                     return Task::none();
+                }
+                if self.surface == ActiveSurface::MessageView
+                    && self.message_view.account_id.as_ref() == Some(&account_id)
+                {
+                    return Task::batch([
+                        self.reload_thread_detail_task(),
+                        self.reload_mailbox_data_task(),
+                    ]);
                 }
                 self.reload_mailbox_data_task()
             }
@@ -318,7 +356,20 @@ impl AppState {
             .account_unread_counts
             .retain(|id, _| live_ids.contains(id));
 
+        if self.surface == ActiveSurface::MessageView
+            && self
+                .message_view
+                .account_id
+                .as_ref()
+                .is_some_and(|id| !live_ids.contains(id))
+        {
+            self.message_view.clear();
+            if !snapshot.accounts.is_empty() {
+                self.surface = ActiveSurface::MailboxList;
+            }
+        }
         if snapshot.accounts.is_empty() {
+            self.message_view.clear();
             self.mailbox.reset_for_empty_accounts();
             self.modal = None;
             self.inspecting_removal = None;

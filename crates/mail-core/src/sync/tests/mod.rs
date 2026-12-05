@@ -608,6 +608,7 @@ fn sample_add_request() -> AddAccountRequest {
 }
 
 
+mod fetch_body;
 mod integration;
 mod replay;
 mod replay_edge_cases;

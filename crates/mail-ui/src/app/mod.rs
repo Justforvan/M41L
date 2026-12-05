@@ -2,6 +2,7 @@
 
 mod events;
 mod mailbox_list;
+mod message_view;
 mod modal;
 mod preferences;
 mod sign_in;
@@ -19,8 +20,9 @@ use iced::{Background, Element, Fill, Size, Task, Theme, window};
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
-    FolderCounts, MailboxScope, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval,
-    SyncStatus, ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
+    FetchedBodyDetail, FolderCounts, MailboxScope, MessageId, ProviderKind, SenderIdentityId,
+    StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId, ThreadListPage,
+    ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -28,6 +30,7 @@ use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 #[cfg(test)]
 use self::events::{CoreSubKey, core_event_stream};
 use self::mailbox_list::MailboxListState;
+use self::message_view::{BodyFetchError, MessageViewState};
 use self::modal::{ConfirmationModal, FocusTarget};
 use self::preferences::{AccountRowStatus, IdentityDraft};
 use self::sign_in::SignInForm;
@@ -38,6 +41,7 @@ use crate::theme::tokens;
 pub enum ActiveSurface {
     SignIn,
     MailboxList,
+    MessageView,
     Preferences,
 }
 
@@ -73,6 +77,7 @@ pub struct AppState {
     removal_inspect_seq: u64,
     restored_focus: Option<FocusTarget>,
     mailbox: MailboxListState,
+    message_view: MessageViewState,
 }
 
 /// Messages driving `AppState` transitions.
@@ -165,6 +170,19 @@ pub enum Message {
     ToggleUnreadFilter,
     ToggleStarredFilter,
     ResetMailboxFilters,
+    OpenThread {
+        account_id: AccountId,
+        thread_id: ThreadId,
+    },
+    BackFromMessageView,
+    ThreadDetailLoaded(u64, Result<Option<ThreadDetail>, String>),
+    FetchMessageBody {
+        account_id: AccountId,
+        message_id: MessageId,
+    },
+    BodyFetched(u64, MessageId, Result<FetchedBodyDetail, BodyFetchError>),
+    ReadingViewTriageRequested(ThreadTriageAction),
+    ReadingViewTriageCompleted(Result<TriageOutcome, String>),
 }
 
 impl AppState {
@@ -198,6 +216,7 @@ impl AppState {
             removal_inspect_seq: 0,
             restored_focus: None,
             mailbox: MailboxListState::new(),
+            message_view: MessageViewState::new(),
         };
         let init_task = if state.surface == ActiveSurface::MailboxList {
             state.reload_mailbox_data_task()
@@ -549,6 +568,27 @@ impl AppState {
             Message::ToggleUnreadFilter => self.handle_toggle_unread_filter(),
             Message::ToggleStarredFilter => self.handle_toggle_starred_filter(),
             Message::ResetMailboxFilters => self.handle_reset_mailbox_filters(),
+            Message::OpenThread {
+                account_id,
+                thread_id,
+            } => self.handle_open_thread(account_id, thread_id),
+            Message::BackFromMessageView => self.handle_back_from_message_view(),
+            Message::ThreadDetailLoaded(seq, result) => {
+                self.handle_thread_detail_loaded(seq, result)
+            }
+            Message::FetchMessageBody {
+                account_id,
+                message_id,
+            } => self.handle_fetch_message_body(account_id, message_id),
+            Message::BodyFetched(seq, message_id, result) => {
+                self.handle_message_body_fetched(seq, message_id, result)
+            }
+            Message::ReadingViewTriageRequested(action) => {
+                self.handle_message_view_triage_requested(action)
+            }
+            Message::ReadingViewTriageCompleted(result) => {
+                self.handle_message_view_triage_completed(result)
+            }
         }
     }
 
@@ -556,6 +596,7 @@ impl AppState {
         let content = match self.surface {
             ActiveSurface::SignIn => self.view_sign_in(),
             ActiveSurface::MailboxList => self.view_mailbox_list(),
+            ActiveSurface::MessageView => self.view_message_view(),
             ActiveSurface::Preferences => self.view_preferences(),
         };
 

@@ -1,0 +1,514 @@
+//! Focused single-canvas thread reading view state and MVU handlers.
+
+mod view;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use iced::Task;
+use iced::widget::{Id, operation, scrollable};
+use mail_core::domain::{
+    AccountId, FetchedBodyDetail, MessageBodyState, MessageId, StandardFolder, ThreadDetail,
+    ThreadId, ThreadTriageAction, TriageOutcome,
+};
+use mail_core::error::CoreError;
+
+use crate::app::{ActiveSurface, AppState, Message, format_user_error};
+
+/// Redacted error classification for on-demand `fetch_body` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyFetchError {
+    Offline,
+    Other(String),
+}
+
+/// Per-message on-demand body fetch UI state for `HeadersOnly` messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageBodyFetchStatus {
+    Fetching,
+    Offline,
+    Failed(String),
+}
+
+/// State owned by `ActiveSurface::MessageView`.
+pub struct MessageViewState {
+    pub account_id: Option<AccountId>,
+    pub thread_id: Option<ThreadId>,
+    pub folder: StandardFolder,
+    pub detail: Option<ThreadDetail>,
+    pub loading: bool,
+    pub detail_seq: u64,
+    pub auto_marked_read: bool,
+    pub manual_unread_requested: bool,
+    pub body_fetch_seq: u64,
+    pub body_statuses: HashMap<MessageId, MessageBodyFetchStatus>,
+    pub in_flight_triage: usize,
+    pub scrollable_id: Id,
+}
+
+impl MessageViewState {
+    pub fn new() -> Self {
+        Self {
+            account_id: None,
+            thread_id: None,
+            folder: StandardFolder::Inbox,
+            detail: None,
+            loading: false,
+            detail_seq: 0,
+            auto_marked_read: false,
+            manual_unread_requested: false,
+            body_fetch_seq: 0,
+            body_statuses: HashMap::new(),
+            in_flight_triage: 0,
+            scrollable_id: Id::unique(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.account_id = None;
+        self.thread_id = None;
+        self.detail = None;
+        self.loading = false;
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+        self.auto_marked_read = false;
+        self.manual_unread_requested = false;
+        self.body_fetch_seq = self.body_fetch_seq.wrapping_add(1);
+        self.body_statuses.clear();
+        self.in_flight_triage = 0;
+    }
+}
+
+impl AppState {
+    /// Opens a thread into `ActiveSurface::MessageView`, optimistically marking unread messages
+    /// in the active folder read without mutating `MailboxList`'s scroll offset or filters.
+    pub(in crate::app) fn handle_open_thread(
+        &mut self,
+        account_id: AccountId,
+        thread_id: ThreadId,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        let folder = self.mailbox.folder;
+        self.mailbox.floating_menu = None;
+        self.error_banner = None;
+        self.surface = ActiveSurface::MessageView;
+
+        self.message_view.account_id = Some(account_id.clone());
+        self.message_view.thread_id = Some(thread_id.clone());
+        self.message_view.folder = folder;
+        self.message_view.detail = None;
+        self.message_view.loading = true;
+        self.message_view.auto_marked_read = false;
+        self.message_view.manual_unread_requested = false;
+        self.message_view.body_statuses.clear();
+        self.message_view.body_fetch_seq = self.message_view.body_fetch_seq.wrapping_add(1);
+        self.message_view.in_flight_triage = 0;
+
+        let mut tasks = Vec::with_capacity(2);
+        let row_is_unread = self
+            .mailbox
+            .page
+            .rows
+            .iter()
+            .find(|r| r.thread_id == thread_id)
+            .is_some_and(|r| r.is_unread);
+
+        if row_is_unread && folder != StandardFolder::Drafts {
+            self.message_view.auto_marked_read = true;
+            self.apply_optimistic_mailbox_read(&thread_id, true);
+            tasks.push(self.spawn_message_view_triage_task(
+                account_id,
+                thread_id,
+                folder,
+                ThreadTriageAction::SetRead(true),
+            ));
+        }
+
+        tasks.push(self.reload_thread_detail_task());
+        Task::batch(tasks)
+    }
+
+    /// Returns from `MessageView` to `MailboxList`, preserving folder, scope, filters/search,
+    /// and restoring the exact prior `scroll_offset_y`.
+    pub(in crate::app) fn handle_back_from_message_view(&mut self) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        self.exit_message_view_to_mailbox()
+    }
+
+    pub(in crate::app) fn exit_message_view_to_mailbox(&mut self) -> Task<Message> {
+        let restore_scroll = self.exit_message_view_without_reload();
+        Task::batch([restore_scroll, self.reload_mailbox_data_task()])
+    }
+
+    fn exit_message_view_without_reload(&mut self) -> Task<Message> {
+        self.surface = ActiveSurface::MailboxList;
+        self.message_view.clear();
+        self.error_banner = None;
+        operation::scroll_to(
+            self.mailbox.scrollable_id.clone(),
+            scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: self.mailbox.scroll_offset_y,
+            },
+        )
+    }
+
+    pub(in crate::app) fn reload_thread_detail_task(&mut self) -> Task<Message> {
+        if self.shutting_down || self.surface != ActiveSurface::MessageView {
+            return Task::none();
+        }
+        let Some(thread_id) = self.message_view.thread_id.clone() else {
+            return Task::none();
+        };
+        self.message_view.detail_seq = self.message_view.detail_seq.wrapping_add(1);
+        let seq = self.message_view.detail_seq;
+        let folder = self.message_view.folder;
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.load_thread_detail(&thread_id, folder)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::ThreadDetailLoaded(seq, res),
+        )
+    }
+
+    pub(in crate::app) fn handle_thread_detail_loaded(
+        &mut self,
+        seq: u64,
+        result: Result<Option<ThreadDetail>, String>,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.surface != ActiveSurface::MessageView
+            || seq < self.message_view.detail_seq
+        {
+            return Task::none();
+        }
+        self.message_view.loading = false;
+
+        match result {
+            Ok(Some(mut detail)) => {
+                let mut tasks = Vec::new();
+                let folder = self.message_view.folder;
+
+                // If opening from a state not already marked read in MailboxList, mark unread
+                // messages in the active folder read once per thread open.
+                if !self.message_view.auto_marked_read {
+                    self.message_view.auto_marked_read = true;
+                    let has_folder_unread = folder != StandardFolder::Drafts
+                        && detail
+                            .messages
+                            .iter()
+                            .any(|m| m.is_unread && m.standard_folder == folder);
+                    if has_folder_unread {
+                        for msg in &mut detail.messages {
+                            if msg.standard_folder == folder {
+                                msg.is_unread = false;
+                            }
+                        }
+                        detail.is_unread = detail.messages.iter().any(|m| m.is_unread);
+                        self.apply_optimistic_mailbox_read(&detail.thread_id, true);
+                        tasks.push(self.spawn_message_view_triage_task(
+                            detail.account_id.clone(),
+                            detail.thread_id.clone(),
+                            folder,
+                            ThreadTriageAction::SetRead(true),
+                        ));
+                    }
+                } else if self.message_view.in_flight_triage > 0
+                    && !self.message_view.manual_unread_requested
+                    && folder != StandardFolder::Drafts
+                {
+                    // `load_thread_detail` completed before the open-time `SetRead(true)` commit:
+                    // keep active-folder messages optimistically read until the write lands.
+                    for msg in &mut detail.messages {
+                        if msg.standard_folder == folder {
+                            msg.is_unread = false;
+                        }
+                    }
+                    detail.is_unread = detail.messages.iter().any(|m| m.is_unread);
+                }
+
+                // Clear status entries for messages that are now cached, and auto-fetch any
+                // newly observed `HeadersOnly` messages via the priority IMAP slot.
+                for msg in &detail.messages {
+                    if msg.body_state == MessageBodyState::Cached {
+                        self.message_view.body_statuses.remove(&msg.message_id);
+                    } else if !self.message_view.body_statuses.contains_key(&msg.message_id) {
+                        tasks.push(self.spawn_fetch_body_task(
+                            msg.account_id.clone(),
+                            msg.message_id.clone(),
+                        ));
+                    }
+                }
+
+                self.message_view.detail = Some(detail);
+                Task::batch(tasks)
+            }
+            Ok(None) => self.exit_message_view_to_mailbox(),
+            Err(err) => {
+                tracing::error!(target: "mail_ui::message_view", "thread_detail_load_failed={err}");
+                self.error_banner = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    pub(in crate::app) fn handle_fetch_message_body(
+        &mut self,
+        account_id: AccountId,
+        message_id: MessageId,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.modal.is_some()
+            || self.surface != ActiveSurface::MessageView
+        {
+            return Task::none();
+        }
+        self.spawn_fetch_body_task(account_id, message_id)
+    }
+
+    fn spawn_fetch_body_task(
+        &mut self,
+        account_id: AccountId,
+        message_id: MessageId,
+    ) -> Task<Message> {
+        self.message_view
+            .body_statuses
+            .insert(message_id.clone(), MessageBodyFetchStatus::Fetching);
+        let seq = self.message_view.body_fetch_seq;
+        let msg_for_cb = message_id.clone();
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.fetch_body(&account_id, &message_id)
+                    .await
+                    .map_err(|err| match err {
+                        CoreError::BodyUnavailableOffline => BodyFetchError::Offline,
+                        other => BodyFetchError::Other(format_user_error(&other)),
+                    })
+            },
+            move |res| Message::BodyFetched(seq, msg_for_cb, res),
+        )
+    }
+
+    pub(in crate::app) fn handle_message_body_fetched(
+        &mut self,
+        seq: u64,
+        message_id: MessageId,
+        result: Result<FetchedBodyDetail, BodyFetchError>,
+    ) -> Task<Message> {
+        if self.shutting_down
+            || self.surface != ActiveSurface::MessageView
+            || seq != self.message_view.body_fetch_seq
+        {
+            return Task::none();
+        }
+
+        match result {
+            Ok(fetched) => {
+                self.message_view.body_statuses.remove(&message_id);
+                if let Some(detail) = self.message_view.detail.as_mut()
+                    && let Some(msg) = detail
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message_id == message_id)
+                {
+                    msg.body_state = fetched.body_state;
+                    msg.body_plain = fetched.body_plain;
+                    msg.raw_plain = fetched.raw_plain;
+                    msg.raw_html = fetched.raw_html;
+                    msg.snippet = fetched.snippet;
+                    msg.has_attachments = fetched.has_attachments;
+                }
+            }
+            Err(BodyFetchError::Offline) => {
+                self.message_view
+                    .body_statuses
+                    .insert(message_id, MessageBodyFetchStatus::Offline);
+            }
+            Err(BodyFetchError::Other(err)) => {
+                self.message_view
+                    .body_statuses
+                    .insert(message_id, MessageBodyFetchStatus::Failed(err));
+            }
+        }
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_message_view_triage_requested(
+        &mut self,
+        action: ThreadTriageAction,
+    ) -> Task<Message> {
+        if self.surface != ActiveSurface::MessageView
+            || self.shutting_down
+            || self.modal.is_some()
+        {
+            return Task::none();
+        }
+        let (Some(account_id), Some(thread_id)) = (
+            self.message_view.account_id.clone(),
+            self.message_view.thread_id.clone(),
+        ) else {
+            return Task::none();
+        };
+        let active_folder = self.message_view.folder;
+        if active_folder == StandardFolder::Drafts
+            || (action == ThreadTriageAction::ArchiveThreadInboxOnly
+                && active_folder != StandardFolder::Inbox)
+            || (action == ThreadTriageAction::MarkNotJunk && active_folder != StandardFolder::Junk)
+        {
+            return Task::none();
+        }
+        if action == ThreadTriageAction::ExpungeFromTrash
+            || (action == ThreadTriageAction::MoveToTrash && active_folder == StandardFolder::Trash)
+        {
+            let subject = self
+                .message_view
+                .detail
+                .as_ref()
+                .map(|d| d.subject.clone())
+                .unwrap_or_default();
+            return self.handle_request_expunge_from_trash(account_id, thread_id, subject);
+        }
+
+        match action {
+            ThreadTriageAction::SetRead(read) => {
+                self.message_view.auto_marked_read = true;
+                self.message_view.manual_unread_requested = !read;
+                if let Some(detail) = self.message_view.detail.as_mut() {
+                    for msg in &mut detail.messages {
+                        if msg.standard_folder == active_folder {
+                            msg.is_unread = !read;
+                        }
+                    }
+                    detail.is_unread = detail.messages.iter().any(|m| m.is_unread);
+                }
+                self.apply_optimistic_mailbox_read(&thread_id, read);
+                self.spawn_message_view_triage_task(account_id, thread_id, active_folder, action)
+            }
+            ThreadTriageAction::SetStarred(starred) => {
+                if let Some(detail) = self.message_view.detail.as_mut() {
+                    for msg in &mut detail.messages {
+                        if msg.standard_folder == active_folder {
+                            msg.is_starred = starred;
+                        }
+                    }
+                    detail.is_starred = detail.messages.iter().any(|m| m.is_starred);
+                }
+                if !starred && self.mailbox.starred_only {
+                    self.remove_optimistic_row(&thread_id);
+                } else if let Some(row) = self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.thread_id == thread_id)
+                {
+                    row.is_starred = starred;
+                }
+                self.spawn_message_view_triage_task(account_id, thread_id, active_folder, action)
+            }
+            ThreadTriageAction::ArchiveThreadInboxOnly
+            | ThreadTriageAction::MoveToTrash
+            | ThreadTriageAction::MarkNotJunk => {
+                self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+                self.remove_optimistic_row(&thread_id);
+                // Exit before spawning so `clear()` does not wipe `in_flight_triage`, and avoid
+                // a pre-commit mailbox reload racing the async SQLite write.
+                let restore_scroll = self.exit_message_view_without_reload();
+                let triage_task = self.spawn_message_view_triage_task(
+                    account_id,
+                    thread_id,
+                    active_folder,
+                    action,
+                );
+                Task::batch([restore_scroll, triage_task])
+            }
+            ThreadTriageAction::ExpungeFromTrash => unreachable!(),
+        }
+    }
+
+    fn spawn_message_view_triage_task(
+        &mut self,
+        account_id: AccountId,
+        thread_id: ThreadId,
+        active_folder: StandardFolder,
+        action: ThreadTriageAction,
+    ) -> Task<Message> {
+        self.message_view.in_flight_triage = self.message_view.in_flight_triage.saturating_add(1);
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.triage_thread(&account_id, &thread_id, active_folder, action)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            Message::ReadingViewTriageCompleted,
+        )
+    }
+
+    pub(in crate::app) fn handle_message_view_triage_completed(
+        &mut self,
+        result: Result<TriageOutcome, String>,
+    ) -> Task<Message> {
+        self.message_view.in_flight_triage = self.message_view.in_flight_triage.saturating_sub(1);
+        if self.shutting_down {
+            return Task::none();
+        }
+        let is_err = result.is_err();
+        if let Err(err) = result {
+            self.error_banner = Some(err);
+        }
+        if self.message_view.in_flight_triage == 0 || is_err {
+            if self.surface == ActiveSurface::MessageView {
+                Task::batch([
+                    self.reload_thread_detail_task(),
+                    self.reload_mailbox_data_task(),
+                ])
+            } else {
+                self.reload_mailbox_data_task()
+            }
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_optimistic_mailbox_read(&mut self, thread_id: &ThreadId, read: bool) {
+        let current_unread = self
+            .mailbox
+            .page
+            .rows
+            .iter()
+            .find(|r| &r.thread_id == thread_id)
+            .map(|r| r.is_unread);
+        if let Some(was_unread) = current_unread
+            && was_unread == read
+        {
+            if read && self.mailbox.unread_only {
+                self.remove_optimistic_row(thread_id);
+            } else {
+                if let Some(row) = self
+                    .mailbox
+                    .page
+                    .rows
+                    .iter_mut()
+                    .find(|r| &r.thread_id == thread_id)
+                {
+                    row.is_unread = !read;
+                }
+                if read {
+                    self.mailbox.page.unread_count =
+                        self.mailbox.page.unread_count.saturating_sub(1);
+                } else {
+                    self.mailbox.page.unread_count =
+                        self.mailbox.page.unread_count.saturating_add(1);
+                }
+            }
+        }
+    }
+}

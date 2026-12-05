@@ -1,5 +1,6 @@
 //! Flat 2-line hairline-divided Thread Row with sibling hover/focus triage controls and static skeletons.
 
+use iced::mouse;
 use iced::widget::{column, container, mouse_area, row, space, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding};
 use mail_core::domain::{StandardFolder, ThreadListRow, ThreadTriageAction};
@@ -290,16 +291,45 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
         state.row_focused && state.focused_control.is_none() && state.interactions_enabled;
 
     // 3/4 left content + 1/4 right icons/timestamp so long snippets never overlap triage actions.
-    let left_region = container(
+    let left_content = container(
         row![unread_dot, avatar, text_col]
             .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)
             .width(Fill),
     )
-    .width(Length::FillPortion(3))
+    .width(Fill)
     .clip(true);
 
-    let right_region = container(right_sibling)
+    let left_region: Element<'a, Message> = if state.interactions_enabled {
+        container(
+            mouse_area(left_content)
+                .on_press(Message::OpenThread {
+                    account_id: item.account_id.clone(),
+                    thread_id: item.thread_id.clone(),
+                })
+                .interaction(mouse::Interaction::Pointer),
+        )
+        .width(Length::FillPortion(3))
+        .into()
+    } else {
+        container(left_content)
+            .width(Length::FillPortion(3))
+            .into()
+    };
+
+    let right_inner: Element<'a, Message> = if state.interactions_enabled && !reveal_triage {
+        mouse_area(right_sibling)
+            .on_press(Message::OpenThread {
+                account_id: item.account_id.clone(),
+                thread_id: item.thread_id.clone(),
+            })
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    } else {
+        right_sibling
+    };
+
+    let right_region = container(right_inner)
         .width(Length::FillPortion(1))
         .align_x(iced::alignment::Horizontal::Right);
 

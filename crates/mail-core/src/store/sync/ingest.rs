@@ -375,7 +375,7 @@ struct DetachedMessageRow {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn upgrade_message_headers_only_to_cached_sync(
+pub(crate) fn upgrade_message_headers_only_to_cached_sync(
     conn: &SyncConnection,
     acct_id: &AccountId,
     existing_msg_id: &str,

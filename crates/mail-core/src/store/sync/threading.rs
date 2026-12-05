@@ -229,7 +229,8 @@ pub(super) fn encode_json_string_list(items: &[String]) -> String {
     out
 }
 
-fn json_list_contains(json_array: &str, needle: &str) -> bool {
+pub(crate) fn decode_json_string_list(json_array: &str) -> Vec<String> {
+    let mut out = Vec::new();
     let mut chars = json_array.chars().peekable();
     while let Some(&c) = chars.peek() {
         if c.is_ascii_whitespace() || c == '[' {
@@ -272,11 +273,15 @@ fn json_list_contains(json_array: &str, needle: &str) -> bool {
                 other => elem.push(other),
             }
         }
-        if elem == needle {
-            return true;
-        }
+        out.push(elem);
     }
-    false
+    out
+}
+
+fn json_list_contains(json_array: &str, needle: &str) -> bool {
+    decode_json_string_list(json_array)
+        .iter()
+        .any(|elem| elem == needle)
 }
 
 fn escape_like(s: &str) -> String {

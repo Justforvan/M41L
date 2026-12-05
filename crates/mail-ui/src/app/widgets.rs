@@ -137,6 +137,58 @@ pub(super) fn view_warning_banner<'a>(label: String) -> Element<'a, Message> {
     .into()
 }
 
+/// Progressive Status Banner: flat info strip with a trailing tooltip-wrapped action icon button.
+pub(super) fn view_info_banner_with_action<'a>(
+    label: &'a str,
+    action_icon: icons::IconKind,
+    action_tooltip: &'static str,
+    on_action: Message,
+    button_size: f32,
+) -> Element<'a, Message> {
+    let retry_btn = tooltip_icon_button(
+        action_icon,
+        icons::ICON_SIZE_SM,
+        button_size,
+        action_tooltip,
+        IconButtonStyle::Normal { active: true },
+        Some(on_action),
+        tooltip::Position::Top,
+    );
+
+    container(
+        row![
+            icons::icon(icons::IconKind::Alert, icons::ICON_SIZE, tokens::INFO),
+            text(label)
+                .size(tokens::BODY_MD.size)
+                .line_height(tokens::BODY_MD.line_height)
+                .font(tokens::BODY_MD.font)
+                .color(tokens::INFO)
+                .width(Fill),
+            retry_btn,
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center)
+        .width(Fill),
+    )
+    .width(Fill)
+    .padding(Padding {
+        top: tokens::SPACE_2,
+        bottom: tokens::SPACE_2,
+        left: tokens::SPACE_4,
+        right: tokens::SPACE_2,
+    })
+    .style(|_theme| container::Style {
+        background: Some(Background::Color(tokens::INFO_SOFT)),
+        border: Border {
+            color: tokens::INFO,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_MD.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
 pub(super) fn account_monogram(display_name: &str) -> String {
     display_name
         .trim()

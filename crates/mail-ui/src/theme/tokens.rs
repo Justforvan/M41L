@@ -58,6 +58,8 @@ pub const PRIMARY: Color = color!(0x0A67E9);
 pub const PRIMARY_STRONG: Color = color!(0x0050BA);
 pub const PRIMARY_SOFT: Color = color!(0xEBF3FF);
 pub const ON_PRIMARY: Color = color!(0xFFFFFF);
+pub const INFO: Color = PRIMARY_STRONG;
+pub const INFO_SOFT: Color = PRIMARY_SOFT;
 pub const SUCCESS: Color = color!(0x006332);
 pub const SUCCESS_SOFT: Color = color!(0xE6F4EC);
 pub const WARNING: Color = color!(0x8A5300);
@@ -157,6 +159,8 @@ pub const CANVAS_GUTTER_X: f32 = 32.0;
 pub const CANVAS_GUTTER_X_MIN: f32 = 20.0;
 pub const CANVAS_GUTTER_X_MAX: f32 = 44.0;
 pub const CANVAS_GUTTER_TOP: f32 = 28.0;
+/// `76ch` plain-text reading prose cap at `16px` Plus Jakarta Sans.
+pub const CANVAS_PROSE_MAX_WIDTH: f32 = 668.0;
 pub const CANVAS_HTML_FRAME: f32 = 920.0;
 pub const CANVAS_MAX_AUTH: f32 = 440.0;
 pub const MODAL_MAX_WIDTH: f32 = 420.0;
@@ -282,10 +286,12 @@ mod tests {
         assert!(contrast(ON_PRIMARY, DANGER_STRONG) >= 4.5);
         assert!(contrast(WARNING, WARNING_SOFT) >= 4.5);
         assert!(contrast(SUCCESS, SUCCESS_SOFT) >= 4.5);
+        assert!(contrast(INFO, INFO_SOFT) >= 4.5);
     }
 
     #[test]
     fn layout_tokens_match_design_spine() {
+        assert_eq!(CANVAS_PROSE_MAX_WIDTH, 668.0);
         assert_eq!(CANVAS_MAX_AUTH, 440.0);
         assert_eq!(MODAL_MAX_WIDTH, 420.0);
         const { assert!(LAYER_3_SHADOW.blur_radius > 0.0) };

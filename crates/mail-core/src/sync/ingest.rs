@@ -130,6 +130,23 @@ pub fn should_cache_full_body(received_at_ms: i64, size_bytes: u64, now_ms: i64)
 /// Parses a raw IMAP message into a `ParsedMessage`, enforcing 90-day, 25 MB, 32-depth, and
 /// 200-attachment caps without panicking on malformed MIME.
 pub fn parse_imap_message(raw: &RawImapMessage, now_ms: i64) -> ParsedMessage {
+    parse_imap_message_inner(raw, now_ms, false)
+}
+
+/// Parses an explicitly requested on-demand RFC 822 fetch (`>90`-day message), bypassing the
+/// 90-day cutoff while keeping MIME depth, attachment, and 25 MB inline-blob caps intact.
+pub(crate) fn parse_imap_message_for_on_demand_body(
+    raw: &RawImapMessage,
+    now_ms: i64,
+) -> ParsedMessage {
+    parse_imap_message_inner(raw, now_ms, true)
+}
+
+fn parse_imap_message_inner(
+    raw: &RawImapMessage,
+    now_ms: i64,
+    force_cache_body: bool,
+) -> ParsedMessage {
     let message_id = MessageId::new_v7();
     let canonical_folder = canonical_remote_folder_name(&raw.remote_folder_name);
 
@@ -254,8 +271,8 @@ pub fn parse_imap_message(raw: &RawImapMessage, now_ms: i64) -> ParsedMessage {
         .to_string();
 
     let effective_size = raw.size_bytes.max(raw.raw_bytes.len() as u64);
-    let cache_body =
-        !raw.header_only && should_cache_full_body(received_at_ms, effective_size, now_ms);
+    let cache_body = !raw.header_only
+        && (force_cache_body || should_cache_full_body(received_at_ms, effective_size, now_ms));
 
     let (body_state, raw_html, raw_plain, snippet, attachments) =
         if let (true, Some(msg)) = (cache_body, &parsed_opt) {
@@ -271,7 +288,11 @@ pub fn parse_imap_message(raw: &RawImapMessage, now_ms: i64) -> ParsedMessage {
                 String::new()
             };
 
-            let attachments = extract_attachments_bounded(msg);
+            let attachments = if effective_size <= MAX_CACHED_MESSAGE_BYTES {
+                extract_attachments_bounded(msg)
+            } else {
+                Vec::new()
+            };
             (BodyState::Cached, html, plain, snippet, attachments)
         } else {
             (BodyState::HeadersOnly, None, None, String::new(), Vec::new())

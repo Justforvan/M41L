@@ -8,6 +8,7 @@ mod fts_queries;
 mod mailbox_queries;
 mod replay;
 mod storage_and_migrations;
+mod thread_detail;
 mod triage;
 mod triage_expunge;
 

@@ -105,9 +105,6 @@ impl AppState {
         let Some(thread_id) = self.mailbox.focused_thread_row.clone() else {
             return Task::none();
         };
-        let Some(ctrl) = self.mailbox.focused_triage_control else {
-            return Task::none();
-        };
         let Some(row) = self
             .mailbox
             .page
@@ -117,6 +114,9 @@ impl AppState {
             .cloned()
         else {
             return Task::none();
+        };
+        let Some(ctrl) = self.mailbox.focused_triage_control else {
+            return self.handle_open_thread(row.account_id, row.thread_id);
         };
         match ctrl {
             RowTriageControl::ToggleRead => self.handle_thread_triage_requested(
@@ -174,11 +174,15 @@ impl AppState {
         thread_id: ThreadId,
         subject: String,
     ) -> Task<Message> {
-        if self.surface != ActiveSurface::MailboxList
-            || self.shutting_down
+        let active_folder = match self.surface {
+            ActiveSurface::MailboxList => self.mailbox.folder,
+            ActiveSurface::MessageView => self.message_view.folder,
+            _ => return Task::none(),
+        };
+        if self.shutting_down
             || self.modal.is_some()
             || self.mailbox.floating_menu.is_some()
-            || self.mailbox.folder != StandardFolder::Trash
+            || active_folder != StandardFolder::Trash
         {
             return Task::none();
         }
@@ -315,7 +319,7 @@ impl AppState {
         }
     }
 
-    fn remove_optimistic_row(&mut self, thread_id: &ThreadId) {
+    pub(in crate::app) fn remove_optimistic_row(&mut self, thread_id: &ThreadId) {
         if let Some(pos) = self
             .mailbox
             .page

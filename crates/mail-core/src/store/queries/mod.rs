@@ -4,12 +4,16 @@ mod accounts;
 mod mailbox;
 mod preferences;
 mod replay;
+mod thread;
 mod triage;
 
 pub use replay::{ConfirmedMove, PendingOpRecord};
 
 pub(crate) use mailbox::{
     query_account_unread_counts_sync, query_folder_counts_sync, query_thread_list_page_sync,
+};
+pub(crate) use thread::{
+    load_message_fetch_target_sync, load_thread_detail_sync, resolve_display_body_plain,
 };
 
 use rusqlite::{Connection as SyncConnection, OptionalExtension};

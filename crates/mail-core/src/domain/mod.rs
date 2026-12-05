@@ -618,3 +618,76 @@ pub struct TriageOutcome {
     pub affected_messages: u64,
     pub enqueued_ops: u64,
 }
+
+/// Local caching state of a message body projected for the reading view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageBodyState {
+    Cached,
+    HeadersOnly,
+}
+
+impl MessageBodyState {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Cached => "Cached",
+            Self::HeadersOnly => "HeadersOnly",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "Cached" => Ok(Self::Cached),
+            "HeadersOnly" => Ok(Self::HeadersOnly),
+            _ => Err("unknown body_state"),
+        }
+    }
+}
+
+/// One chronological message projected for the focused thread reading view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMessageDetail {
+    pub message_id: MessageId,
+    pub account_id: AccountId,
+    pub standard_folder: StandardFolder,
+    pub from_name: String,
+    pub from_address: String,
+    pub to_addresses: Vec<String>,
+    pub cc_addresses: Vec<String>,
+    pub subject: String,
+    pub snippet: String,
+    pub received_at: String,
+    pub received_at_ms: i64,
+    pub is_unread: bool,
+    pub is_starred: bool,
+    pub has_attachments: bool,
+    pub body_state: MessageBodyState,
+    /// Displayable plain-text body (raw plain text, or sanitized HTML-to-plain fallback).
+    pub body_plain: String,
+    pub raw_plain: Option<String>,
+    pub raw_html: Option<String>,
+}
+
+/// Chronological conversation projection loaded strictly on `ReadPool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDetail {
+    pub thread_id: ThreadId,
+    pub account_id: AccountId,
+    pub account_display_name: String,
+    pub subject: String,
+    pub is_unread: bool,
+    pub is_starred: bool,
+    pub messages: Vec<ThreadMessageDetail>,
+}
+
+/// Result returned by on-demand `CoreHandle::fetch_body` after atomic persistence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedBodyDetail {
+    pub message_id: MessageId,
+    pub body_state: MessageBodyState,
+    /// Displayable plain-text body (raw plain text, or sanitized HTML-to-plain fallback).
+    pub body_plain: String,
+    pub raw_plain: Option<String>,
+    pub raw_html: Option<String>,
+    pub snippet: String,
+    pub has_attachments: bool,
+}

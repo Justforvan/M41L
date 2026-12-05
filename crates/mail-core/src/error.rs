@@ -92,6 +92,10 @@ pub enum CoreError {
     #[error("Missing credentials for account {account_id}")]
     MissingCredentials { account_id: AccountId },
 
+    /// On-demand message body could not be loaded while offline or unreachable.
+    #[error("Offline · Reconnect to load")]
+    BodyUnavailableOffline,
+
     /// Input or structural validation failure.
     #[error("{0}")]
     Validation(&'static str),

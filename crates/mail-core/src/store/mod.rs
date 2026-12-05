@@ -21,8 +21,9 @@ mod tests;
 
 pub use queries::{ConfirmedMove, NewAccountRecord, PendingOpRecord, UpdateAccountConnectionRecord};
 pub(crate) use queries::{
-    inspect_account_removal_sync, load_account_summary_sync, load_snapshot_sync,
-    query_account_unread_counts_sync, query_folder_counts_sync, query_thread_list_page_sync,
+    inspect_account_removal_sync, load_account_summary_sync, load_message_fetch_target_sync,
+    load_snapshot_sync, load_thread_detail_sync, query_account_unread_counts_sync,
+    query_folder_counts_sync, query_thread_list_page_sync, resolve_display_body_plain,
 };
 
 /// Current local SQLite schema version.

@@ -278,7 +278,9 @@ impl AppState {
         let return_focus = modal.return_focus.clone();
         self.modal = None;
         if let FocusTarget::ThreadDeleteButton(thread_id) = &return_focus {
-            if self.mailbox.folder == StandardFolder::Trash
+            if self.surface == ActiveSurface::MessageView {
+                self.restored_focus = None;
+            } else if self.mailbox.folder == StandardFolder::Trash
                 && self
                     .mailbox
                     .page
@@ -393,6 +395,11 @@ impl AppState {
                 }
                 if self.shutting_down {
                     return Task::none();
+                }
+                if self.surface == ActiveSurface::MessageView
+                    && self.message_view.thread_id.as_ref() == Some(&thread_id)
+                {
+                    return self.exit_message_view_to_mailbox();
                 }
                 self.reload_mailbox_data_task()
             }

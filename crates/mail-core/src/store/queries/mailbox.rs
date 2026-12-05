@@ -10,7 +10,7 @@ use crate::domain::{
 };
 use crate::store::fts::build_fts_match_query;
 
-fn visibility_predicate(folder: StandardFolder, alias: &str) -> String {
+pub(super) fn visibility_predicate(folder: StandardFolder, alias: &str) -> String {
     match folder {
         StandardFolder::Trash => format!("{alias}.standard_folder = 'trash'"),
         StandardFolder::Junk => format!("{alias}.standard_folder = 'junk'"),

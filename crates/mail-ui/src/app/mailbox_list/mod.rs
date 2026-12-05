@@ -24,7 +24,6 @@ use crate::theme::{icons, tokens};
 pub use self::popovers::FloatingMenu;
 pub(crate) use self::popovers::map_floating_menu_event;
 pub use self::thread_row::{RowTriageControl, triage_controls_for_folder};
-#[cfg(test)]
 pub(crate) use self::thread_row::format_row_timestamp;
 
 /// Extra rows rendered above and below the visible viewport for smooth scrolling.
