@@ -780,6 +780,7 @@ fn draft_summary(
     account_id: &AccountId,
     draft_id: DraftId,
     thread_id: Option<ThreadId>,
+    thread_folder: Option<StandardFolder>,
     draft_kind: DraftKind,
     subject: &str,
 ) -> DraftSummary {
@@ -788,6 +789,7 @@ fn draft_summary(
         account_id: account_id.clone(),
         account_display_name: String::from("Work"),
         thread_id,
+        thread_folder,
         draft_kind,
         subject: subject.to_owned(),
         to_addrs: vec![String::from("alice@example.com")],
@@ -1003,6 +1005,7 @@ async fn drafts_quick_reply_row_opens_without_mark_read_and_focuses_the_dock() {
         account_id: account_id.clone(),
         account_display_name: String::from("Work"),
         thread_id: Some(thread_id.clone()),
+        thread_folder: Some(StandardFolder::Inbox),
         draft_kind: DraftKind::QuickReply,
         subject: String::from("Re: Drafts subject"),
         to_addrs: vec![String::from("alice@example.com")],
@@ -1060,6 +1063,7 @@ async fn quick_reply_with_a_missing_thread_promotes_and_opens_in_the_composer() 
         account_id: account_id.clone(),
         account_display_name: String::from("Work"),
         thread_id: None,
+        thread_folder: None,
         draft_kind: DraftKind::QuickReply,
         subject: String::from("Re: Orphan"),
         to_addrs: vec![String::from("alice@example.com")],
@@ -1176,6 +1180,38 @@ async fn quick_reply_requires_a_received_source_and_stays_keyboard_reachable() {
     assert!(state.message_view.quick_reply.draft.is_none());
     assert_eq!(count_drafts(&paths), 0);
     let _ = state.view();
+    let _ = state.update(Message::BackFromMessageView);
+
+    // Trash-only thread: visible in Trash scope, but never a QuickReply source.
+    state.mailbox.folder = StandardFolder::Trash;
+    let trash_thread = ThreadId::new_v7();
+    let trash_message = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &trash_thread,
+        &trash_message,
+        "trash",
+        "Trash only",
+        "alice@example.com",
+        false,
+    );
+    let task = state.update(Message::OpenThread {
+        account_id: account_id.clone(),
+        thread_id: trash_thread,
+    });
+    let detail = drive_output(task).await;
+    let _ = state.update(detail);
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert!(
+        state
+            .message_view
+            .detail
+            .as_ref()
+            .is_some_and(|detail| !detail.messages.is_empty())
+    );
+    assert!(state.message_view.quick_reply.draft.is_none());
+    assert_eq!(count_drafts(&paths), 0);
     let _ = state.update(Message::BackFromMessageView);
 
     let press = |key: Key| {
@@ -1313,6 +1349,7 @@ async fn quick_reply_with_a_deleted_thread_promotes_after_the_detail_load() {
         account_id: account_id.clone(),
         account_display_name: String::from("Work"),
         thread_id: Some(deleted_thread),
+        thread_folder: Some(StandardFolder::Inbox),
         draft_kind: DraftKind::QuickReply,
         subject: String::from("Re: Deleted"),
         to_addrs: vec![String::from("alice@example.com")],
@@ -1496,7 +1533,6 @@ async fn quick_reply_preparing_dock_renders_quiet_opening_state() {
 async fn triage_modal_exit_discards_an_unedited_new_quick_reply() {
     let (root, paths, core, mut state) = state_with_account("ui-quick-reply-modal-exit").await;
     let account_id = state.active_account().expect("account").account_id.clone();
-    state.mailbox.folder = StandardFolder::Trash;
     let thread_id = ThreadId::new_v7();
     let message_id = MessageId::new_v7();
     seed_thread_message(
@@ -1504,13 +1540,14 @@ async fn triage_modal_exit_discards_an_unedited_new_quick_reply() {
         &account_id,
         &thread_id,
         &message_id,
-        "trash",
+        "inbox",
         "Trash subject",
         "alice@example.com",
         false,
     );
     open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
     assert_eq!(count_drafts(&paths), 1);
+    state.message_view.folder = StandardFolder::Trash;
 
     let _ = state.update(Message::ReadingViewTriageRequested(
         ThreadTriageAction::ExpungeFromTrash,
@@ -1602,8 +1639,8 @@ async fn late_quick_reply_create_keeps_live_rows_and_resets_after_composer() {
     let _ = drive_all_tasks(task).await;
     assert_eq!(
         count_drafts(&paths),
-        1,
-        "shutdown must not delete a row the live dock owns"
+        0,
+        "shutdown must sweep the minted unedited row"
     );
 
     core.shutdown().await.expect("shutdown");
@@ -1641,6 +1678,8 @@ async fn late_quick_reply_create_is_swept_when_the_dock_no_longer_owns_it() {
         .await
         .expect("load sweep row")
         .expect("sweep row");
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.thread_id = Some(thread_id.clone());
     state.shutting_down = true;
     let seq = state.message_view.quick_reply.seq;
     let task = state.update(Message::QuickReplyDraftCreated(seq, minted, Ok(loaded)));
@@ -1648,7 +1687,7 @@ async fn late_quick_reply_create_is_swept_when_the_dock_no_longer_owns_it() {
     assert_eq!(
         count_drafts(&paths),
         0,
-        "a late row no live dock owns must be swept on shutdown"
+        "shutdown must sweep a minted row even when the thread matches"
     );
 
     core.shutdown().await.expect("shutdown");
@@ -1702,6 +1741,7 @@ async fn draft_row_loading_a_composer_draft_opens_the_composer() {
         &account_id,
         composer_id.clone(),
         Some(thread_id),
+        Some(StandardFolder::Inbox),
         DraftKind::QuickReply,
         "Re: Composer mismatch",
     )];
@@ -1723,7 +1763,7 @@ async fn draft_row_loading_a_composer_draft_opens_the_composer() {
 }
 
 #[tokio::test]
-async fn disposal_only_thread_quick_reply_promotes_instead_of_opening_empty() {
+async fn disposal_only_thread_quick_reply_opens_in_trash_scope() {
     let (root, paths, core, mut state) = state_with_account("ui-quick-reply-disposal-only").await;
     let account_id = state.active_account().expect("account").account_id.clone();
     let thread_id = ThreadId::new_v7();
@@ -1738,33 +1778,87 @@ async fn disposal_only_thread_quick_reply_promotes_instead_of_opening_empty() {
         "alice@example.com",
         false,
     );
-    let quick = core
-        .get_or_create_quick_reply_draft(DraftId::new_v7(), thread_id.clone())
-        .await
-        .expect("quick reply");
-    let quick_id = quick.draft_id.clone();
-    core.save_draft(mail_core::domain::SaveDraftRequest {
-        draft_id: quick_id.clone(),
-        account_id: account_id.clone(),
-        sender_identity_id: quick.sender_identity_id.clone(),
-        to_addrs: quick.to_addrs.clone(),
-        cc_addrs: quick.cc_addrs.clone(),
-        bcc_addrs: quick.bcc_addrs.clone(),
-        subject: quick.subject.clone(),
-        body_text: String::from("Trash body"),
-    })
-    .await
-    .expect("save quick reply");
-
+    let draft_id = DraftId::new_v7();
+    insert_draft_row(
+        &paths,
+        &account_id,
+        &draft_id,
+        Some(&thread_id),
+        DraftKind::QuickReply,
+        "Re: Trash only",
+        "Trash body",
+    );
     state.mailbox.folder = StandardFolder::Drafts;
     state.mailbox.draft_page.rows = vec![draft_summary(
         &account_id,
-        quick_id.clone(),
+        draft_id.clone(),
         Some(thread_id.clone()),
+        Some(StandardFolder::Trash),
         DraftKind::QuickReply,
         "Re: Trash only",
     )];
-    let task = state.update(Message::ActivateDraft(quick_id.clone()));
+    let task = state.update(Message::ActivateDraft(draft_id.clone()));
+    let detail = drive_output(task).await;
+    assert!(matches!(
+        &detail,
+        Message::ThreadDetailLoaded(_, Ok(Some(detail))) if detail.messages.len() == 1
+    ));
+    let load_task = state.update(detail);
+    let loaded = drive_output(load_task).await;
+    let _ = state.update(loaded);
+
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert_eq!(state.message_view.folder, StandardFolder::Trash);
+    assert_eq!(
+        state
+            .message_view
+            .quick_reply
+            .draft
+            .as_ref()
+            .map(|d| d.body_text.clone()),
+        Some(String::from("Trash body"))
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn truly_empty_thread_quick_reply_promotes_to_composer() {
+    let (root, paths, core, mut state) = state_with_account("ui-quick-reply-empty-thread").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    {
+        let conn = rusqlite::Connection::open(paths.db_path()).expect("open db");
+        conn.execute(
+            "INSERT INTO threads (
+                thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, 'Empty', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 0, 1000, 1000)",
+            rusqlite::params![thread_id.as_str(), account_id.as_str()],
+        )
+        .expect("insert empty thread");
+    }
+    let draft_id = DraftId::new_v7();
+    insert_draft_row(
+        &paths,
+        &account_id,
+        &draft_id,
+        Some(&thread_id),
+        DraftKind::QuickReply,
+        "Re: Empty",
+        "Empty body",
+    );
+    state.mailbox.folder = StandardFolder::Drafts;
+    state.mailbox.draft_page.rows = vec![draft_summary(
+        &account_id,
+        draft_id.clone(),
+        Some(thread_id),
+        None,
+        DraftKind::QuickReply,
+        "Re: Empty",
+    )];
+    let task = state.update(Message::ActivateDraft(draft_id.clone()));
     let detail = drive_output(task).await;
     assert!(matches!(
         &detail,
@@ -1778,9 +1872,8 @@ async fn disposal_only_thread_quick_reply_promotes_instead_of_opening_empty() {
     let _ = state.update(loaded);
 
     let composer = state.composer.as_ref().expect("composer");
-    assert_eq!(composer.draft_id, quick_id);
-    assert_eq!(composer.body.text(), "Trash body");
-    assert_eq!(composer.thread_id.as_ref(), Some(&thread_id));
+    assert_eq!(composer.draft_id, draft_id);
+    assert_eq!(composer.body.text(), "Empty body");
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -1812,6 +1905,7 @@ async fn missing_quick_reply_draft_exits_and_restores_the_banner() {
         &account_id,
         quick_id.clone(),
         Some(thread_id),
+        Some(StandardFolder::Inbox),
         DraftKind::QuickReply,
         "Re: Missing draft",
     )];
@@ -1853,6 +1947,20 @@ async fn quick_reply_load_and_orphan_promote_failures_keep_the_banner() {
     assert!(state.message_view.quick_reply.opening_draft_id.is_none());
     assert!(state.message_view.quick_reply.pending_draft_id.is_none());
     assert_eq!(state.error_banner.as_deref(), Some("Load failed"));
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+
+    state.message_view.quick_reply.preparing = true;
+    state.message_view.quick_reply.opening_draft_id = Some(DraftId::new_v7());
+    state.message_view.quick_reply.pending_draft_id = Some(DraftId::new_v7());
+    let detail_seq = state.message_view.detail_seq;
+    let _ = state.update(Message::ThreadDetailLoaded(
+        detail_seq,
+        Err(String::from("Detail failed")),
+    ));
+    assert!(!state.message_view.quick_reply.preparing);
+    assert!(state.message_view.quick_reply.opening_draft_id.is_none());
+    assert!(state.message_view.quick_reply.pending_draft_id.is_none());
+    assert_eq!(state.error_banner.as_deref(), Some("Detail failed"));
     assert_eq!(state.surface, ActiveSurface::MessageView);
 
     state.message_view.quick_reply.promoting = true;
@@ -1981,6 +2089,7 @@ async fn reopened_quick_reply_keeps_its_row_on_back_and_close() {
         &account_id,
         quick_id.clone(),
         Some(thread_id.clone()),
+        Some(StandardFolder::Inbox),
         DraftKind::QuickReply,
         "Re: Reopen subject",
     )];
@@ -2012,6 +2121,7 @@ async fn reopened_quick_reply_keeps_its_row_on_back_and_close() {
         &account_id,
         quick_id.clone(),
         Some(thread_id),
+        Some(StandardFolder::Inbox),
         DraftKind::QuickReply,
         "Re: Reopen subject",
     )];
@@ -2142,6 +2252,382 @@ async fn unedited_close_and_early_leave_leave_no_quick_reply_row() {
         0,
         "a create that lands after leaving must be swept"
     );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Closing while the create is still preparing must not leave a row.
+    let (root, paths, _core, mut state) =
+        state_with_account("ui-quick-reply-close-preparing").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Close preparing",
+        "alice@example.com",
+        false,
+    );
+    let task = state.update(Message::OpenThread {
+        account_id: account_id.clone(),
+        thread_id: thread_id.clone(),
+    });
+    let detail = drive_output(task).await;
+    let create_task = state.update(detail);
+    assert!(create_task.units() > 0);
+    let close_task = state.update(Message::CloseRequested(window::Id::unique()));
+    let out = drive_output(close_task).await;
+    assert!(matches!(out, Message::ShutdownCompleted(_, Ok(_))));
+    let created = drive_output(create_task).await;
+    let _ = state.update(created);
+    assert_eq!(
+        count_drafts(&paths),
+        0,
+        "closing before the create lands must leave no row"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn quick_reply_save_runs_after_composer_opens() {
+    let (root, paths, core, mut state) = state_with_account("ui-quick-reply-save-composer").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Save beside composer",
+        "alice@example.com",
+        false,
+    );
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    let quick_id = state
+        .message_view
+        .quick_reply
+        .draft
+        .as_ref()
+        .expect("quick reply")
+        .draft_id
+        .clone();
+    let _ = state.update(Message::QuickReplyBodyAction(text_editor::Action::Edit(
+        text_editor::Edit::Insert('C'),
+    )));
+    let seq = state.message_view.quick_reply.save_seq;
+
+    let create_task = state.update(Message::ReplyFromMessageView);
+    let created = drive_output(create_task).await;
+    let _ = state.update(created);
+    assert_eq!(state.surface, ActiveSurface::Composer);
+
+    let save_task = state.update(Message::QuickReplyAutoSaveDue(quick_id.clone(), seq));
+    assert!(save_task.units() > 0);
+    let saved = drive_output(save_task).await;
+    let _ = state.update(saved);
+    assert_eq!(draft_body(&paths, &quick_id).as_deref(), Some("C"));
+    assert!(!state.message_view.quick_reply.dirty);
+    assert_eq!(state.surface, ActiveSurface::Composer);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn open_thread_with_existing_quick_reply_marks_reopened_and_preserves() {
+    let (root, paths, core, mut state) = state_with_account("ui-quick-reply-open-existing").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Existing subject",
+        "alice@example.com",
+        false,
+    );
+    let quick = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), thread_id.clone())
+        .await
+        .expect("quick reply");
+    let quick_id = quick.draft_id.clone();
+    core.save_draft(mail_core::domain::SaveDraftRequest {
+        draft_id: quick_id.clone(),
+        account_id: account_id.clone(),
+        sender_identity_id: quick.sender_identity_id.clone(),
+        to_addrs: quick.to_addrs.clone(),
+        cc_addrs: quick.cc_addrs.clone(),
+        bcc_addrs: quick.bcc_addrs.clone(),
+        subject: quick.subject.clone(),
+        body_text: String::from("Existing body"),
+    })
+    .await
+    .expect("save quick reply");
+
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    assert_eq!(
+        state.message_view.quick_reply.origin,
+        QuickReplyOrigin::Reopened
+    );
+    assert_eq!(
+        state
+            .message_view
+            .quick_reply
+            .draft
+            .as_ref()
+            .map(|d| d.body_text.clone()),
+        Some(String::from("Existing body"))
+    );
+
+    let _ = state.update(Message::BackFromMessageView);
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+    assert_eq!(count_drafts(&paths), 1);
+    assert_eq!(
+        draft_body(&paths, &quick_id).as_deref(),
+        Some("Existing body")
+    );
+
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    assert_eq!(
+        state.message_view.quick_reply.origin,
+        QuickReplyOrigin::Reopened
+    );
+    let close_task = state.update(Message::CloseRequested(window::Id::unique()));
+    let out = drive_output(close_task).await;
+    assert!(matches!(out, Message::ShutdownCompleted(_, Ok(_))));
+    assert_eq!(count_drafts(&paths), 1);
+    assert_eq!(
+        draft_body(&paths, &quick_id).as_deref(),
+        Some("Existing body")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = core;
+}
+
+#[tokio::test]
+async fn quick_reply_focus_operations_and_expand_activation_work() {
+    let (root, paths, core, mut state) =
+        state_with_account("ui-quick-reply-focus-activation").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Focus subject",
+        "alice@example.com",
+        false,
+    );
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    let quick_id = state
+        .message_view
+        .quick_reply
+        .draft
+        .as_ref()
+        .expect("quick reply")
+        .draft_id
+        .clone();
+
+    let focus_task = state.update(Message::QuickReplyFocusMove(1));
+    assert!(focus_task.units() > 0);
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Body)
+    );
+    let focus_task = state.update(Message::QuickReplyFocusMove(-1));
+    assert!(focus_task.units() > 0);
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Expand)
+    );
+    let clear_task = state.update(Message::QuickReplyClearFocus);
+    assert!(clear_task.units() > 0);
+    assert_eq!(state.message_view.quick_reply.focus, None);
+
+    let _ = state.update(Message::QuickReplyFocusMove(-1));
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Expand)
+    );
+    let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Enter),
+        modified_key: Key::Named(Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::default(),
+        text: None,
+        repeat: false,
+    });
+    let activate = map_quick_reply_key_event(enter, event::Status::Ignored, window::Id::unique())
+        .expect("Enter must activate the focused dock control");
+    assert!(matches!(activate, Message::QuickReplyActivateFocus));
+    let space = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Space),
+        modified_key: Key::Named(Named::Space),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::default(),
+        text: Some(" ".into()),
+        repeat: false,
+    });
+    assert!(matches!(
+        map_quick_reply_key_event(space, event::Status::Ignored, window::Id::unique()),
+        Some(Message::QuickReplyActivateFocus)
+    ));
+    let promote_task = state.update(activate);
+    assert!(promote_task.units() > 0);
+    let promoted = drive_output(promote_task).await;
+    let load_task = state.update(promoted);
+    assert_eq!(state.surface, ActiveSurface::Composer);
+    let loaded = drive_output(load_task).await;
+    let _ = state.update(loaded);
+    assert_eq!(
+        state.composer.as_ref().map(|c| c.draft_id.clone()),
+        Some(quick_id)
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn expand_save_error_clears_expand_pending_and_keeps_dock_usable() {
+    let (root, paths, core, mut state) =
+        state_with_account("ui-quick-reply-expand-save-error").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Expand error subject",
+        "alice@example.com",
+        false,
+    );
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    let quick_id = state
+        .message_view
+        .quick_reply
+        .draft
+        .as_ref()
+        .expect("quick reply")
+        .draft_id
+        .clone();
+    let _ = state.update(Message::QuickReplyBodyAction(text_editor::Action::Edit(
+        text_editor::Edit::Insert('E'),
+    )));
+    let seq = state.message_view.quick_reply.save_seq;
+    let _ = state.update(Message::QuickReplyExpand);
+    assert!(state.message_view.quick_reply.expand_pending);
+
+    let _ = state.update(Message::QuickReplySaved(
+        quick_id,
+        seq,
+        Err(String::from("Expand save failed")),
+    ));
+    assert_eq!(state.error_banner.as_deref(), Some("Expand save failed"));
+    assert!(!state.message_view.quick_reply.expand_pending);
+    assert!(!state.message_view.quick_reply.promoting);
+    assert!(state.message_view.quick_reply.dirty);
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert!(state.message_view.quick_reply.draft.is_some());
+
+    let edit = state.update(Message::QuickReplyBodyAction(text_editor::Action::Edit(
+        text_editor::Edit::Insert('F'),
+    )));
+    assert!(
+        edit.units() > 0,
+        "the dock must still accept edits after a failed expand save"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn merge_with_a_clean_auto_created_dock_discards_it() {
+    let (root, paths, core, mut state) = state_with_account("ui-quick-reply-merge-clean").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Clean merge",
+        "alice@example.com",
+        false,
+    );
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    assert_eq!(state.message_view.quick_reply.origin, QuickReplyOrigin::New);
+    assert!(!state.message_view.quick_reply.user_edited);
+    assert_eq!(count_drafts(&paths), 1);
+
+    let surviving = ThreadId::new_v7();
+    let merge_task = state.update(Message::CoreControl(CoreEvent::ThreadMerged {
+        account_id: account_id.clone(),
+        surviving_thread_id: surviving.clone(),
+        merged_thread_ids: vec![thread_id.clone()],
+    }));
+    assert!(merge_task.units() >= 2);
+    let _ = drive_all_tasks(merge_task).await;
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&surviving));
+    assert!(state.message_view.quick_reply.draft.is_none());
+    assert_eq!(
+        count_drafts(&paths),
+        0,
+        "a clean auto-created dock must not be re-adopted after a merge"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn in_flight_triage_keeps_a_suppressed_thread_unread() {
+    let (root, _paths, core, mut state) =
+        state_with_account("ui-quick-reply-in-flight-triage").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id.clone());
+    state.message_view.thread_id = Some(thread_id.clone());
+    state.message_view.folder = StandardFolder::Inbox;
+    state.message_view.auto_marked_read = true;
+    state.message_view.suppress_auto_mark_read = true;
+    state.message_view.in_flight_triage = 1;
+    let seq = state.message_view.detail_seq;
+    let _ = state.update(Message::ThreadDetailLoaded(
+        seq,
+        Ok(Some(sample_detail(
+            &account_id,
+            &thread_id,
+            &message_id,
+            MessageBodyState::Cached,
+            true,
+        ))),
+    ));
+    let detail = state.message_view.detail.as_ref().expect("detail");
+    assert!(detail.is_unread, "suppressed drafts must stay unread");
+    assert!(detail.messages[0].is_unread);
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

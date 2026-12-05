@@ -784,6 +784,8 @@ pub struct DraftSummary {
     pub account_id: AccountId,
     pub account_display_name: String,
     pub thread_id: Option<ThreadId>,
+    /// Standard folder of the thread's latest message, used to scope QuickReply recovery.
+    pub thread_folder: Option<StandardFolder>,
     pub draft_kind: DraftKind,
     pub subject: String,
     pub to_addrs: Vec<String>,

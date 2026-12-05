@@ -35,9 +35,12 @@ impl AppState {
         };
         match row.draft_kind {
             DraftKind::Composer => self.open_draft(row.account_id, row.draft_id),
-            DraftKind::QuickReply => {
-                self.handle_open_quick_reply_draft(row.account_id, row.thread_id, row.draft_id)
-            }
+            DraftKind::QuickReply => self.handle_open_quick_reply_draft(
+                row.account_id,
+                row.thread_id,
+                row.thread_folder,
+                row.draft_id,
+            ),
         }
     }
 

@@ -251,12 +251,14 @@ fn latest_reply_source(detail: &ThreadDetail) -> Option<&ThreadMessageDetail> {
         .or_else(|| detail.messages.last())
 }
 
-/// Whether a thread has at least one non-Sent message to reply to.
+/// Whether a thread has at least one visible received message to reply to.
 pub(crate) fn has_received_source(detail: &ThreadDetail) -> bool {
-    detail
-        .messages
-        .iter()
-        .any(|msg| msg.standard_folder != StandardFolder::Sent)
+    detail.messages.iter().any(|msg| {
+        !matches!(
+            msg.standard_folder,
+            StandardFolder::Sent | StandardFolder::Trash | StandardFolder::Junk
+        )
+    })
 }
 
 impl AppState {
@@ -322,6 +324,7 @@ impl AppState {
         &mut self,
         account_id: AccountId,
         thread_id: ThreadId,
+        folder: StandardFolder,
         draft_id: DraftId,
     ) -> Task<Message> {
         if self.shutting_down || self.modal.is_some() {
@@ -333,7 +336,7 @@ impl AppState {
         self.message_view.clear();
         self.message_view.account_id = Some(account_id);
         self.message_view.thread_id = Some(thread_id);
-        self.message_view.folder = StandardFolder::Inbox;
+        self.message_view.folder = folder;
         self.message_view.loading = true;
         self.message_view.suppress_auto_mark_read = true;
         self.message_view.quick_reply.opening_draft_id = Some(draft_id);
@@ -346,15 +349,19 @@ impl AppState {
         &mut self,
         account_id: AccountId,
         thread_id: Option<ThreadId>,
+        thread_folder: Option<StandardFolder>,
         draft_id: DraftId,
     ) -> Task<Message> {
         if self.shutting_down || self.modal.is_some() {
             return Task::none();
         }
         match thread_id {
-            Some(thread_id) => {
-                self.open_message_view_for_quick_reply(account_id, thread_id, draft_id)
-            }
+            Some(thread_id) => self.open_message_view_for_quick_reply(
+                account_id,
+                thread_id,
+                thread_folder.unwrap_or(StandardFolder::Inbox),
+                draft_id,
+            ),
             None => self.spawn_orphan_quick_reply_promote(account_id, draft_id),
         }
     }
@@ -500,6 +507,7 @@ impl AppState {
                     }
                 } else if self.message_view.in_flight_triage > 0
                     && !self.message_view.manual_unread_requested
+                    && !self.message_view.suppress_auto_mark_read
                     && folder != StandardFolder::Drafts
                 {
                     // `load_thread_detail` completed before the open-time `SetRead(true)` commit:
@@ -1017,11 +1025,14 @@ impl AppState {
         if self.shutting_down || !seq_matches || self.surface != ActiveSurface::MessageView {
             let mut discard = Task::none();
             if let Ok(draft) = result {
-                if draft.draft_id == minted_id && !self.quick_reply_create_is_live(&draft) {
+                if draft.draft_id == minted_id
+                    && !self.message_view.quick_reply.user_edited
+                    && !self.quick_reply_create_is_live(&draft)
+                {
                     discard = self.spawn_quick_reply_exit_discard(draft.draft_id);
                 }
             }
-            if seq_matches && !self.shutting_down {
+            if seq_matches {
                 // The row landed while another surface was open. Reset so returning can retry.
                 let state = &mut self.message_view.quick_reply;
                 state.preparing = false;
@@ -1063,11 +1074,13 @@ impl AppState {
         }
     }
 
-    /// A late create result is live when the dock or its thread still owns the row.
+    /// A late create result is live only while Message View still owns the row.
     fn quick_reply_create_is_live(&self, draft: &LocalDraft) -> bool {
-        self.message_view.quick_reply.draft_id() == Some(&draft.draft_id)
-            || (self.message_view.thread_id.is_some()
-                && self.message_view.thread_id.as_ref() == draft.thread_id.as_ref())
+        !self.shutting_down
+            && self.surface == ActiveSurface::MessageView
+            && (self.message_view.quick_reply.draft_id() == Some(&draft.draft_id)
+                || (self.message_view.thread_id.is_some()
+                    && self.message_view.thread_id.as_ref() == draft.thread_id.as_ref()))
     }
 
     pub(in crate::app) fn handle_quick_reply_draft_loaded(
@@ -1171,7 +1184,7 @@ impl AppState {
         draft_id: DraftId,
         seq: u64,
     ) -> Task<Message> {
-        if self.shutting_down || self.surface != ActiveSurface::MessageView {
+        if self.shutting_down {
             return Task::none();
         }
         let state = &self.message_view.quick_reply;
@@ -1209,7 +1222,7 @@ impl AppState {
         seq: u64,
         result: Result<LocalDraft, String>,
     ) -> Task<Message> {
-        if self.shutting_down || self.surface != ActiveSurface::MessageView {
+        if self.shutting_down {
             return Task::none();
         }
         let state = &self.message_view.quick_reply;
@@ -1218,7 +1231,9 @@ impl AppState {
         }
         match result {
             Ok(saved) => {
-                self.error_banner = None;
+                if self.surface == ActiveSurface::MessageView {
+                    self.error_banner = None;
+                }
                 let (expand, leave) = {
                     let state = &mut self.message_view.quick_reply;
                     state.draft = Some(saved);
@@ -1234,10 +1249,15 @@ impl AppState {
                     (expand, leave)
                 };
                 if expand {
-                    return self.spawn_quick_reply_promote();
+                    if self.surface == ActiveSurface::MessageView {
+                        return self.spawn_quick_reply_promote();
+                    }
+                    return Task::none();
                 }
                 if let Some(leave) = leave {
-                    return self.execute_quick_reply_leave(leave);
+                    if self.surface == ActiveSurface::MessageView {
+                        return self.execute_quick_reply_leave(leave);
+                    }
                 }
                 Task::none()
             }
@@ -1484,8 +1504,16 @@ impl AppState {
             let seq = state.save_seq;
             return Some(self.spawn_quick_reply_save(seq));
         }
+        let discard_id = (state.origin == QuickReplyOrigin::New && !state.user_edited)
+            .then(|| {
+                state
+                    .draft_id()
+                    .or(state.pending_draft_id.as_ref())
+                    .cloned()
+            })
+            .flatten();
         state.clear();
-        None
+        discard_id.map(|draft_id| self.spawn_quick_reply_exit_discard(draft_id))
     }
 
     pub(in crate::app) fn handle_quick_reply_focus_move(&mut self, delta: isize) -> Task<Message> {

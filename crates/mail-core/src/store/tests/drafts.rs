@@ -389,6 +389,39 @@ async fn quick_reply_find_or_insert_and_promote_are_idempotent() {
         .await
         .expect("seed thread");
 
+    let message_id = crate::domain::MessageId::new_v7();
+    let acct_msg = acct.as_str().to_owned();
+    let thread_msg = thread.as_str().to_owned();
+    let mid = message_id.as_str().to_owned();
+    store
+        .write_immediate("seed_quick_reply_message", move |conn| {
+            conn.execute(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    remote_folder_name, uidvalidity, uid,
+                    rfc_message_id, in_reply_to, references_json,
+                    from_name, from_address, to_json, cc_json,
+                    delivered_to, reply_to, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, 'inbox',
+                    'INBOX', 1, 1,
+                    'source@example.com', NULL, '[]',
+                    'Alice', 'alice@example.com', '[]', '[]',
+                    NULL, NULL, 'T', '',
+                    '2026-12-01T00:00:00Z', 1000, 64,
+                    0, 0, 0, 'Cached',
+                    1000, 1000
+                 )",
+                rusqlite::params![mid, acct_msg, thread_msg],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed message");
+
     let mut first = new_draft(&acct, Some(thread.clone()));
     first.draft_kind = DraftKind::QuickReply;
     first.body_text = String::from("first body");
@@ -399,6 +432,19 @@ async fn quick_reply_find_or_insert_and_promote_are_idempotent() {
         .expect("create quick reply");
     assert_eq!(created.draft_id, first_id);
     assert_eq!(created.draft_kind, DraftKind::QuickReply);
+    let page = store
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(acct.clone()),
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .expect("list quick reply");
+    assert_eq!(
+        page.rows[0].thread_folder,
+        Some(crate::domain::StandardFolder::Inbox),
+        "the Drafts projection must carry the thread's latest folder"
+    );
 
     let mut second = new_draft(&acct, Some(thread.clone()));
     second.draft_kind = DraftKind::QuickReply;

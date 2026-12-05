@@ -128,6 +128,145 @@ async fn seed_thread_with_message(
     (thread_id, message_id)
 }
 
+async fn append_thread_message(
+    core: &CoreHandle,
+    account_id: &AccountId,
+    thread_id: &ThreadId,
+    folder: &str,
+    rfc_message_id: &str,
+    from_address: &str,
+    subject: &str,
+    received_at_ms: i64,
+    uid: i64,
+) {
+    let message_id = MessageId::new_v7();
+    let acct = account_id.as_str().to_owned();
+    let tid = thread_id.as_str().to_owned();
+    let mid = message_id.as_str().to_owned();
+    let folder = folder.to_owned();
+    let rfc = rfc_message_id.to_owned();
+    let from = from_address.to_owned();
+    let subject = subject.to_owned();
+    let guard = core.store.lock().await;
+    guard
+        .as_ref()
+        .expect("store")
+        .write_immediate("append_thread_message", move |conn| {
+            conn.execute(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    remote_folder_name, uidvalidity, uid,
+                    rfc_message_id, in_reply_to, references_json,
+                    from_name, from_address, to_json, cc_json,
+                    delivered_to, reply_to, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4,
+                    'INBOX', 1, ?5,
+                    ?6, NULL, '[]',
+                    'Sender', ?7, '[]', '[]',
+                    'hello@m41domain.example', NULL, ?8, '',
+                    '2026-12-02T00:00:00Z', ?9, 64,
+                    0, 0, 0, 'Cached',
+                    ?9, ?9
+                 )",
+                rusqlite::params![
+                    &mid,
+                    &acct,
+                    &tid,
+                    &folder,
+                    uid,
+                    &rfc,
+                    &from,
+                    &subject,
+                    received_at_ms
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms)
+                 VALUES (?1, NULL, 'Body.', ?2)",
+                rusqlite::params![mid, received_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("append thread message");
+}
+
+#[tokio::test]
+async fn quick_reply_seeds_from_the_newest_visible_received_message() {
+    let (root, _paths, core) = boot("quick-reply-source-order").await;
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
+    let account_id = account.account_id.clone();
+    let (thread_id, _old_source) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Older inbox",
+        None,
+        "[\"hello@m41domain.example\"]",
+        "[]",
+        false,
+        false,
+    )
+    .await;
+    append_thread_message(
+        &core,
+        &account_id,
+        &thread_id,
+        "inbox",
+        "newer-inbox@example.com",
+        "bob@example.com",
+        "Newer inbox",
+        2000,
+        8,
+    )
+    .await;
+    append_thread_message(
+        &core,
+        &account_id,
+        &thread_id,
+        "trash",
+        "newer-trash@example.com",
+        "carol@example.com",
+        "Newer trash",
+        3000,
+        9,
+    )
+    .await;
+    append_thread_message(
+        &core,
+        &account_id,
+        &thread_id,
+        "sent",
+        "newer-sent@example.com",
+        "hello@m41domain.example",
+        "Newer sent",
+        4000,
+        10,
+    )
+    .await;
+
+    let created = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), thread_id)
+        .await
+        .expect("quick reply");
+    assert_eq!(created.subject, "Re: Newer inbox");
+    assert_eq!(created.to_addrs, vec!["bob@example.com"]);
+    assert_eq!(
+        created.in_reply_to.as_deref(),
+        Some("newer-inbox@example.com"),
+        "Trash and Sent messages must not become the source"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn compose_prefill_is_blank_with_default_identity_and_requires_an_account() {
     let (root, _paths, core) = boot("compose-seed").await;

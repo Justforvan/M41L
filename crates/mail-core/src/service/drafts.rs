@@ -178,7 +178,14 @@ impl CoreHandle {
             .await?;
         let source = messages
             .iter()
-            .find(|msg| msg.standard_folder != crate::domain::StandardFolder::Sent)
+            .find(|msg| {
+                !matches!(
+                    msg.standard_folder,
+                    crate::domain::StandardFolder::Sent
+                        | crate::domain::StandardFolder::Trash
+                        | crate::domain::StandardFolder::Junk
+                )
+            })
             .ok_or(CoreError::Validation("No received message"))?;
         let seed = reply_seed(source, &account.sender_identities, false);
         let now = Timestamp::now();

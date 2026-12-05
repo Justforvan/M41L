@@ -246,7 +246,10 @@ fn query_draft_list_page_inner(
 
     let page_sql = format!(
         "SELECT d.draft_id, d.account_id, a.display_name, d.thread_id, d.draft_kind, \
-                d.subject, d.to_addrs, d.attachments_json, d.updated_at, d.updated_at_ms \
+                d.subject, d.to_addrs, d.attachments_json, d.updated_at, d.updated_at_ms, \
+                (SELECT m.standard_folder FROM messages m \
+                 WHERE m.thread_id = d.thread_id \
+                 ORDER BY m.received_at_ms DESC, m.message_id DESC LIMIT 1) \
          FROM local_drafts d \
          JOIN accounts a ON a.account_id = d.account_id{scope_clause} \
          ORDER BY d.updated_at_ms DESC, d.draft_id DESC \
@@ -262,6 +265,14 @@ fn query_draft_list_page_inner(
             let kind_raw: String = row.get(4)?;
             let to_json: String = row.get(6)?;
             let attachments_json: String = row.get(7)?;
+            let thread_folder_raw: Option<String> = row.get(10)?;
+            let thread_folder = match thread_folder_raw {
+                Some(raw) => Some(
+                    StandardFolder::from_db_str(&raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                ),
+                None => None,
+            };
             let attachments = decode_attachments_json(&attachments_json);
             Ok(DraftSummary {
                 draft_id: DraftId::parse(&draft_raw)
@@ -275,6 +286,7 @@ fn query_draft_list_page_inner(
                     ),
                     None => None,
                 },
+                thread_folder,
                 draft_kind: DraftKind::from_db_str(&kind_raw)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?,
                 subject: row.get(5)?,
