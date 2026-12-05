@@ -486,7 +486,14 @@ impl CoreHandle {
             Vec::new()
         };
 
-        let persist_res = {
+        let persist_res = if self.shut_down.load(Ordering::SeqCst) {
+            Err(CoreError::Runtime {
+                op: "fetch_body",
+                reason: "core_shut_down",
+            })
+        } else if let Err(err) = self.ensure_not_fenced(account_id) {
+            Err(err)
+        } else {
             let guard = self.store.lock().await;
             match guard.as_ref() {
                 Some(store) => store.persist_fetched_body(account_id, message_id, parsed).await,

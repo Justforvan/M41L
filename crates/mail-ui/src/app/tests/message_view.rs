@@ -449,3 +449,172 @@ fn message_view_handles_snapshot_loaded_account_removed_refresh_and_merge_modal(
     rt.block_on(core.shutdown()).expect("shutdown");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn message_view_triage_completion_open_unread_branches_non_disposal_scope_and_fetch_dedup() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("msg-view-edge-cases", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let acct = dummy_account();
+    let acct_id = acct.account_id.clone();
+    snap.accounts = vec![acct];
+
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    let tid = ThreadId::new_v7();
+    let mid_inbox = MessageId::new_v7();
+    let mid_sent = MessageId::new_v7();
+
+    // 1. Pre-commit race: open unread thread (auto_marked_read = true, in_flight_triage = 1),
+    //    then ThreadDetailLoaded arrives with stale is_unread = true on both Inbox and Sent.
+    state.mailbox.page = ThreadListPage {
+        total_count: 1,
+        unread_count: 1,
+        offset: 0,
+        rows: vec![sample_row(&acct_id, &tid, true)],
+    };
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: tid.clone(),
+    });
+    assert_eq!(state.message_view.in_flight_triage, 1);
+
+    let mut two_msg_detail = sample_detail(
+        &acct_id,
+        &tid,
+        &mid_inbox,
+        MessageBodyState::Cached,
+        true,
+    );
+    two_msg_detail.messages.push(ThreadMessageDetail {
+        message_id: mid_sent.clone(),
+        account_id: acct_id.clone(),
+        standard_folder: StandardFolder::Sent,
+        from_name: String::from("Me"),
+        from_address: String::from("me@example.test"),
+        to_addresses: vec![String::from("alice@example.test")],
+        cc_addresses: Vec::new(),
+        subject: String::from("Project update"),
+        snippet: String::from("Reply"),
+        received_at: String::from("2026-12-05T10:05:00Z"),
+        received_at_ms: 2_000,
+        is_unread: true,
+        is_starred: true,
+        has_attachments: false,
+        body_state: MessageBodyState::Cached,
+        body_plain: String::from("Inline sent reply"),
+        raw_plain: Some(String::from("Inline sent reply")),
+        raw_html: None,
+    });
+    two_msg_detail.is_starred = true;
+
+    let seq = state.message_view.detail_seq;
+    let _ = state.update(Message::ThreadDetailLoaded(
+        seq,
+        Ok(Some(two_msg_detail)),
+    ));
+    let detail = state.message_view.detail.as_ref().expect("detail");
+    assert!(
+        !detail.is_unread,
+        "pre-commit race must keep non-disposal messages read"
+    );
+    assert!(detail.messages.iter().all(|m| !m.is_unread));
+
+    // 2. Non-disposal SetStarred(false) must also clear starred state on inline Sent messages.
+    let _ = state.update(Message::ReadingViewTriageRequested(
+        ThreadTriageAction::SetStarred(false),
+    ));
+    assert_eq!(state.message_view.in_flight_triage, 2);
+    let detail = state.message_view.detail.as_ref().expect("detail");
+    assert!(!detail.is_starred);
+    assert!(detail.messages.iter().all(|m| !m.is_starred));
+
+    // 3. ReadingViewTriageCompleted batching: first Ok decrements 2 -> 1 without reloading.
+    let detail_seq_before = state.message_view.detail_seq;
+    let page_seq_before = state.mailbox.page_seq;
+    let _ = state.update(Message::ReadingViewTriageCompleted(Ok(TriageOutcome {
+        affected_messages: 1,
+        enqueued_ops: 1,
+    })));
+    assert_eq!(state.message_view.in_flight_triage, 1);
+    assert_eq!(state.message_view.detail_seq, detail_seq_before);
+    assert_eq!(state.mailbox.page_seq, page_seq_before);
+
+    // 4. Archive while 1 triage is still in flight keeps in_flight_triage monotonic (1 -> 2),
+    //    so earlier completion (2 -> 1) does NOT prematurely reload before Archive commits (1 -> 0).
+    let _ = state.update(Message::ReadingViewTriageRequested(
+        ThreadTriageAction::ArchiveThreadInboxOnly,
+    ));
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+    assert_eq!(state.message_view.in_flight_triage, 2);
+
+    let page_seq_after_archive = state.mailbox.page_seq;
+    let _ = state.update(Message::ReadingViewTriageCompleted(Ok(TriageOutcome {
+        affected_messages: 1,
+        enqueued_ops: 1,
+    })));
+    assert_eq!(state.message_view.in_flight_triage, 1);
+    assert_eq!(state.mailbox.page_seq, page_seq_after_archive);
+
+    // Final Ok triggers mailbox-only reload on MailboxList.
+    let _ = state.update(Message::ReadingViewTriageCompleted(Ok(TriageOutcome {
+        affected_messages: 1,
+        enqueued_ops: 1,
+    })));
+    assert_eq!(state.message_view.in_flight_triage, 0);
+    assert_eq!(state.mailbox.page_seq, page_seq_after_archive + 1);
+
+    // 5. Late unread discovery (!auto_marked_read) when row wasn't marked unread in mailbox page.
+    let tid2 = ThreadId::new_v7();
+    let mid2 = MessageId::new_v7();
+    state.mailbox.page.rows.clear();
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: tid2.clone(),
+    });
+    assert!(!state.message_view.auto_marked_read);
+    assert_eq!(state.message_view.in_flight_triage, 0);
+
+    let seq2 = state.message_view.detail_seq;
+    let _ = state.update(Message::ThreadDetailLoaded(
+        seq2,
+        Ok(Some(sample_detail(
+            &acct_id,
+            &tid2,
+            &mid2,
+            MessageBodyState::HeadersOnly,
+            true,
+        ))),
+    ));
+    assert!(state.message_view.auto_marked_read);
+    assert_eq!(state.message_view.in_flight_triage, 1);
+    assert!(!state.message_view.detail.as_ref().expect("detail").is_unread);
+
+    // 6. FetchMessageBody while already Fetching is deduplicated (no-op).
+    assert_eq!(
+        state.message_view.body_statuses.get(&mid2),
+        Some(&MessageBodyFetchStatus::Fetching)
+    );
+    let dedup_task = state.update(Message::FetchMessageBody {
+        account_id: acct_id.clone(),
+        message_id: mid2.clone(),
+    });
+    assert_eq!(dedup_task.units(), 0);
+
+    // 7. ReadingViewTriageCompleted(Err) populates error_banner and reconciles detail + mailbox.
+    let detail_seq_err = state.message_view.detail_seq;
+    let page_seq_err = state.mailbox.page_seq;
+    let _ = state.update(Message::ReadingViewTriageCompleted(Err(String::from(
+        "Database unavailable",
+    ))));
+    assert_eq!(state.message_view.in_flight_triage, 0);
+    assert_eq!(state.error_banner.as_deref(), Some("Database unavailable"));
+    assert_eq!(state.message_view.detail_seq, detail_seq_err + 1);
+    assert_eq!(state.mailbox.page_seq, page_seq_err + 1);
+
+    rt.block_on(core.shutdown()).expect("shutdown");
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -288,11 +288,10 @@ fn parse_imap_message_inner(
                 String::new()
             };
 
-            let attachments = if effective_size <= MAX_CACHED_MESSAGE_BYTES {
-                extract_attachments_bounded(msg)
-            } else {
-                Vec::new()
-            };
+            let mut attachments = extract_attachments_bounded(msg);
+            if effective_size > MAX_CACHED_MESSAGE_BYTES {
+                attachments.retain(|a| !a.is_inline);
+            }
             (BodyState::Cached, html, plain, snippet, attachments)
         } else {
             (BodyState::HeadersOnly, None, None, String::new(), Vec::new())

@@ -74,7 +74,19 @@ impl MessageViewState {
         self.manual_unread_requested = false;
         self.body_fetch_seq = self.body_fetch_seq.wrapping_add(1);
         self.body_statuses.clear();
-        self.in_flight_triage = 0;
+    }
+}
+
+/// Matches `load_triage_candidates` in `mail-core` for `SetRead`/`SetStarred`: disposal views
+/// scope strictly to `active_folder`, while non-disposal views span all non-disposal folders.
+fn is_in_flag_triage_scope(msg_folder: StandardFolder, active_folder: StandardFolder) -> bool {
+    if active_folder.is_disposal() {
+        msg_folder == active_folder
+    } else {
+        !matches!(
+            msg_folder,
+            StandardFolder::Trash | StandardFolder::Junk | StandardFolder::Drafts
+        )
     }
 }
 
@@ -103,7 +115,6 @@ impl AppState {
         self.message_view.manual_unread_requested = false;
         self.message_view.body_statuses.clear();
         self.message_view.body_fetch_seq = self.message_view.body_fetch_seq.wrapping_add(1);
-        self.message_view.in_flight_triage = 0;
 
         let mut tasks = Vec::with_capacity(2);
         let row_is_unread = self
@@ -203,10 +214,10 @@ impl AppState {
                         && detail
                             .messages
                             .iter()
-                            .any(|m| m.is_unread && m.standard_folder == folder);
+                            .any(|m| m.is_unread && is_in_flag_triage_scope(m.standard_folder, folder));
                     if has_folder_unread {
                         for msg in &mut detail.messages {
-                            if msg.standard_folder == folder {
+                            if is_in_flag_triage_scope(msg.standard_folder, folder) {
                                 msg.is_unread = false;
                             }
                         }
@@ -224,9 +235,9 @@ impl AppState {
                     && folder != StandardFolder::Drafts
                 {
                     // `load_thread_detail` completed before the open-time `SetRead(true)` commit:
-                    // keep active-folder messages optimistically read until the write lands.
+                    // keep scoped messages optimistically read until the write lands.
                     for msg in &mut detail.messages {
-                        if msg.standard_folder == folder {
+                        if is_in_flag_triage_scope(msg.standard_folder, folder) {
                             msg.is_unread = false;
                         }
                     }
@@ -266,6 +277,10 @@ impl AppState {
         if self.shutting_down
             || self.modal.is_some()
             || self.surface != ActiveSurface::MessageView
+            || matches!(
+                self.message_view.body_statuses.get(&message_id),
+                Some(MessageBodyFetchStatus::Fetching)
+            )
         {
             return Task::none();
         }
@@ -382,7 +397,7 @@ impl AppState {
                 self.message_view.manual_unread_requested = !read;
                 if let Some(detail) = self.message_view.detail.as_mut() {
                     for msg in &mut detail.messages {
-                        if msg.standard_folder == active_folder {
+                        if is_in_flag_triage_scope(msg.standard_folder, active_folder) {
                             msg.is_unread = !read;
                         }
                     }
@@ -394,7 +409,7 @@ impl AppState {
             ThreadTriageAction::SetStarred(starred) => {
                 if let Some(detail) = self.message_view.detail.as_mut() {
                     for msg in &mut detail.messages {
-                        if msg.standard_folder == active_folder {
+                        if is_in_flag_triage_scope(msg.standard_folder, active_folder) {
                             msg.is_starred = starred;
                         }
                     }

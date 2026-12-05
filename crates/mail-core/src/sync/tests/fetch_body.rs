@@ -90,16 +90,18 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         poll_override: Some(Duration::from_secs(3600)),
     };
 
-    let core = CoreHandle::boot_with_ports_hook_and_timing(
-        paths.clone(),
-        creds,
-        Arc::clone(&imap) as Arc<dyn crate::net::ImapBackend>,
-        smtp,
-        Arc::new(NoopAccountRemovalHook),
-        timing,
-    )
-    .await
-    .expect("boot");
+    let core = Arc::new(
+        CoreHandle::boot_with_ports_hook_and_timing(
+            paths.clone(),
+            creds,
+            Arc::clone(&imap) as Arc<dyn crate::net::ImapBackend>,
+            smtp,
+            Arc::new(NoopAccountRemovalHook),
+            timing,
+        )
+        .await
+        .expect("boot"),
+    );
 
     let mut refresh_rx = core.subscribe_refresh();
     let acct = core.add_account(sample_add_request()).await.expect("add");
@@ -135,7 +137,8 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
     assert_eq!(detail_before.messages[0].body_state, MessageBodyState::HeadersOnly);
     let msg_id = detail_before.messages[0].message_id.clone();
 
-    // Verify priority slot is available (1 permit) and fetch_body downloads + persists atomically.
+    // Verify priority slot contention: holding the 1-permit priority slot blocks `fetch_body`
+    // before opening any IMAP session, and releasing the permit lets it complete.
     let (_, prio_before) = core
         .sync_supervisor()
         .socket_permits_snapshot(&acct.account_id)
@@ -144,9 +147,34 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
     assert_eq!(prio_before, 1);
 
     let opens_before = imap.state.lock().expect("lock").session_opens;
-    let fetched = core
-        .fetch_body(&acct.account_id, &msg_id)
+    let held_permit = core
+        .sync_supervisor()
+        .acquire_priority_slot(&acct.account_id)
         .await
+        .expect("acquire priority slot");
+    let (_, prio_while_held) = core
+        .sync_supervisor()
+        .socket_permits_snapshot(&acct.account_id)
+        .await
+        .expect("worker running");
+    assert_eq!(prio_while_held, 0);
+
+    let core_for_fetch = Arc::clone(&core);
+    let acct_for_fetch = acct.account_id.clone();
+    let msg_for_fetch = msg_id.clone();
+    let fetch_handle = tokio::spawn(async move {
+        core_for_fetch
+            .fetch_body(&acct_for_fetch, &msg_for_fetch)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!fetch_handle.is_finished());
+    assert_eq!(imap.state.lock().expect("lock").session_opens, opens_before);
+
+    drop(held_permit);
+    let fetched = fetch_handle
+        .await
+        .expect("fetch_body task join")
         .expect("fetch_body online");
     assert_eq!(fetched.body_state, MessageBodyState::Cached);
     assert!(fetched.body_plain.contains("uniquefetchtoken90d"));

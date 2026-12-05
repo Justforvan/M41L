@@ -367,7 +367,7 @@ fn on_demand_body_over_25mb_caches_body_without_inline_attachments() {
         "Subject: Huge message\r\n",
         "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n",
         "MIME-Version: 1.0\r\n",
-        "Content-Type: multipart/related; boundary=\"b1\"\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b1\"\r\n",
         "\r\n",
         "--b1\r\n",
         "Content-Type: text/plain; charset=utf-8\r\n",
@@ -376,9 +376,16 @@ fn on_demand_body_over_25mb_caches_body_without_inline_attachments() {
         "--b1\r\n",
         "Content-Type: image/png\r\n",
         "Content-ID: <big@example.test>\r\n",
+        "Content-Disposition: inline\r\n",
         "Content-Transfer-Encoding: base64\r\n",
         "\r\n",
         "iVBORw0KGgo=\r\n",
+        "--b1\r\n",
+        "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+        "Content-Disposition: attachment; filename=\"report.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "JVBERi0xLjQK\r\n",
         "--b1--\r\n"
     )
     .as_bytes()
@@ -402,7 +409,11 @@ fn on_demand_body_over_25mb_caches_body_without_inline_attachments() {
     );
 
     assert_eq!(parsed.body_state, BodyState::Cached);
-    assert!(parsed.attachments.is_empty());
+    assert!(parsed.has_attachments);
+    assert_eq!(parsed.attachments.len(), 1);
+    assert!(!parsed.attachments[0].is_inline);
+    assert!(parsed.attachments[0].inline_bytes.is_none());
+    assert_eq!(parsed.attachments[0].filename, "report.pdf");
     assert!(
         parsed
             .raw_plain
