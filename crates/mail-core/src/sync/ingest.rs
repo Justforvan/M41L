@@ -538,6 +538,7 @@ pub fn extract_attachment_bytes_by_section(
                     return Some(part.decoded().into_owned());
                 }
                 if fallback.is_none()
+                    && !is_inline_cid_part(&part)
                     && part_matches_metadata(&part, expected_filename, expected_mime)
                 {
                     fallback = Some(part.decoded().into_owned());

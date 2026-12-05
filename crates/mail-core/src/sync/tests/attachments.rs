@@ -275,8 +275,79 @@ async fn open_and_save_attachment_on_demand_priority_slot_caches_blob_writes_mot
     assert_eq!(offline_err, CoreError::AttachmentUnavailableOffline);
     assert!(!save_dest.exists());
 
-    // 4. Go back online: `save_attachment` downloads `.exe`, caches blob, and writes file + MotW.
+    // 3b. UIDVALIDITY rollover rejects on-demand download without writing blob or destination.
     imap.state.lock().expect("lock").fail_next_opens = 0;
+    {
+        let mut st = imap.state.lock().expect("lock");
+        st.folders.get_mut("INBOX").expect("INBOX").uidvalidity = 999;
+    }
+    let uv_err = core
+        .save_attachment(
+            &account.account_id,
+            &msg.message_id,
+            &exe_att.attachment_id,
+            save_dest.clone(),
+        )
+        .await
+        .expect_err("UIDVALIDITY rollover must return AttachmentUnavailableOffline");
+    assert_eq!(uv_err, CoreError::AttachmentUnavailableOffline);
+    assert!(!save_dest.exists());
+    let exe_blob_path = paths.blob_path(
+        &account.account_id,
+        &msg.message_id,
+        exe_att.attachment_id.as_str(),
+    );
+    assert!(
+        !exe_blob_path.exists(),
+        "UIDVALIDITY mismatch must not write blob file"
+    );
+    let after_uv_detail = core
+        .load_thread_detail(&thread_id, StandardFolder::Inbox)
+        .await
+        .expect("reload detail after uv mismatch")
+        .expect("detail");
+    let exe_after_uv = after_uv_detail.messages[0]
+        .attachments
+        .iter()
+        .find(|a| a.attachment_id == exe_att.attachment_id)
+        .expect("exe att");
+    assert_eq!(exe_after_uv.blob_state, AttachmentBlobState::RemoteOnly);
+
+    // 3c. Remote-expunged UID also returns AttachmentUnavailableOffline without writing blob.
+    let saved_msg = {
+        let mut st = imap.state.lock().expect("lock");
+        let inbox = st.folders.get_mut("INBOX").expect("INBOX");
+        inbox.uidvalidity = 42;
+        let pos = inbox
+            .messages
+            .iter()
+            .position(|m| m.uid == 101)
+            .expect("uid 101");
+        inbox.messages.remove(pos)
+    };
+    let expunged_err = core
+        .save_attachment(
+            &account.account_id,
+            &msg.message_id,
+            &exe_att.attachment_id,
+            save_dest.clone(),
+        )
+        .await
+        .expect_err("expunged UID must return AttachmentUnavailableOffline");
+    assert_eq!(expunged_err, CoreError::AttachmentUnavailableOffline);
+    assert!(!exe_blob_path.exists());
+
+    // Restore UID 101 for step 4.
+    {
+        let mut st = imap.state.lock().expect("lock");
+        st.folders
+            .get_mut("INBOX")
+            .expect("INBOX")
+            .messages
+            .push(saved_msg);
+    }
+
+    // 4. Go back online: `save_attachment` downloads `.exe`, caches blob, and writes file + MotW.
     core.save_attachment(
         &account.account_id,
         &msg.message_id,

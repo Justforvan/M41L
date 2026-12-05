@@ -220,7 +220,43 @@ fn story_3_4_attachment_rows_safe_open_vs_save_only_and_offline_notice() {
     assert_eq!(updated_atts[0].attachment_id, fetched_att_id);
     assert_eq!(updated_atts[0].filename, "invoice.pdf");
 
-    // 7. Leaving MessageView clears per-attachment state.
+    // 7. OS default-handler launch failure (`fail_next_local_open = true`) and generic `Other`
+    //    errors surface `AttachmentActionState::Failed` inline.
+    state.fail_next_local_open = true;
+    let _ = state.update(Message::AttachmentOpened(
+        att_seq,
+        pdf_id.clone(),
+        Ok(root.join("report.pdf")),
+    ));
+    assert!(matches!(
+        state.message_view.attachment_states.get(&pdf_id),
+        Some(AttachmentActionState::Failed(msg)) if !msg.is_empty()
+    ));
+    let _ = state.view();
+
+    let _ = state.update(Message::AttachmentOpened(
+        att_seq,
+        pdf_id.clone(),
+        Err(AttachmentActionError::Other(String::from("Open failed"))),
+    ));
+    assert_eq!(
+        state.message_view.attachment_states.get(&pdf_id),
+        Some(&AttachmentActionState::Failed(String::from("Open failed")))
+    );
+    let _ = state.view();
+
+    let _ = state.update(Message::AttachmentSaved(
+        att_seq,
+        exe_id.clone(),
+        Err(AttachmentActionError::Other(String::from("Disk full"))),
+    ));
+    assert_eq!(
+        state.message_view.attachment_states.get(&exe_id),
+        Some(&AttachmentActionState::Failed(String::from("Disk full")))
+    );
+    let _ = state.view();
+
+    // 8. Leaving MessageView clears per-attachment state.
     let _ = state.update(Message::AttachmentOpened(
         att_seq,
         pdf_id.clone(),

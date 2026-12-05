@@ -435,5 +435,33 @@ fn extract_attachment_bytes_by_section_covers_nested_multipart_rfc822_and_metada
         extract_attachment_bytes_by_section(raw_nested, "", "nested.pdf", "application/pdf")
             .expect("empty section metadata fallback");
     assert_eq!(fallback_bytes, b"hello pdf!");
+
+    // 4. Metadata fallback skips earlier inline `cid:` part sharing filename + MIME.
+    let raw_cid_collision = concat!(
+        "From: alice@example.com\r\n",
+        "Subject: CID Collision\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+        "\r\n",
+        "--mix\r\n",
+        "Content-Type: image/png; name=\"logo.png\"\r\n",
+        "Content-ID: <logo@example.com>\r\n",
+        "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "SU5MSU5FLUxPR08=\r\n",
+        "--mix\r\n",
+        "Content-Type: image/png; name=\"logo.png\"\r\n",
+        "Content-Disposition: attachment; filename=\"logo.png\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "QVRUQUNIUU1FTlQtTE9HTw==\r\n",
+        "--mix--\r\n"
+    )
+    .as_bytes();
+    let non_inline_bytes =
+        extract_attachment_bytes_by_section(raw_cid_collision, "", "logo.png", "image/png")
+            .expect("fallback must match non-inline attachment, not inline cid");
+    assert_eq!(non_inline_bytes, b"ATTACHQMENT-LOGO");
 }
 

@@ -429,3 +429,20 @@ fn map_attachment_error(err: CoreError) -> AttachmentActionError {
         other => AttachmentActionError::Other(format_user_error(&other)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_attachment_error_preserves_offline_and_formats_other_errors() {
+        assert_eq!(
+            map_attachment_error(CoreError::AttachmentUnavailableOffline),
+            AttachmentActionError::Offline
+        );
+        assert!(matches!(
+            map_attachment_error(CoreError::AttachmentOpenBlocked),
+            AttachmentActionError::Other(msg) if !msg.is_empty()
+        ));
+    }
+}

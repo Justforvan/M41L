@@ -284,12 +284,17 @@ impl AppPaths {
     where
         F: FnOnce(&Path) -> std::io::Result<()>,
     {
+        let parent_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temp_path = parent_dir.join(format!(".m41l-save-{}.part", uuid::Uuid::new_v4()));
+
         let write_outcome = (|| -> std::io::Result<()> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .open(dest)?;
+                .create_new(true)
+                .open(&temp_path)?;
             file.write_all(bytes)?;
             file.flush()?;
             file.sync_all()?;
@@ -297,7 +302,13 @@ impl AppPaths {
         })();
 
         if let Err(err) = write_outcome {
+            let _ = fs::remove_file(&temp_path);
             return Err(CoreError::from_io("save_attachment_to_path", &err));
+        }
+
+        if let Err(err) = fs::rename(&temp_path, dest) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CoreError::from_io("save_attachment_to_path_rename", &err));
         }
 
         if write_motw(dest).is_err() {

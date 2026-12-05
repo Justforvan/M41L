@@ -1027,5 +1027,22 @@ fn save_attachment_to_path_writes_motw_and_succeeds_best_effort_on_ads_error() {
     .expect("save must succeed best-effort when MotW ADS fails");
     assert_eq!(std::fs::read(&dest_fat).expect("read fat"), b"PK-zip");
 
+    // Atomic overwrite replaces existing file and leaves no `.part` temp files behind.
+    AppPaths::save_attachment_to_path(&dest_ntfs, b"MZ-updated-binary")
+        .expect("atomic overwrite ntfs");
+    assert_eq!(
+        std::fs::read(&dest_ntfs).expect("read overwritten"),
+        b"MZ-updated-binary"
+    );
+    let leftover_parts: Vec<_> = std::fs::read_dir(&root)
+        .expect("read root")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(
+        leftover_parts.is_empty(),
+        "no sibling .part temp files should remain after save"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }
