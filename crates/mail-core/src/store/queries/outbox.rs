@@ -267,22 +267,46 @@ impl SqliteStore {
     }
 
     /// Maps an account's still-`sending` rows to `uncertain` after its worker was stopped and
-    /// account removal failed, so the rows stay visible and actionable instead of stranded.
+    /// account removal failed, then deletes `uncertain` rows already proven delivered by a Sent
+    /// copy. Returns the reconciled outbox ids so their blobs can be purged.
     pub(crate) async fn recover_stranded_sending_outbox(
         &self,
         account_id: &AccountId,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<Vec<OutboxId>, CoreError> {
         let acct = account_id.clone();
         let now = Timestamp::now();
         self.write_immediate("recover_stranded_sending_outbox", move |conn| {
-            let changed = conn.execute(
+            conn.execute(
                 "UPDATE outbox_items SET state = 'uncertain', error_code = NULL, \
                         error_class = 'outbox_interrupted_during_send', updated_at = ?1, \
                         updated_at_ms = ?2 \
                  WHERE account_id = ?3 AND state = 'sending'",
                 params![now.to_string(), now.as_millisecond(), acct.as_str()],
             )?;
-            Ok(changed)
+            let mut stmt = conn.prepare(
+                "SELECT o.outbox_id FROM outbox_items o \
+                 WHERE o.account_id = ?1 AND o.state = 'uncertain' AND EXISTS ( \
+                    SELECT 1 FROM messages m \
+                    WHERE m.account_id = o.account_id AND m.standard_folder = 'sent' \
+                      AND m.rfc_message_id = o.rfc_message_id \
+                 )",
+            )?;
+            let raw_ids: Vec<String> = stmt
+                .query_map(params![acct.as_str()], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut deleted = Vec::with_capacity(raw_ids.len());
+            for raw in raw_ids {
+                let outbox_id = OutboxId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let changed = conn.execute(
+                    "DELETE FROM outbox_items WHERE outbox_id = ?1 AND account_id = ?2",
+                    params![outbox_id.as_str(), acct.as_str()],
+                )?;
+                if changed > 0 {
+                    deleted.push(outbox_id);
+                }
+            }
+            Ok(deleted)
         })
         .await
     }
@@ -590,7 +614,7 @@ impl SqliteStore {
                 .query_row(
                     "SELECT message_id FROM messages \
                      WHERE account_id = ?1 AND standard_folder = 'sent' \
-                       AND rfc_message_id = ?2 AND uid IS NOT NULL \
+                        AND rfc_message_id = ?2 \
                      ORDER BY message_id ASC LIMIT 1",
                     params![done.account_id.as_str(), done.rfc_message_id.as_str()],
                     |row| row.get(0),

@@ -77,6 +77,7 @@ pub(super) fn send_pill<'a>(
     enabled: bool,
     sending: bool,
     focused: bool,
+    disabled_reason: Option<&'static str>,
     on_press: Message,
 ) -> Element<'a, Message> {
     let label = if sending { "Sending" } else { "Send" };
@@ -111,9 +112,13 @@ pub(super) fn send_pill<'a>(
         } else {
             send_pill_style(status)
         };
-        if enabled && focused {
+        if focused {
             style.border = Border {
-                color: tokens::INK_PRIMARY,
+                color: if enabled {
+                    tokens::INK_PRIMARY
+                } else {
+                    tokens::INK_MUTED
+                },
                 width: tokens::FOCUS_RING_WIDTH,
                 radius: tokens::RADIUS_FULL.into(),
             };
@@ -123,7 +128,13 @@ pub(super) fn send_pill<'a>(
     if enabled {
         btn.on_press(on_press).into()
     } else {
-        btn.on_press_maybe(None).into()
+        let disabled: Element<'a, Message> = btn.on_press_maybe(None).into();
+        match disabled_reason {
+            Some(reason) => tooltip(disabled, tooltip_label(reason), tooltip::Position::Top)
+                .style(|_theme| icon_tooltip_style())
+                .into(),
+            None => disabled,
+        }
     }
 }
 
@@ -262,6 +273,7 @@ pub(super) fn view_info_banner_with_action<'a>(
 /// SMTP code/class tooltip, and icon-only Retry/Edit/Discard actions.
 pub(super) fn view_outbox_banner<'a>(
     item: &'a OutboxItem,
+    retryable: bool,
     retry_focused: bool,
     button_size: f32,
 ) -> Element<'a, Message> {
@@ -275,11 +287,16 @@ pub(super) fn view_outbox_banner<'a>(
     } else {
         format!("{label}: {subject}")
     };
-    let detail = match (item.error_code, item.error_class.as_deref()) {
-        (Some(code), Some(class)) => format!("{code} · {class}"),
-        (None, Some(class)) => class.to_owned(),
-        (Some(code), None) => code.to_string(),
-        (None, None) => String::new(),
+    let locally_failed = item.error_class.as_deref() == Some("local_persist_failed");
+    let detail = if locally_failed {
+        String::from("Delivered, but not saved locally. Use Edit or Discard.")
+    } else {
+        match (item.error_code, item.error_class.as_deref()) {
+            (Some(code), Some(class)) => format!("{code} · {class}"),
+            (None, Some(class)) => class.to_owned(),
+            (Some(code), None) => code.to_string(),
+            (None, None) => String::new(),
+        }
     };
 
     let label_el: Element<'a, Message> = text(label_text)
@@ -341,17 +358,20 @@ pub(super) fn view_outbox_banner<'a>(
         tooltip::Position::Top,
     );
 
+    let mut actions = row![
+        icons::icon(icons::IconKind::Alert, icons::ICON_SIZE, fg),
+        label_el,
+    ];
+    if retryable {
+        actions = actions.push(retry);
+    }
+    actions = actions.push(edit).push(discard);
+
     container(
-        row![
-            icons::icon(icons::IconKind::Alert, icons::ICON_SIZE, fg),
-            label_el,
-            retry,
-            edit,
-            discard,
-        ]
-        .spacing(tokens::SPACE_2)
-        .align_y(Alignment::Center)
-        .width(Fill),
+        actions
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center)
+            .width(Fill),
     )
     .width(Fill)
     .padding(Padding {

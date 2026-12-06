@@ -10,7 +10,7 @@ use mail_core::domain::{
 use super::html_view::{
     view_html_paper_frame, view_load_remote_images_button, view_selectable_plain_body,
 };
-use super::{MessageBodyFetchStatus, MessageHtmlState, QuickReplyFocus};
+use super::{MessageBodyFetchStatus, MessageHtmlState, QuickReplyFocus, has_received_source};
 use crate::app::composer::ComposerSaveStatus;
 use crate::app::mailbox_list::{
     RowTriageControl, format_row_timestamp, triage_controls_for_folder,
@@ -102,6 +102,11 @@ impl AppState {
             .detail
             .as_ref()
             .is_some_and(|detail| !detail.messages.is_empty());
+        let has_reply_source = self
+            .message_view
+            .detail
+            .as_ref()
+            .is_some_and(has_received_source);
 
         let mut actions = row![].spacing(tokens::SPACE_1).align_y(Alignment::Center);
         actions = actions.push(tooltip_icon_button(
@@ -110,7 +115,7 @@ impl AppState {
             button_size,
             "Reply",
             IconButtonStyle::Normal { active: false },
-            (interactions_enabled && has_messages).then_some(Message::ReplyFromMessageView),
+            (interactions_enabled && has_reply_source).then_some(Message::ReplyFromMessageView),
             tooltip::Position::Bottom,
         ));
         actions = actions.push(tooltip_icon_button(
@@ -119,7 +124,7 @@ impl AppState {
             button_size,
             "Reply All",
             IconButtonStyle::Normal { active: false },
-            (interactions_enabled && has_messages).then_some(Message::ReplyAllFromMessageView),
+            (interactions_enabled && has_reply_source).then_some(Message::ReplyAllFromMessageView),
             tooltip::Position::Bottom,
         ));
         actions = actions.push(tooltip_icon_button(
@@ -557,13 +562,30 @@ impl AppState {
                 space().into()
             };
 
+        let send_enabled = enabled
+            && draft.is_some()
+            && quick.pending_leave.is_none()
+            && quick.save_status != ComposerSaveStatus::Saving;
+        let disabled_reason = if send_enabled {
+            None
+        } else if quick.sending {
+            Some("Sending")
+        } else if quick.preparing {
+            Some("Preparing reply")
+        } else if quick.save_status == ComposerSaveStatus::Saving {
+            Some("Saving reply")
+        } else if quick.pending_leave.is_some() {
+            Some("Leaving")
+        } else if draft.is_none() {
+            Some("Open a thread first")
+        } else {
+            None
+        };
         let send = send_pill(
-            enabled
-                && draft.is_some()
-                && quick.pending_leave.is_none()
-                && quick.save_status != ComposerSaveStatus::Saving,
+            send_enabled,
             quick.sending,
             focus == Some(QuickReplyFocus::Send),
+            disabled_reason,
             Message::QuickReplySend,
         );
 

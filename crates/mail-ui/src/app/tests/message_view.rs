@@ -23,7 +23,7 @@ use mail_core::storage_paths::AppPaths;
 use super::composer::state_with_account;
 use super::{boot_test_core, drive_all_tasks, drive_output, dummy_account};
 use crate::app::message_view::{
-    BodyFetchError, MessageBodyFetchStatus, QuickReplyFocus, QuickReplyOrigin,
+    BodyFetchError, MessageBodyFetchStatus, QuickReplyFocus, QuickReplyLeave, QuickReplyOrigin,
     map_quick_reply_key_event,
 };
 use crate::app::modal::ConfirmationAction;
@@ -2258,9 +2258,9 @@ async fn unedited_close_and_early_leave_leave_no_quick_reply_row() {
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 
-    // Closing while the create is still preparing must not leave a row.
-    let (root, paths, _core, mut state) =
-        state_with_account("ui-quick-reply-close-preparing").await;
+    // A create that lands after close is swept when its completion is handled.
+    let (root, paths, core, mut state) =
+        state_with_account("ui-quick-reply-close-late-create").await;
     let account_id = state.active_account().expect("account").account_id.clone();
     let thread_id = ThreadId::new_v7();
     let message_id = MessageId::new_v7();
@@ -2270,27 +2270,44 @@ async fn unedited_close_and_early_leave_leave_no_quick_reply_row() {
         &thread_id,
         &message_id,
         "inbox",
-        "Close preparing",
+        "Close late create",
         "alice@example.com",
         false,
     );
-    let task = state.update(Message::OpenThread {
-        account_id: account_id.clone(),
-        thread_id: thread_id.clone(),
-    });
-    let detail = drive_output(task).await;
-    let create_task = state.update(detail);
-    assert!(create_task.units() > 0);
-    let close_task = state.update(Message::CloseRequested(window::Id::unique()));
-    let out = drive_output(close_task).await;
-    assert!(matches!(out, Message::ShutdownCompleted(_, Ok(_))));
-    let created = drive_output(create_task).await;
-    let _ = state.update(created);
+    let minted = DraftId::new_v7();
+    let draft = core
+        .get_or_create_quick_reply_draft(minted.clone(), thread_id.clone())
+        .await
+        .expect("quick reply");
+    assert_eq!(draft.draft_id, minted);
+    let blob_dir = paths.draft_blob_dir(&draft.account_id, &draft.draft_id);
+    std::fs::create_dir_all(&blob_dir).expect("draft blob dir");
+    std::fs::write(blob_dir.join("stale.bin"), b"stale").expect("draft blob");
+    assert_eq!(count_drafts(&paths), 1);
+
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id);
+    state.message_view.thread_id = Some(thread_id);
+    state.shutting_down = true;
+    let seq = state.message_view.quick_reply.seq;
+    let sweep = state.update(Message::QuickReplyDraftCreated(
+        seq,
+        minted.clone(),
+        Ok(draft),
+    ));
+    assert!(sweep.units() > 0, "the late create must dispatch the sweep");
+    let _ = drive_all_tasks(sweep).await;
     assert_eq!(
         count_drafts(&paths),
         0,
-        "closing before the create lands must leave no row"
+        "a create that lands after close must leave no row"
     );
+    assert!(
+        !blob_dir.exists(),
+        "the stale draft blob directory must be gone"
+    );
+
+    core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2744,6 +2761,213 @@ async fn quick_reply_send_success_clears_the_dock_and_reloads() {
     assert!(state.message_view.quick_reply.draft.is_none());
     assert!(state.message_view.quick_reply.draft_id().is_none());
     assert!(state.error_banner.is_none());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn reply_requires_a_received_source() {
+    let (root, _paths, core, mut state) = state_with_account("ui-reply-source").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id.clone());
+    state.message_view.thread_id = Some(thread_id.clone());
+
+    let sent_id = MessageId::new_v7();
+    let mut detail = sample_detail(
+        &account_id,
+        &thread_id,
+        &sent_id,
+        MessageBodyState::Cached,
+        false,
+    );
+    detail.messages[0].standard_folder = StandardFolder::Sent;
+    state.message_view.detail = Some(detail);
+    drop(state.view());
+
+    let task = state.update(Message::ReplyFromMessageView);
+    assert_eq!(task.units(), 0, "a Sent-only thread cannot open a reply");
+    assert!(state.composer.is_none());
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert_eq!(
+        state.error_banner.as_deref(),
+        Some("No message to reply to")
+    );
+
+    let task = state.update(Message::ReplyAllFromMessageView);
+    assert_eq!(task.units(), 0);
+    assert!(state.composer.is_none());
+
+    let trash_id = MessageId::new_v7();
+    let mut detail = sample_detail(
+        &account_id,
+        &thread_id,
+        &trash_id,
+        MessageBodyState::Cached,
+        false,
+    );
+    detail.messages[0].standard_folder = StandardFolder::Trash;
+    let mut junk = detail.messages[0].clone();
+    junk.message_id = MessageId::new_v7();
+    junk.standard_folder = StandardFolder::Junk;
+    detail.messages.push(junk);
+    state.message_view.detail = Some(detail);
+    drop(state.view());
+
+    let task = state.update(Message::ReplyFromMessageView);
+    assert_eq!(
+        task.units(),
+        0,
+        "Trash and Junk are not replyable sources"
+    );
+    assert!(state.composer.is_none());
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn stale_quick_reply_send_completion_clears_without_reload() {
+    let (root, paths, core, mut state) =
+        state_with_account("ui-quick-reply-sent-stale").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Stale send",
+        "alice@example.com",
+        false,
+    );
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    let quick_id = state
+        .message_view
+        .quick_reply
+        .draft
+        .as_ref()
+        .expect("quick reply")
+        .draft_id
+        .clone();
+
+    state.message_view.quick_reply.sending = true;
+    state.surface = ActiveSurface::MailboxList;
+    let failed = state.update(Message::QuickReplySent(
+        quick_id.clone(),
+        Err(String::from("send failed")),
+    ));
+    assert_eq!(failed.units(), 0);
+    assert!(!state.message_view.quick_reply.sending);
+    assert_eq!(state.error_banner.as_deref(), Some("send failed"));
+    assert!(state.message_view.quick_reply.draft.is_some());
+
+    state.message_view.quick_reply.sending = true;
+    let sent = state.update(Message::QuickReplySent(quick_id, Ok(())));
+    assert_eq!(sent.units(), 0, "a stale completion must not reload");
+    assert!(!state.message_view.quick_reply.sending);
+    assert!(state.message_view.quick_reply.draft.is_none());
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn quick_reply_expand_completion_does_not_replace_active_composer() {
+    let (root, paths, core, mut state) =
+        state_with_account("ui-quick-reply-expand-composer").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Expand beside composer",
+        "alice@example.com",
+        false,
+    );
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    let quick_id = state
+        .message_view
+        .quick_reply
+        .draft
+        .as_ref()
+        .expect("quick reply")
+        .draft_id
+        .clone();
+    let quick_draft = state
+        .message_view
+        .quick_reply
+        .draft
+        .clone()
+        .expect("quick reply");
+
+    let created = drive_output(state.update(Message::ComposeRequested)).await;
+    let _ = state.update(created);
+    let composer_id = state.composer.as_ref().expect("composer").draft_id.clone();
+    assert_eq!(state.surface, ActiveSurface::Composer);
+
+    let task = state.update(Message::QuickReplyExpanded(quick_id, Ok(quick_draft)));
+    assert!(task.units() > 0, "the stale expand reloads the mailbox");
+    assert_eq!(state.surface, ActiveSurface::Composer);
+    assert_eq!(
+        state.composer.as_ref().expect("composer").draft_id,
+        composer_id
+    );
+    assert!(state.message_view.quick_reply.draft.is_none());
+    assert_eq!(
+        count_drafts(&paths),
+        2,
+        "the promoted draft stays in Drafts"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn stale_quick_reply_discard_completion_skips_the_leave() {
+    let (root, paths, core, mut state) =
+        state_with_account("ui-quick-reply-discard-stale").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let message_id = MessageId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &message_id,
+        "inbox",
+        "Stale discard",
+        "alice@example.com",
+        false,
+    );
+    open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    let quick_id = state
+        .message_view
+        .quick_reply
+        .draft
+        .as_ref()
+        .expect("quick reply")
+        .draft_id
+        .clone();
+    state.message_view.quick_reply.pending_leave = Some(QuickReplyLeave::Back);
+    state.surface = ActiveSurface::MailboxList;
+
+    let task = state.update(Message::QuickReplyDiscarded(quick_id, Ok(())));
+    assert_eq!(task.units(), 0, "a stale discard must not run the leave");
+    assert!(state.message_view.quick_reply.pending_leave.is_none());
+    assert!(state.message_view.quick_reply.draft.is_none());
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

@@ -2637,6 +2637,7 @@ dependencies = [
  "mail-parser",
  "mail-render",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-platform-verifier",

@@ -11,7 +11,8 @@ use crate::credentials::{
     CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
 };
 use crate::domain::{
-    AccountId, AccountPreferenceUpdate, ProviderKind, TlsMode, UpdateAccountConnectionRequest,
+    AccountId, AccountPreferenceUpdate, DraftId, DraftPrefill, OutboxId, ProviderKind,
+    SaveDraftRequest, TlsMode, UpdateAccountConnectionRequest,
 };
 use crate::error::{CoreError, StorageErrorKind};
 use crate::net::BoxFuture;
@@ -468,6 +469,54 @@ async fn confirm_remove_account_fences_all_account_commands_during_step_1() {
     req_b.from_email = String::from("sibling@m41domain.example");
     let acct_b = core.add_account(req_b).await.expect("add B");
 
+    let draft_id = DraftId::new_v7();
+    core.create_draft(
+        draft_id.clone(),
+        Some(acct_a.account_id.clone()),
+        DraftPrefill::Compose,
+    )
+    .await
+    .expect("seed fenced draft");
+    let draft_request = |draft_id: DraftId| SaveDraftRequest {
+        draft_id,
+        account_id: acct_a.account_id.clone(),
+        sender_identity_id: None,
+        to_addrs: vec![String::from("fenced@example.test")],
+        cc_addrs: Vec::new(),
+        bcc_addrs: Vec::new(),
+        subject: String::from("Fenced draft"),
+        body_text: String::from("Fenced body"),
+    };
+    core.save_draft(draft_request(draft_id.clone()))
+        .await
+        .expect("seed fenced draft body");
+
+    let outbox_id = OutboxId::new_v7();
+    {
+        let acct = acct_a.account_id.as_str().to_owned();
+        let oid = outbox_id.as_str().to_owned();
+        let guard = core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("seed_fenced_outbox", move |conn| {
+                conn.execute(
+                    "INSERT INTO outbox_items ( \
+                        outbox_id, account_id, from_display_name, from_email, \
+                        rfc_message_id, subject, state, eml_blob_path, \
+                        created_at, created_at_ms, updated_at, updated_at_ms \
+                     ) VALUES (?1, ?2, 'Me', 'alice@icloud.com', \
+                        'fenced@example.test', 'Fenced outbox', 'failed', \
+                        'outbox_blobs/missing/sent.eml', \
+                        '2026-12-01T00:00:00Z', 1000, '2026-12-01T00:00:00Z', 1000)",
+                    rusqlite::params![oid, acct],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed fenced outbox row");
+    }
+
     let core_bg = Arc::clone(&core);
     let acct_a_id = acct_a.account_id.clone();
     let remove_task = tokio::spawn(async move { core_bg.confirm_remove_account(&acct_a_id).await });
@@ -535,6 +584,49 @@ async fn confirm_remove_account_fences_all_account_commands_during_step_1() {
         .await
         .unwrap_err(),
         CoreError::Validation("Account removal in progress")
+    );
+    let counts_before = fenced_draft_and_outbox_counts(
+        core.paths().db_path().as_path(),
+        &acct_a.account_id,
+    );
+    assert_eq!(
+        core.send_draft(draft_request(draft_id.clone()))
+            .await
+            .unwrap_err(),
+        CoreError::Validation("Account removal in progress")
+    );
+    assert_eq!(
+        core.create_draft(
+            DraftId::new_v7(),
+            Some(acct_a.account_id.clone()),
+            DraftPrefill::Compose,
+        )
+        .await
+        .unwrap_err(),
+        CoreError::Validation("Account removal in progress")
+    );
+    assert_eq!(
+        core.save_draft(draft_request(draft_id.clone()))
+            .await
+            .unwrap_err(),
+        CoreError::Validation("Account removal in progress")
+    );
+    assert_eq!(
+        core.retry_outbox_item(&outbox_id).await.unwrap_err(),
+        CoreError::Validation("Account removal in progress")
+    );
+    assert_eq!(
+        core.discard_outbox_item(&outbox_id).await.unwrap_err(),
+        CoreError::Validation("Account removal in progress")
+    );
+    assert_eq!(
+        core.edit_outbox_item(&outbox_id).await.unwrap_err(),
+        CoreError::Validation("Account removal in progress")
+    );
+    assert_eq!(
+        fenced_draft_and_outbox_counts(core.paths().db_path().as_path(), &acct_a.account_id),
+        counts_before,
+        "fenced draft and outbox commands must not mutate state"
     );
 
     // Unfenced sibling account remains inspectable while A is fenced.
@@ -742,4 +834,26 @@ async fn confirm_remove_account_logs_junction_rejection_without_losing_account_r
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir(&junc_blobs);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn fenced_draft_and_outbox_counts(
+    db_path: &std::path::Path,
+    account_id: &AccountId,
+) -> (i64, i64) {
+    let conn = SyncConnection::open(db_path).expect("open counts db");
+    let drafts = conn
+        .query_row(
+            "SELECT COUNT(*) FROM local_drafts WHERE account_id = ?1",
+            rusqlite::params![account_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("count drafts");
+    let outbox = conn
+        .query_row(
+            "SELECT COUNT(*) FROM outbox_items WHERE account_id = ?1",
+            rusqlite::params![account_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("count outbox");
+    (drafts, outbox)
 }

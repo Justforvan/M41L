@@ -226,3 +226,71 @@ async fn edit_completion_opens_the_fresh_draft_in_the_composer() {
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn edit_completion_with_an_active_composer_keeps_the_current_composer() {
+    let (root, _paths, _creds, core) =
+        boot_test_core("outbox-edit-active-composer", Ok(()), Ok(())).await;
+    let account = dummy_account();
+    let mut snapshot = core.snapshot().await.expect("snap");
+    snapshot.accounts = vec![account.clone()];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+
+    let _ = state.update(Message::ComposeRequested);
+    let composer_id = state.composer.as_ref().expect("composer").draft_id.clone();
+    assert_eq!(state.surface, ActiveSurface::Composer);
+
+    let recovered = local_draft(&account.account_id);
+    let task = state.update(Message::EditOutboxCompleted(
+        OutboxId::new_v7(),
+        Ok(recovered.clone()),
+    ));
+    assert!(task.units() > 0, "the snapshot reload still runs");
+    assert_eq!(state.surface, ActiveSurface::Composer);
+    assert_eq!(
+        state.composer.as_ref().expect("composer").draft_id,
+        composer_id,
+        "the active composer must not be replaced"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn local_persist_failed_item_offers_edit_or_discard_not_retry() {
+    let (root, _paths, _creds, core) =
+        boot_test_core("outbox-local-persist", Ok(()), Ok(())).await;
+    let account = dummy_account();
+    let mut snapshot = core.snapshot().await.expect("snap");
+    snapshot.accounts = vec![account.clone()];
+    let mut locally_failed = outbox_item(&account.account_id, OutboxState::Uncertain);
+    locally_failed.error_code = None;
+    locally_failed.error_class = Some(String::from("local_persist_failed"));
+    let outbox_id = locally_failed.outbox_id.clone();
+    snapshot.outbox_items = vec![locally_failed.clone()];
+
+    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+    assert!(!AppState::outbox_retry_allowed(&locally_failed));
+    assert!(AppState::outbox_retry_allowed(&outbox_item(
+        &account.account_id,
+        OutboxState::Uncertain
+    )));
+
+    let task = state.update(Message::RetryOutboxRequested(outbox_id.clone()));
+    assert_eq!(task.units(), 0);
+    assert!(state.modal.is_none());
+    assert_eq!(
+        state.error_banner.as_deref(),
+        Some("Delivered, but not saved locally. Use Edit or Discard.")
+    );
+    assert_eq!(
+        state.oldest_unsent_outbox().map(|item| &item.outbox_id),
+        Some(&outbox_id),
+        "the item stays visible for Edit or Discard"
+    );
+    drop(state.view());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

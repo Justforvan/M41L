@@ -17,6 +17,12 @@ impl AppState {
             .find(|item| matches!(item.state, OutboxState::Failed | OutboxState::Uncertain))
     }
 
+    /// A locally failed persist must not resend over SMTP; it is repaired by Edit or Discard.
+    pub(in crate::app) fn outbox_retry_allowed(item: &OutboxItem) -> bool {
+        !(item.state == OutboxState::Uncertain
+            && item.error_class.as_deref() == Some("local_persist_failed"))
+    }
+
     pub(super) fn outbox_retry_focused(&self, outbox_id: &OutboxId) -> bool {
         matches!(
             &self.restored_focus,
@@ -26,6 +32,18 @@ impl AppState {
 
     pub(super) fn handle_retry_outbox_requested(&mut self, outbox_id: OutboxId) -> Task<Message> {
         if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        let blocked = self
+            .snapshot
+            .outbox_items
+            .iter()
+            .find(|item| item.outbox_id == outbox_id)
+            .is_some_and(|item| !Self::outbox_retry_allowed(item));
+        if blocked {
+            self.error_banner = Some(String::from(
+                "Delivered, but not saved locally. Use Edit or Discard.",
+            ));
             return Task::none();
         }
         let mut was_failed = false;
@@ -130,6 +148,9 @@ impl AppState {
                     return Task::none();
                 }
                 let reload = self.reload_snapshot_task();
+                if self.surface != ActiveSurface::MailboxList || self.composer.is_some() {
+                    return reload;
+                }
                 let open = self.open_draft_with_return(
                     draft.account_id.clone(),
                     draft.draft_id.clone(),

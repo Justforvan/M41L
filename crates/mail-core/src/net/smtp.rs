@@ -30,6 +30,7 @@ struct PooledTransport {
     port: u16,
     tls_mode: TlsMode,
     username: String,
+    password_fingerprint: String,
     transport: AsyncSmtpTransport<Tokio1Executor>,
 }
 
@@ -39,7 +40,17 @@ impl PooledTransport {
             && self.port == request.port
             && self.tls_mode == request.tls_mode
             && self.username == request.username
+            && self.password_fingerprint == password_fingerprint(request.password.expose_secret())
     }
+}
+
+/// SHA-256 hex over the password so the pool can detect credential edits without storing plaintext.
+fn password_fingerprint(password: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, password.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Live SMTP verifier and per-account pooled delivery backend (`ring` + `rustls-platform-verifier`).
@@ -213,6 +224,7 @@ impl LettreSmtpBackend {
                 port: request.port,
                 tls_mode: request.tls_mode,
                 username: request.username.clone(),
+                password_fingerprint: password_fingerprint(request.password.expose_secret()),
                 transport: transport.clone(),
             },
         );
@@ -509,5 +521,19 @@ fn map_lettre_error(
         host,
         port,
         reason: "smtp_connection_failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::password_fingerprint;
+
+    #[test]
+    fn password_fingerprint_matches_equal_secrets_and_never_exposes_the_plaintext() {
+        let first = password_fingerprint("smtp-secret");
+        assert_eq!(first, password_fingerprint("smtp-secret"));
+        assert_ne!(first, password_fingerprint("other-secret"));
+        assert_ne!(first, "smtp-secret");
+        assert_eq!(first.len(), 64);
     }
 }

@@ -123,6 +123,24 @@ impl SmtpBackend for GatedSmtp {
     }
 }
 
+struct PendingSmtp {
+    entered: Arc<Notify>,
+}
+
+impl SmtpBackend for PendingSmtp {
+    fn verify_connection<'a>(
+        &'a self,
+        _params: &'a ConnectionParams,
+    ) -> BoxFuture<'a, Result<(), crate::error::CoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_raw<'a>(&'a self, _request: SmtpSendRequest) -> BoxFuture<'a, Result<(), SmtpFailure>> {
+        self.entered.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
 struct Ctx {
     root: PathBuf,
     paths: AppPaths,
@@ -279,6 +297,16 @@ impl Ctx {
     }
 
     async fn seed_sent_copy(&self, rfc_message_id: &str) {
+        self.seed_sent_copy_with_coords(rfc_message_id, Some(9), Some(1))
+            .await;
+    }
+
+    async fn seed_sent_copy_with_coords(
+        &self,
+        rfc_message_id: &str,
+        uidvalidity: Option<u32>,
+        uid: Option<u32>,
+    ) {
         let acct = self.account_id.clone();
         let rfc = rfc_message_id.to_owned();
         let guard = self.core.store.lock().await;
@@ -308,7 +336,7 @@ impl Ctx {
                         body_state, bodystructure_json, created_at_ms, updated_at_ms \
                      ) VALUES ( \
                         ?1, ?2, ?3, 'sent', \
-                        'Sent', 9, 1, \
+                        'Sent', ?5, ?6, \
                         ?4, NULL, '[]', \
                         'Me', 'me@example.com', '[\"to@example.test\"]', '[]', \
                         NULL, NULL, 'Outbox subject', '', \
@@ -316,7 +344,14 @@ impl Ctx {
                         0, 0, 0, \
                         'Cached', NULL, 1000, 1000 \
                      )",
-                    rusqlite::params![message_id.as_str(), acct.as_str(), thread_id.as_str(), rfc],
+                    rusqlite::params![
+                        message_id.as_str(),
+                        acct.as_str(),
+                        thread_id.as_str(),
+                        rfc,
+                        uidvalidity,
+                        uid,
+                    ],
                 )?;
                 Ok(())
             })
@@ -2212,6 +2247,445 @@ async fn edit_outbox_item_missing_blobs_keeps_the_outbox_row() {
         crate::error::CoreError::Validation("Outbox content unavailable")
     ));
     assert!(ctx.stored_item(&item.outbox_id).await.is_some());
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn local_persist_failed_uncertain_item_requires_edit_or_discard() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("retry-local-persist", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    assert_eq!(
+        ctx.wait_terminal(&item.outbox_id).await,
+        Some(item.outbox_id.clone())
+    );
+    ctx.force_state(&item.outbox_id, "uncertain", Some("local_persist_failed"))
+        .await;
+
+    let err = ctx
+        .core
+        .retry_outbox_item(&item.outbox_id)
+        .await
+        .expect_err("local persist failure cannot be retried over SMTP");
+    assert_eq!(
+        err,
+        crate::error::CoreError::Validation("Outbox item needs Edit or Discard")
+    );
+    assert_eq!(smtp.calls().len(), 1, "retry must not reach SMTP");
+    let stored = ctx.stored_item(&item.outbox_id).await.expect("outbox row");
+    assert_eq!(stored.state, OutboxState::Uncertain);
+    assert_eq!(
+        stored.error_class.as_deref(),
+        Some("local_persist_failed")
+    );
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn smtp_envelope_dedupes_the_same_address_across_to_cc_and_bcc() {
+    let smtp = Arc::new(RecordingSmtp::ok());
+    let ctx = boot("envelope-dedupe", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx
+        .seed_draft(
+            &["Dup@Example.test"],
+            &["dup@example.test"],
+            &["DUP@EXAMPLE.TEST"],
+        )
+        .await;
+
+    let item = ctx
+        .core
+        .send_draft(SaveDraftRequest {
+            draft_id: draft_id.clone(),
+            account_id: ctx.account_id.clone(),
+            sender_identity_id: None,
+            to_addrs: vec![String::from("Dup@Example.test")],
+            cc_addrs: vec![String::from("dup@example.test")],
+            bcc_addrs: vec![String::from("DUP@EXAMPLE.TEST")],
+            subject: String::from("Outbox subject"),
+            body_text: String::from("Hello outbox"),
+        })
+        .await
+        .expect("send");
+    ctx.wait_terminal(&item.outbox_id).await;
+
+    let calls = smtp.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]
+            .recipients
+            .iter()
+            .map(|address| address.to_ascii_lowercase())
+            .collect::<Vec<_>>(),
+        vec![String::from("dup@example.test")],
+        "the envelope carries the duplicate address once"
+    );
+    assert_eq!(calls[0].recipients.len(), 1);
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn resume_recovery_reconciles_sent_copies_and_returns_deleted_ids() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("resume-reconcile", ProviderKind::Custom, Arc::clone(&smtp)).await;
+
+    let delivered_draft = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let delivered = ctx
+        .core
+        .send_draft(ctx.send_request(delivered_draft))
+        .await
+        .expect("send delivered");
+    ctx.wait_terminal(&delivered.outbox_id).await;
+    ctx.force_state(&delivered.outbox_id, "sending", None).await;
+    ctx.seed_sent_copy_with_coords(&delivered.rfc_message_id, Some(9), Some(1))
+        .await;
+
+    let stranded_draft = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let stranded = ctx
+        .core
+        .send_draft(ctx.send_request(stranded_draft))
+        .await
+        .expect("send stranded");
+    ctx.wait_terminal(&stranded.outbox_id).await;
+    ctx.force_state(&stranded.outbox_id, "sending", None).await;
+
+    let deleted = {
+        let guard = ctx.core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .recover_stranded_sending_outbox(&ctx.account_id)
+            .await
+            .expect("recover stranded rows")
+    };
+    assert_eq!(deleted, vec![delivered.outbox_id.clone()]);
+    assert!(ctx.stored_item(&delivered.outbox_id).await.is_none());
+    let recovered = ctx.stored_item(&stranded.outbox_id).await.expect("stranded row");
+    assert_eq!(recovered.state, OutboxState::Uncertain);
+    assert_eq!(
+        recovered.error_class.as_deref(),
+        Some("outbox_interrupted_during_send")
+    );
+
+    let resumed_draft = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let resumed = ctx
+        .core
+        .send_draft(ctx.send_request(resumed_draft))
+        .await
+        .expect("send resumed");
+    ctx.wait_terminal(&resumed.outbox_id).await;
+    ctx.force_state(&resumed.outbox_id, "sending", None).await;
+    ctx.seed_sent_copy_with_coords(&resumed.rfc_message_id, Some(9), Some(2))
+        .await;
+    let mut refresh = ctx.core.subscribe_refresh();
+
+    ctx.core
+        .outbox_supervisor
+        .resume_account(&ctx.account_id)
+        .await;
+    assert!(ctx.stored_item(&resumed.outbox_id).await.is_none());
+    Ctx::wait_dir_gone(ctx.outbox_dir(&resumed.outbox_id)).await;
+    let mut saw_snapshot = false;
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_millis(100), refresh.recv()).await {
+            Ok(Ok(RefreshSignal::SnapshotChanged)) => {
+                saw_snapshot = true;
+                break;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(
+        saw_snapshot,
+        "resume recovery must refresh the outbox banner"
+    );
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn shutdown_aborts_a_worker_blocked_in_smtp() {
+    let smtp = Arc::new(PendingSmtp {
+        entered: Arc::new(Notify::new()),
+    });
+    let ctx = boot_with_smtp(
+        "shutdown-blocked",
+        ProviderKind::Custom,
+        Arc::clone(&smtp) as Arc<dyn SmtpBackend>,
+    )
+    .await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    ctx.core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send draft");
+    tokio::time::timeout(Duration::from_secs(5), smtp.entered.notified())
+        .await
+        .expect("send_raw must be entered");
+
+    tokio::time::timeout(Duration::from_secs(8), ctx.core.shutdown())
+        .await
+        .expect("shutdown must not hang on a blocked SMTP send")
+        .expect("shutdown succeeds");
+
+    let _ = std::fs::remove_dir_all(&ctx.root);
+}
+
+#[tokio::test]
+async fn sync_sent_copy_without_uid_still_prevents_local_duplicate() {
+    let smtp = Arc::new(GatedSmtp::new());
+    let ctx = boot_with_smtp(
+        "sent-race-uid-null",
+        ProviderKind::Custom,
+        Arc::clone(&smtp) as Arc<dyn SmtpBackend>,
+    )
+    .await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send draft");
+    smtp.entered.notified().await;
+    ctx.seed_sent_copy_with_coords(&item.rfc_message_id, None, None)
+        .await;
+
+    smtp.release.notify_one();
+    assert!(
+        ctx.wait_terminal(&item.outbox_id).await.is_none(),
+        "uid-less Sent copy is adopted instead of duplicated"
+    );
+
+    let acct = ctx.account_id.as_str().to_owned();
+    let rfc = item.rfc_message_id.clone();
+    let (sent_count, append_count): (i64, i64) = ctx
+        .core
+        .read_pool
+        .read("sent_race_uid_null_counts", move |conn| {
+            let sent = conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND rfc_message_id = ?2",
+                rusqlite::params![acct, rfc],
+                |row| row.get(0),
+            )?;
+            let appends = conn.query_row(
+                "SELECT COUNT(*) FROM pending_ops WHERE account_id = ?1 AND op_type = 'append_to_sent'",
+                rusqlite::params![acct],
+                |row| row.get(0),
+            )?;
+            Ok((sent, appends))
+        })
+        .await
+        .expect("count sent and appends");
+    assert_eq!(sent_count, 1);
+    assert_eq!(append_count, 0);
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn edit_to_draft_preserves_reply_headers_and_resent_sent_stays_in_thread() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("edit-reply", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let (thread_id, source_message_id) = ctx.seed_received_thread().await;
+    let reply = ctx
+        .core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(ctx.account_id.clone()),
+            DraftPrefill::Reply {
+                thread_id: thread_id.clone(),
+                source_message_id: Some(source_message_id),
+            },
+        )
+        .await
+        .expect("reply draft");
+    let item = ctx
+        .core
+        .send_draft(SaveDraftRequest {
+            draft_id: reply.draft_id.clone(),
+            account_id: ctx.account_id.clone(),
+            sender_identity_id: None,
+            to_addrs: reply.to_addrs.clone(),
+            cc_addrs: reply.cc_addrs.clone(),
+            bcc_addrs: reply.bcc_addrs.clone(),
+            subject: reply.subject.clone(),
+            body_text: String::from("Reply body"),
+        })
+        .await
+        .expect("send reply");
+    assert_eq!(
+        ctx.wait_terminal(&item.outbox_id).await,
+        Some(item.outbox_id.clone())
+    );
+
+    let edit = ctx
+        .core
+        .edit_outbox_item(&item.outbox_id)
+        .await
+        .expect("edit reply to draft");
+    assert_eq!(edit.thread_id, Some(thread_id.clone()));
+    assert_eq!(edit.in_reply_to.as_deref(), Some("source@example.test"));
+    let references = edit.references_header.as_deref().expect("references header");
+    assert!(
+        references.split_whitespace().any(|id| id == "root@example.test"),
+        "{references}"
+    );
+    assert!(
+        references
+            .split_whitespace()
+            .any(|id| id == "source@example.test"),
+        "{references}"
+    );
+
+    *smtp.failure.lock().expect("lock") = None;
+    let resent = ctx
+        .core
+        .send_draft(SaveDraftRequest {
+            draft_id: edit.draft_id.clone(),
+            account_id: ctx.account_id.clone(),
+            sender_identity_id: edit.sender_identity_id.clone(),
+            to_addrs: edit.to_addrs.clone(),
+            cc_addrs: edit.cc_addrs.clone(),
+            bcc_addrs: edit.bcc_addrs.clone(),
+            subject: edit.subject.clone(),
+            body_text: edit.body_text.clone(),
+        })
+        .await
+        .expect("resend edited draft");
+    assert!(ctx.wait_terminal(&resent.outbox_id).await.is_none());
+
+    let calls = smtp.calls();
+    assert_eq!(calls.len(), 2);
+    let eml = String::from_utf8_lossy(&calls[1].eml).to_ascii_lowercase();
+    assert!(
+        eml.contains("in-reply-to: <source@example.test>"),
+        "{eml}"
+    );
+    assert!(
+        eml.contains("references: <root@example.test> <source@example.test>"),
+        "{eml}"
+    );
+
+    let acct = ctx.account_id.as_str().to_owned();
+    let rfc = resent.rfc_message_id.clone();
+    let sent_thread: String = ctx
+        .core
+        .read_pool
+        .read("edited_reply_sent_thread", move |conn| {
+            conn.query_row(
+                "SELECT thread_id FROM messages \
+                 WHERE account_id = ?1 AND rfc_message_id = ?2 AND standard_folder = 'sent'",
+                rusqlite::params![acct, rfc],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("edited reply sent row");
+    assert_eq!(sent_thread, thread_id.as_str());
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn missing_smtp_password_fails_the_item_without_calling_smtp() {
+    let smtp = Arc::new(RecordingSmtp::ok());
+    let ctx = boot("missing-smtp-pass", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    ctx.creds
+        .delete(&ctx.account_id, CredentialSlot::SmtpPass)
+        .expect("delete smtp password");
+
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    assert_eq!(
+        ctx.wait_terminal(&item.outbox_id).await,
+        Some(item.outbox_id.clone())
+    );
+    let failed = ctx.stored_item(&item.outbox_id).await.expect("outbox row");
+    assert_eq!(failed.state, OutboxState::Failed);
+    assert_eq!(failed.error_class.as_deref(), Some("credentials"));
+    assert!(smtp.calls().is_empty(), "missing credentials never reach SMTP");
+    let snapshot = ctx.core.snapshot().await.expect("snapshot");
+    assert!(
+        snapshot
+            .outbox_items
+            .iter()
+            .any(|row| row.outbox_id == item.outbox_id),
+        "the failed item stays visible in the outbox banner"
+    );
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn smtp_auth_user_envelope_mode_uses_the_login_not_the_identity() {
+    let smtp = Arc::new(RecordingSmtp::ok());
+    let ctx = boot("envelope-auth-user", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    {
+        let acct = ctx.account_id.as_str().to_owned();
+        let guard = ctx.core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("switch_envelope_mode", move |conn| {
+                conn.execute(
+                    "UPDATE sender_identities SET email_address = 'other@example.test' \
+                     WHERE account_id = ?1 AND is_default = 1",
+                    rusqlite::params![acct],
+                )?;
+                conn.execute(
+                    "UPDATE accounts SET envelope_from_mode = 'smtp_auth_user' \
+                     WHERE account_id = ?1",
+                    rusqlite::params![acct],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("update identity and envelope mode");
+    }
+
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    ctx.wait_terminal(&item.outbox_id).await;
+
+    assert_eq!(item.from_email, "other@example.test");
+    let calls = smtp.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].envelope_from, "me@example.com");
+    let eml = String::from_utf8_lossy(&calls[0].eml).to_ascii_lowercase();
+    assert!(
+        eml.lines()
+            .any(|line| line.starts_with("from:") && line.contains("other@example.test")),
+        "{eml}"
+    );
 
     ctx.finish().await;
 }

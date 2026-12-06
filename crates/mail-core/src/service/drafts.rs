@@ -364,7 +364,12 @@ impl CoreHandle {
         let att_for_copy = attachment_id.clone();
         let source_for_copy = source.clone();
         let paths = self.paths.clone();
+        let attachment_count = draft.attachments.len() + 1;
         let (_, size_bytes) = tokio::task::spawn_blocking(move || {
+            let size_bytes = std::fs::metadata(&source_for_copy)
+                .map_err(|err| CoreError::from_io("add_draft_attachment_from_path", &err))?
+                .len();
+            super::outbox::check_outbound_attachment_caps(attachment_count, size_bytes)?;
             paths.copy_draft_blob_from_path(&account, &id, &att_for_copy, &source_for_copy)
         })
         .await
@@ -431,6 +436,14 @@ impl CoreHandle {
         let attachments = self
             .prepare_message_attachment_records(account_id, draft_id, message_id)
             .await?;
+        if draft.attachments.len() + attachments.len() > super::outbox::MAX_OUTBOUND_ATTACHMENTS
+        {
+            for att in &attachments {
+                self.remove_draft_blob_file(account_id, draft_id, &att.attachment_id)
+                    .await;
+            }
+            return Err(CoreError::Validation("Too many attachments"));
+        }
 
         let mut appended = Vec::new();
         let mut first_err = None;
@@ -682,6 +695,16 @@ impl CoreHandle {
                 target.mime_type.clone()
             };
             let size_bytes = bytes.len() as u64;
+            if let Err(err) = super::outbox::check_outbound_attachment_caps(
+                records.len() + 1,
+                size_bytes,
+            ) {
+                for att in &records {
+                    self.remove_draft_blob_file(account_id, draft_id, &att.attachment_id)
+                        .await;
+                }
+                return Err(err);
+            }
             let paths = self.paths.clone();
             let acct = account_id.clone();
             let did = draft_id.clone();

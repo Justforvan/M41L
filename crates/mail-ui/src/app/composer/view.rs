@@ -3,7 +3,7 @@
 use std::fmt;
 
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input, Id,
+    Id, button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
 use mail_core::domain::{DraftAttachment, SenderIdentity, SenderIdentityId};
@@ -11,8 +11,8 @@ use mail_render::attachments::format_attachment_size;
 
 use super::{ComposerField, ComposerFocus, ComposerSaveStatus, ComposerState};
 use crate::app::widgets::{
-    IconButtonStyle, field_label, hairline_rule, input_style, pick_list_menu_style, pick_list_style,
-    quiet_scrollbar_style, send_pill, tooltip_icon_button,
+    IconButtonStyle, field_label, hairline_rule, input_style, pick_list_menu_style,
+    pick_list_style, quiet_scrollbar_style, send_pill, tooltip_icon_button,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -53,8 +53,7 @@ impl AppState {
             iced::widget::tooltip::Position::Bottom,
         );
 
-        let saved_label: Element<'_, Message> = if composer.save_status
-            == ComposerSaveStatus::Saved
+        let saved_label: Element<'_, Message> = if composer.save_status == ComposerSaveStatus::Saved
             && !composer.dirty
             && !composer.preparing
             && !composer.sending
@@ -173,7 +172,9 @@ impl AppState {
             .on_action(Message::ComposerBodyAction)
             .font(tokens::BODY_LG.font)
             .size(tokens::BODY_LG.size)
-            .line_height(iced::widget::text::LineHeight::Absolute(tokens::BODY_LG.line_height))
+            .line_height(iced::widget::text::LineHeight::Absolute(
+                tokens::BODY_LG.line_height,
+            ))
             .padding(Padding {
                 top: tokens::SPACE_3,
                 bottom: tokens::SPACE_3,
@@ -225,10 +226,7 @@ impl AppState {
             .into()
     }
 
-    fn view_composer_from_row<'a>(
-        &self,
-        composer: &ComposerState,
-    ) -> Element<'a, Message> {
+    fn view_composer_from_row<'a>(&self, composer: &ComposerState) -> Element<'a, Message> {
         let identities: &[SenderIdentity] = self
             .snapshot
             .accounts
@@ -243,7 +241,11 @@ impl AppState {
                 label: if identity.display_name.trim().is_empty() {
                     identity.email_address.clone()
                 } else {
-                    format!("{} <{}>", identity.display_name.trim(), identity.email_address)
+                    format!(
+                        "{} <{}>",
+                        identity.display_name.trim(),
+                        identity.email_address
+                    )
                 },
             })
             .collect();
@@ -288,14 +290,11 @@ impl AppState {
                 ..container::Style::default()
             });
 
-        row![
-            composer_field_label("From"),
-            picker_frame
-        ]
-        .spacing(tokens::SPACE_3)
-        .align_y(Alignment::Center)
-        .width(Fill)
-        .into()
+        row![composer_field_label("From"), picker_frame]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .into()
     }
 
     fn view_composer_recipient_row<'a>(
@@ -401,9 +400,7 @@ impl AppState {
             button_size,
             "Remove attachment",
             IconButtonStyle::Danger { focused },
-            enabled.then(|| {
-                Message::ComposerRemoveAttachment(attachment.attachment_id.clone())
-            }),
+            enabled.then(|| Message::ComposerRemoveAttachment(attachment.attachment_id.clone())),
             iced::widget::tooltip::Position::Top,
         );
 
@@ -468,28 +465,41 @@ impl AppState {
             iced::widget::tooltip::Position::Top,
         );
 
+        let send_enabled = !composer.preparing
+            && enabled
+            && composer.attachment_ops == 0
+            && composer.save_status != ComposerSaveStatus::Saving;
+        let disabled_reason = if send_enabled {
+            None
+        } else if composer.sending {
+            Some("Sending")
+        } else if composer.preparing {
+            Some("Preparing draft")
+        } else if composer.discarding {
+            Some("Discarding draft")
+        } else if composer.attachment_ops > 0 {
+            Some("Adding attachment")
+        } else if composer.save_status == ComposerSaveStatus::Saving {
+            Some("Saving draft")
+        } else if composer.pending_exit {
+            Some("Leaving")
+        } else {
+            None
+        };
         let send = send_pill(
-            !composer.preparing
-                && enabled
-                && composer.attachment_ops == 0
-                && composer.save_status != ComposerSaveStatus::Saving,
+            send_enabled,
             composer.sending,
             focus == Some(ComposerFocus::Send),
+            disabled_reason,
             Message::ComposerSend,
         );
 
-        row![
-            attach,
-            discard,
-            space().width(Fill),
-            send,
-        ]
-        .spacing(tokens::SPACE_2)
-        .align_y(Alignment::Center)
-        .width(Fill)
-        .into()
+        row![attach, discard, space().width(Fill), send,]
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .into()
     }
-
 }
 
 fn composer_field_label(label: &'static str) -> Element<'static, Message> {
@@ -560,11 +570,7 @@ fn composer_body_style(_theme: &iced::Theme, status: text_editor::Status) -> tex
             tokens::BORDER_CONTROL,
             tokens::HAIRLINE_WIDTH,
         ),
-        text_editor::Status::Active => (
-            tokens::CANVAS,
-            Color::TRANSPARENT,
-            0.0,
-        ),
+        text_editor::Status::Active => (tokens::CANVAS, Color::TRANSPARENT, 0.0),
         text_editor::Status::Disabled => (
             tokens::SURFACE_WELL,
             tokens::BORDER_HAIRLINE,
@@ -584,5 +590,3 @@ fn composer_body_style(_theme: &iced::Theme, status: text_editor::Status) -> tex
         selection: tokens::PRIMARY_SOFT,
     }
 }
-
-

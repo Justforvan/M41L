@@ -21,6 +21,7 @@ lettre = { workspace = true }
 mail-parser = { workspace = true }
 mail-render = { path = "../mail-render", default-features = false }
 reqwest = { workspace = true }
+ring = { workspace = true }
 rusqlite = { workspace = true }
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }

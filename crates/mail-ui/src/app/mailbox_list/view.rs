@@ -201,6 +201,7 @@ impl AppState {
         if let Some(item) = self.oldest_unsent_outbox() {
             body = body.push(view_outbox_banner(
                 item,
+                AppState::outbox_retry_allowed(item),
                 self.outbox_retry_focused(&item.outbox_id),
                 icon_btn_size,
             ));
