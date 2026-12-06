@@ -613,7 +613,7 @@ async fn inspect_account_removal_returns_zero_before_epic4_tables_and_counts_whe
         CoreError::Validation("Account not found")
     );
 
-    // Empty v5 `local_drafts` and no `outbox_items` still return exact 0 counts without mutation.
+    // Empty v5+ `local_drafts` and an empty `outbox_items` still return exact 0 counts without mutation.
     let empty_inspection = store
         .inspect_account_removal(&acct_a)
         .await
@@ -623,18 +623,11 @@ async fn inspect_account_removal_returns_zero_before_epic4_tables_and_counts_whe
     assert_eq!(empty_inspection.unsent_drafts_count, 0);
     assert_eq!(empty_inspection.pending_outbox_count, 0);
 
-    // Real v5 `local_drafts` rows for both accounts plus a forward-compatible `outbox_items` table.
+    // Real `local_drafts` rows for both accounts plus non-sent `outbox_items` rows.
     let acct_a_str = acct_a.as_str().to_owned();
     let acct_b_str = acct_b.as_str().to_owned();
     store
         .write_immediate("seed_draft_and_outbox_rows", move |conn| {
-            conn.execute_batch(
-                "CREATE TABLE outbox_items (
-                     outbox_id TEXT PRIMARY KEY,
-                     account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
-                     state TEXT NOT NULL
-                 );",
-            )?;
             conn.execute(
                 "INSERT INTO local_drafts (
                     draft_id, account_id, draft_kind, subject, updated_at, updated_at_ms
@@ -645,12 +638,15 @@ async fn inspect_account_removal_returns_zero_before_epic4_tables_and_counts_whe
                 rusqlite::params![acct_a_str, acct_b_str],
             )?;
             conn.execute(
-                "INSERT INTO outbox_items (outbox_id, account_id, state) VALUES
-                     ('o1', ?1, 'Pending'),
-                     ('o2', ?1, 'Failed'),
-                     ('o3', ?1, 'Uncertain'),
-                     ('o4', ?1, 'Sent'),
-                     ('o5', ?2, 'Pending')",
+                "INSERT INTO outbox_items (
+                     outbox_id, account_id, from_display_name, from_email, rfc_message_id,
+                     state, eml_blob_path, created_at, created_at_ms, updated_at, updated_at_ms
+                 ) VALUES
+                     ('o1', ?1, 'A', 'a@example.test', 'o1@example.test', 'pending', 'outbox_blobs/a/o1/sent.eml', '2026-12-01T00:00:00Z', 1000, '2026-12-01T00:00:00Z', 1000),
+                     ('o2', ?1, 'A', 'a@example.test', 'o2@example.test', 'failed', 'outbox_blobs/a/o2/sent.eml', '2026-12-01T00:00:00Z', 1000, '2026-12-01T00:00:00Z', 1000),
+                     ('o3', ?1, 'A', 'a@example.test', 'o3@example.test', 'uncertain', 'outbox_blobs/a/o3/sent.eml', '2026-12-01T00:00:00Z', 1000, '2026-12-01T00:00:00Z', 1000),
+                     ('o4', ?1, 'A', 'a@example.test', 'o4@example.test', 'sent', 'outbox_blobs/a/o4/sent.eml', '2026-12-01T00:00:00Z', 1000, '2026-12-01T00:00:00Z', 1000),
+                     ('o5', ?2, 'B', 'b@example.test', 'o5@example.test', 'pending', 'outbox_blobs/b/o5/sent.eml', '2026-12-01T00:00:00Z', 1000, '2026-12-01T00:00:00Z', 1000)",
                 rusqlite::params![acct_a_str, acct_b_str],
             )?;
             Ok(())

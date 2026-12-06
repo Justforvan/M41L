@@ -385,6 +385,7 @@ impl CoreHandle {
         let control_tx = self.control_tx.clone();
         let refresh_tx = self.refresh_tx.clone();
         let sync_supervisor = Arc::clone(&self.sync_supervisor);
+        let outbox_supervisor = Arc::clone(&self.outbox_supervisor);
         let provider_kind = req.provider_kind;
         let commit_task = tokio::spawn(async move {
             let db_result = match store_guard.as_ref() {
@@ -404,6 +405,7 @@ impl CoreHandle {
                         provider = provider_kind.as_db_str(),
                         "account_updated"
                     );
+                    outbox_supervisor.drop_transport(&account_id);
                     sync_supervisor.reload_account(&account_id, true).await;
                     let _ = control_tx.send(CoreEvent::AccountUpdated(account_id));
                     let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
@@ -474,7 +476,11 @@ impl CoreHandle {
         let commit_task = tokio::spawn(async move {
             let _edit_guard = edit_guard;
             let db_result = match store_guard.as_ref() {
-                Some(store) => store.apply_account_preference_update(&acct_id, update).await,
+                Some(store) => {
+                    store
+                        .apply_account_preference_update(&acct_id, update)
+                        .await
+                }
                 None => Err(CoreError::Runtime {
                     op: "update_account_preferences",
                     reason: "core_shut_down",
@@ -564,6 +570,7 @@ impl CoreHandle {
         let paths = self.paths.clone();
         let removal_hook = Arc::clone(&self.removal_hook);
         let sync_supervisor = Arc::clone(&self.sync_supervisor);
+        let outbox_supervisor = Arc::clone(&self.outbox_supervisor);
         let control_tx = self.control_tx.clone();
         let refresh_tx = self.refresh_tx.clone();
 
@@ -574,6 +581,7 @@ impl CoreHandle {
 
             // Step 1: Fence is active; cancel/join workers and drop pooled transports.
             sync_supervisor.stop_and_join_account(&acct_id).await;
+            outbox_supervisor.stop_and_join_account(&acct_id).await;
             removal_hook.stop_and_drop_account(&acct_id).await;
 
             // Step 2: Atomic SQLite DELETE FROM accounts (`ON DELETE CASCADE`) + default reassignment.
@@ -592,6 +600,7 @@ impl CoreHandle {
             if let Err(db_err) = delete_res {
                 drop(fence_guard);
                 sync_supervisor.ensure_worker(acct_id.clone()).await;
+                outbox_supervisor.resume_account(&acct_id);
                 removal_hook.resume_account(&acct_id).await;
                 return Err(db_err);
             }

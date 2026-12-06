@@ -220,6 +220,28 @@ impl ImapSyncSession for RustlsImapSession {
         })
     }
 
+    fn append_message<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        rfc822_bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let watchdog = self.watchdog;
+            let session = self.session_mut()?;
+            let res = tokio::time::timeout(
+                watchdog,
+                session.append(mailbox, Some("(\\Seen)"), None, rfc822_bytes),
+            )
+            .await;
+            self.command_result(
+                res,
+                "imap_append_timeout",
+                "imap_append_failed",
+                "imap_command_rejected",
+            )
+        })
+    }
+
     fn list_mailboxes(&mut self) -> BoxFuture<'_, Result<Vec<RemoteMailbox>, CoreError>> {
         Box::pin(async move {
             let watchdog = self.watchdog;

@@ -13,9 +13,9 @@ use iced::widget::text_editor;
 use iced::window;
 use iced_runtime::futures::subscription;
 use mail_core::domain::{
-    AccountId, AppSnapshot, DraftId, DraftKind, DraftSummary, FetchedBodyDetail, MailboxScope,
-    MessageBodyState, MessageId, StandardFolder, ThreadDetail, ThreadId, ThreadListPage,
-    ThreadListRow, ThreadMessageDetail, ThreadTriageAction, TriageOutcome,
+    AccountId, AppSnapshot, DraftId, DraftKind, DraftSummary, FetchedBodyDetail, LocalDraft,
+    MailboxScope, MessageBodyState, MessageId, StandardFolder, ThreadDetail, ThreadId,
+    ThreadListPage, ThreadListRow, ThreadMessageDetail, ThreadTriageAction, TriageOutcome,
 };
 use mail_core::service::{CoreEvent, RefreshSignal};
 use mail_core::storage_paths::AppPaths;
@@ -2450,13 +2450,23 @@ async fn quick_reply_focus_operations_and_expand_activation_work() {
     assert!(focus_task.units() > 0);
     assert_eq!(
         state.message_view.quick_reply.focus,
-        Some(QuickReplyFocus::Expand)
+        Some(QuickReplyFocus::Send)
     );
     let clear_task = state.update(Message::QuickReplyClearFocus);
     assert!(clear_task.units() > 0);
     assert_eq!(state.message_view.quick_reply.focus, None);
 
     let _ = state.update(Message::QuickReplyFocusMove(-1));
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Send)
+    );
+    let _ = state.update(Message::QuickReplyFocusMove(1));
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Body)
+    );
+    let _ = state.update(Message::QuickReplyFocusMove(1));
     assert_eq!(
         state.message_view.quick_reply.focus,
         Some(QuickReplyFocus::Expand)
@@ -2628,6 +2638,110 @@ async fn in_flight_triage_keeps_a_suppressed_thread_unread() {
     let detail = state.message_view.detail.as_ref().expect("detail");
     assert!(detail.is_unread, "suppressed drafts must stay unread");
     assert!(detail.messages[0].is_unread);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn seed_dock_with_draft(state: &mut AppState) -> DraftId {
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let draft_id = DraftId::new_v7();
+    let thread_id = ThreadId::new_v7();
+    let draft = LocalDraft {
+        draft_id: draft_id.clone(),
+        account_id: account_id.clone(),
+        thread_id: Some(thread_id.clone()),
+        draft_kind: DraftKind::QuickReply,
+        sender_identity_id: None,
+        to_addrs: vec![String::from("alice@example.test")],
+        cc_addrs: Vec::new(),
+        bcc_addrs: Vec::new(),
+        subject: String::from("Re: Quarterly review"),
+        body_text: String::from("Reply body"),
+        in_reply_to: None,
+        references_header: None,
+        attachments: Vec::new(),
+        updated_at: String::new(),
+        updated_at_ms: 0,
+    };
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id);
+    state.message_view.thread_id = Some(thread_id);
+    state.message_view.folder = StandardFolder::Inbox;
+    let quick = &mut state.message_view.quick_reply;
+    quick.draft = Some(draft);
+    quick.body = text_editor::Content::with_text("Reply body");
+    quick.last_body_text = String::from("Reply body");
+    quick.user_edited = true;
+    quick.dirty = false;
+    quick.preparing = false;
+    draft_id
+}
+
+#[tokio::test]
+async fn quick_reply_send_is_keyboard_reachable_and_busy_blocks_resurrection() {
+    let (root, _paths, core, mut state) =
+        state_with_account("ui-quick-reply-send-busy").await;
+    let draft_id = seed_dock_with_draft(&mut state);
+
+    state.message_view.quick_reply.save_status =
+        crate::app::composer::ComposerSaveStatus::Saving;
+    assert_eq!(
+        state.update(Message::QuickReplySend).units(),
+        0,
+        "Send stays disabled while a save is in flight"
+    );
+    assert!(!state.message_view.quick_reply.sending);
+    state.message_view.quick_reply.save_status = crate::app::composer::ComposerSaveStatus::Idle;
+
+    state.message_view.quick_reply.focus = Some(QuickReplyFocus::Send);
+    let task = state.update(Message::QuickReplyActivateFocus);
+    assert!(task.units() > 0, "focused Send must dispatch");
+    assert!(state.message_view.quick_reply.sending);
+
+    assert_eq!(
+        state
+            .update(Message::QuickReplyBodyAction(text_editor::Action::Edit(
+                text_editor::Edit::Insert('x')
+            )))
+            .units(),
+        0
+    );
+    assert_eq!(state.message_view.quick_reply.body.text(), "Reply body");
+    assert_eq!(state.update(Message::QuickReplyExpand).units(), 0);
+    assert_eq!(state.update(Message::BackFromMessageView).units(), 0);
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert_eq!(
+        state.message_view.quick_reply.draft_id(),
+        Some(&draft_id)
+    );
+
+    let result = drive_output(task).await;
+    let _ = state.update(result);
+    assert!(!state.message_view.quick_reply.sending);
+    assert!(
+        state.message_view.quick_reply.draft.is_some(),
+        "a failed send preserves the dock"
+    );
+    assert_eq!(state.error_banner.as_deref(), Some("Draft not found"));
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn quick_reply_send_success_clears_the_dock_and_reloads() {
+    let (root, _paths, core, mut state) =
+        state_with_account("ui-quick-reply-send-ok").await;
+    let draft_id = seed_dock_with_draft(&mut state);
+    state.message_view.quick_reply.sending = true;
+
+    let task = state.update(Message::QuickReplySent(draft_id, Ok(())));
+    assert!(task.units() > 0, "success reloads the thread and mailbox");
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert!(state.message_view.quick_reply.draft.is_none());
+    assert!(state.message_view.quick_reply.draft_id().is_none());
+    assert!(state.error_banner.is_none());
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

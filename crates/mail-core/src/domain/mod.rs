@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 pub use requests::{
     AccountPreferenceUpdate, AddAccountRequest, UpdateAccountConnectionRequest,
-    validate_account_request, validate_email_address, validate_host,
-    validate_sender_identity_input, validate_update_account_connection_request,
+    ValidatedRecipients, parse_recipient_lists, validate_account_request, validate_email_address,
+    validate_host, validate_sender_identity_input, validate_update_account_connection_request,
 };
 
 /// Stable UUIDv7 identifier for a local mail account.
@@ -146,6 +146,12 @@ define_uuid_id!(
     /// Stable UUIDv7 identifier minted by `mail-ui` for a local draft.
     DraftId,
     "invalid draft_id UUID"
+);
+
+define_uuid_id!(
+    /// Stable UUIDv7 identifier for one durable outbox item.
+    OutboxId,
+    "invalid outbox_id UUID"
 );
 
 /// Supported local connection preset profiles.
@@ -591,6 +597,7 @@ pub enum PendingOpType {
     SetRead,
     SetStarred,
     Expunge,
+    AppendToSent,
 }
 
 impl PendingOpType {
@@ -602,6 +609,7 @@ impl PendingOpType {
             Self::SetRead => "set_read",
             Self::SetStarred => "set_starred",
             Self::Expunge => "expunge",
+            Self::AppendToSent => "append_to_sent",
         }
     }
 
@@ -613,6 +621,7 @@ impl PendingOpType {
             "set_read" => Ok(Self::SetRead),
             "set_starred" => Ok(Self::SetStarred),
             "expunge" => Ok(Self::Expunge),
+            "append_to_sent" => Ok(Self::AppendToSent),
             _ => Err("unknown pending_op_type"),
         }
     }
@@ -846,6 +855,75 @@ pub struct SaveDraftRequest {
     pub bcc_addrs: Vec<String>,
     pub subject: String,
     pub body_text: String,
+}
+
+/// Durable outbox item state machine (`pending -> sending -> sent | failed | uncertain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutboxState {
+    Pending,
+    Sending,
+    Sent,
+    Failed,
+    Uncertain,
+}
+
+impl OutboxState {
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sending => "sending",
+            Self::Sent => "sent",
+            Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Result<Self, &'static str> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "sending" => Ok(Self::Sending),
+            "sent" => Ok(Self::Sent),
+            "failed" => Ok(Self::Failed),
+            "uncertain" => Ok(Self::Uncertain),
+            _ => Err("unknown outbox_state"),
+        }
+    }
+}
+
+/// One attachment snapshot persisted with an outbox item in `outbox_blobs/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxAttachment {
+    pub attachment_id: AttachmentId,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub blob_path: String,
+}
+
+/// Full durable outbox row with the immutable Message-ID and snapshotted From identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxItem {
+    pub outbox_id: OutboxId,
+    pub account_id: AccountId,
+    pub thread_id: Option<ThreadId>,
+    pub sender_identity_id: Option<SenderIdentityId>,
+    pub from_display_name: String,
+    pub from_email: String,
+    /// Normalized RFC 5322 id without angle brackets.
+    pub rfc_message_id: String,
+    pub subject: String,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub bcc_addrs: Vec<String>,
+    pub state: OutboxState,
+    pub error_code: Option<u16>,
+    pub error_class: Option<String>,
+    pub eml_blob_path: String,
+    pub attachments: Vec<OutboxAttachment>,
+    pub created_at: String,
+    pub created_at_ms: i64,
+    pub updated_at: String,
+    pub updated_at_ms: i64,
 }
 
 /// Result returned by on-demand `CoreHandle::fetch_body` after atomic persistence.

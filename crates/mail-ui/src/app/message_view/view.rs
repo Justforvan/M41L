@@ -16,7 +16,7 @@ use crate::app::mailbox_list::{
     RowTriageControl, format_row_timestamp, triage_controls_for_folder,
 };
 use crate::app::widgets::{
-    IconButtonStyle, account_monogram, disabled_send_pill, hairline_rule, tooltip_icon_button,
+    IconButtonStyle, account_monogram, hairline_rule, send_pill, tooltip_icon_button,
     view_info_banner_with_action,
 };
 use crate::app::{AppState, Message};
@@ -470,7 +470,7 @@ impl AppState {
             .map(|draft| self.quick_reply_identity_email(draft))
             .unwrap_or("");
         let preparing_without_draft = quick.preparing && draft.is_none();
-        let busy = quick.preparing || quick.expand_pending || quick.promoting;
+        let busy = quick.preparing || quick.expand_pending || quick.promoting || quick.sending;
         let enabled = !self.shutting_down && self.modal.is_none() && !busy;
         let focus = quick.focus;
 
@@ -534,7 +534,7 @@ impl AppState {
             "Expand to full composer",
             IconButtonStyle::Triage {
                 active: false,
-                focused: focus == Some(QuickReplyFocus::Expand),
+                focused: enabled && focus == Some(QuickReplyFocus::Expand),
                 warning_tint: false,
             },
             (enabled && draft.is_some()).then_some(Message::QuickReplyExpand),
@@ -542,7 +542,11 @@ impl AppState {
         );
 
         let saved: Element<'_, Message> =
-            if quick.save_status == ComposerSaveStatus::Saved && !quick.dirty && !quick.preparing {
+            if quick.save_status == ComposerSaveStatus::Saved
+                && !quick.dirty
+                && !quick.preparing
+                && !quick.sending
+            {
                 text("Saved")
                     .size(tokens::LABEL_MD.size)
                     .line_height(tokens::LABEL_MD.line_height)
@@ -553,7 +557,14 @@ impl AppState {
                 space().into()
             };
 
-        let bottom_bar = row![expand, saved, space::horizontal(), disabled_send_pill(),]
+        let send = send_pill(
+            enabled && draft.is_some() && quick.save_status != ComposerSaveStatus::Saving,
+            quick.sending,
+            focus == Some(QuickReplyFocus::Send),
+            Message::QuickReplySend,
+        );
+
+        let bottom_bar = row![expand, saved, space::horizontal(), send,]
             .spacing(tokens::SPACE_2)
             .align_y(Alignment::Center)
             .width(Fill);

@@ -7,7 +7,7 @@ use super::threading::{
     encode_json_string_list, find_jwz_candidate_threads_sync, recompute_thread_aggregates_sync,
 };
 use super::{IngestOutcome, ThreadMergeRecord};
-use crate::domain::{AccountId, MessageId};
+use crate::domain::{AccountId, MessageId, StandardFolder};
 use crate::error::CoreError;
 use crate::store::SqliteStore;
 use crate::store::fts::{sanitize_fts_body, upsert_message_fts_sync};
@@ -131,6 +131,23 @@ impl SqliteStore {
                     continue;
                 }
 
+                // Adopt a local uid-less Sent row by `(account_id, rfc_message_id)` before JWZ
+                // insertion so a provider-synced Sent copy never duplicates the local row.
+                if msg.standard_folder == StandardFolder::Sent
+                    && let Some(rfc_id) = msg.rfc_message_id.as_deref()
+                    && let Some(local) =
+                        find_local_sent_sync(conn, &acct_id, rfc_id)
+                            .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?
+                {
+                    adopt_local_sent_sync(conn, &acct_id, &local, &msg, now_ms)
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                    if msg.attachments.iter().any(|att| att.blob_uuid.is_some()) {
+                        outcome.orphaned_parsed_ids.push(msg.message_id.clone());
+                    }
+                    outcome.updated += 1;
+                    continue;
+                }
+
                 // Header-only JWZ-lite thread lookup strictly within `acct_id`.
                 let candidate_threads = find_jwz_candidate_threads_sync(conn, &acct_id, &msg)
                     .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
@@ -219,6 +236,16 @@ impl SqliteStore {
                         // Reparent drafts in the same transaction before the absorbed thread disappears.
                         conn.execute(
                             "UPDATE local_drafts SET thread_id = ?1 \
+                             WHERE thread_id = ?2 AND account_id = ?3",
+                            rusqlite::params![
+                                resolution.surviving_thread_id.as_str(),
+                                merged_id.as_str(),
+                                acct_id.as_str(),
+                            ],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                        conn.execute(
+                            "UPDATE outbox_items SET thread_id = ?1 \
                              WHERE thread_id = ?2 AND account_id = ?3",
                             rusqlite::params![
                                 resolution.surviving_thread_id.as_str(),
@@ -493,6 +520,87 @@ pub(crate) fn upgrade_message_headers_only_to_cached_sync(
             ],
         )?;
     }
+    Ok(())
+}
+
+struct LocalSentRow {
+    message_id: String,
+    thread_id: String,
+    body_state: String,
+    from_name: String,
+    from_address: String,
+    subject: String,
+}
+
+fn find_local_sent_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    rfc_message_id: &str,
+) -> rusqlite::Result<Option<LocalSentRow>> {
+    conn.query_row(
+        "SELECT message_id, thread_id, body_state, from_name, from_address, subject \
+         FROM messages \
+         WHERE account_id = ?1 AND standard_folder = 'sent' AND uid IS NULL \
+           AND rfc_message_id = ?2 \
+         ORDER BY message_id ASC LIMIT 1",
+        rusqlite::params![account_id.as_str(), rfc_message_id],
+        |row| {
+            Ok(LocalSentRow {
+                message_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                body_state: row.get(2)?,
+                from_name: row.get(3)?,
+                from_address: row.get(4)?,
+                subject: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Binds a local uid-less Sent row to the synced remote coordinates without inserting a duplicate.
+fn adopt_local_sent_sync(
+    conn: &SyncConnection,
+    acct_id: &AccountId,
+    local: &LocalSentRow,
+    msg: &ParsedMessage,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE messages SET remote_folder_name = ?1, uidvalidity = ?2, uid = ?3, \
+                standard_folder = 'sent', updated_at_ms = ?4 \
+         WHERE message_id = ?5",
+        rusqlite::params![
+            msg.remote_folder_name,
+            msg.uidvalidity,
+            msg.uid,
+            now_ms,
+            &local.message_id,
+        ],
+    )?;
+    if !has_pending_op_sync(conn, &local.message_id)? {
+        conn.execute(
+            "UPDATE messages SET is_unread = ?1, is_starred = ?2 WHERE message_id = ?3",
+            rusqlite::params![
+                i64::from(msg.is_unread),
+                i64::from(msg.is_starred),
+                &local.message_id,
+            ],
+        )?;
+    }
+    if local.body_state == "HeadersOnly" && msg.body_state == BodyState::Cached {
+        upgrade_message_headers_only_to_cached_sync(
+            conn,
+            acct_id,
+            &local.message_id,
+            &local.from_name,
+            &local.from_address,
+            &local.subject,
+            msg,
+            now_ms,
+        )?;
+    }
+    recompute_thread_aggregates_sync(conn, &local.thread_id, now_ms)?;
     Ok(())
 }
 

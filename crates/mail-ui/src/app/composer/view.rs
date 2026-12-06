@@ -11,8 +11,8 @@ use mail_render::attachments::format_attachment_size;
 
 use super::{ComposerField, ComposerFocus, ComposerSaveStatus, ComposerState};
 use crate::app::widgets::{
-    IconButtonStyle, disabled_send_pill, field_label, hairline_rule, input_style,
-    pick_list_menu_style, pick_list_style, quiet_scrollbar_style, tooltip_icon_button,
+    IconButtonStyle, field_label, hairline_rule, input_style, pick_list_menu_style, pick_list_style,
+    quiet_scrollbar_style, send_pill, tooltip_icon_button,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -38,7 +38,7 @@ impl AppState {
         let button_size = tokens::icon_button_size(self.window_width);
         let focus = composer.focus;
 
-        let back_enabled = !composer.discarding;
+        let back_enabled = !composer.discarding && !composer.sending;
         let back_btn = tooltip_icon_button(
             icons::IconKind::Back,
             icons::ICON_SIZE,
@@ -57,6 +57,7 @@ impl AppState {
             == ComposerSaveStatus::Saved
             && !composer.dirty
             && !composer.preparing
+            && !composer.sending
         {
             text("Saved")
                 .size(tokens::LABEL_MD.size)
@@ -441,7 +442,7 @@ impl AppState {
         button_size: f32,
         focus: Option<ComposerFocus>,
     ) -> Element<'a, Message> {
-        let enabled = !composer.discarding;
+        let enabled = !composer.discarding && !composer.sending;
         let attach = tooltip_icon_button(
             icons::IconKind::Attach,
             icons::ICON_SIZE,
@@ -467,13 +468,20 @@ impl AppState {
             iced::widget::tooltip::Position::Top,
         );
 
-        let send_pill = disabled_send_pill();
+        let send = send_pill(
+            !composer.preparing
+                && enabled
+                && composer.save_status != ComposerSaveStatus::Saving,
+            composer.sending,
+            focus == Some(ComposerFocus::Send),
+            Message::ComposerSend,
+        );
 
         row![
             attach,
             discard,
             space().width(Fill),
-            send_pill,
+            send,
         ]
         .spacing(tokens::SPACE_2)
         .align_y(Alignment::Center)

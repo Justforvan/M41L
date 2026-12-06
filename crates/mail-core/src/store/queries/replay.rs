@@ -4,7 +4,7 @@
 use jiff::Timestamp;
 use rusqlite::{Connection as SyncConnection, OptionalExtension, params};
 
-use crate::domain::{AccountId, MessageId, PendingOpType};
+use crate::domain::{AccountId, MessageId, OutboxId, PendingOpType};
 use crate::error::CoreError;
 use crate::store::SqliteStore;
 use crate::store::sync::recompute_thread_aggregates_sync;
@@ -18,6 +18,8 @@ pub struct PendingOpRecord {
     pub expected_uidvalidity: Option<u32>,
     pub source_uid: Option<u32>,
     pub rfc_message_id: Option<String>,
+    /// Set for `append_to_sent` ops; locates `outbox_blobs/<account>/<outbox_id>/sent.eml`.
+    pub outbox_id: Option<OutboxId>,
     pub op_type: PendingOpType,
     pub payload: String,
 }
@@ -44,13 +46,14 @@ impl SqliteStore {
             .read("load_pending_ops", move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT op_seq, message_id, source_remote_folder, expected_uidvalidity, \
-                            source_uid, rfc_message_id, op_type, payload \
+                            source_uid, rfc_message_id, outbox_id, op_type, payload \
                      FROM pending_ops WHERE account_id = ?1 AND op_seq > ?2 \
                      ORDER BY op_seq ASC LIMIT ?3",
                 )?;
                 stmt.query_map(params![acct.as_str(), after_op_seq, limit], |row| {
                     let message_id: Option<String> = row.get(1)?;
-                    let op_type: String = row.get(6)?;
+                    let outbox_id: Option<String> = row.get(6)?;
+                    let op_type: String = row.get(7)?;
                     Ok(PendingOpRecord {
                         op_seq: row.get(0)?,
                         message_id: message_id.and_then(|raw| MessageId::parse(&raw).ok()),
@@ -58,9 +61,10 @@ impl SqliteStore {
                         expected_uidvalidity: row.get(3)?,
                         source_uid: row.get(4)?,
                         rfc_message_id: row.get(5)?,
+                        outbox_id: outbox_id.and_then(|raw| OutboxId::parse(&raw).ok()),
                         op_type: PendingOpType::from_db_str(&op_type)
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        payload: row.get(7)?,
+                        payload: row.get(8)?,
                     })
                 })?
                 .collect()
@@ -195,6 +199,7 @@ impl SqliteStore {
                     }
                 }
                 PendingOpType::Expunge => return Ok(false),
+                PendingOpType::AppendToSent => return Ok(false),
             }
 
             recompute_thread_aggregates_sync(conn, &thread_id, now_ms)?;
@@ -409,7 +414,10 @@ fn delete_message_and_ops_sync(
     let Some(thread_id) = thread_id else {
         return Ok(None);
     };
-    conn.execute("DELETE FROM messages WHERE message_id = ?1", params![message_id])?;
+    conn.execute(
+        "DELETE FROM messages WHERE message_id = ?1",
+        params![message_id],
+    )?;
     recompute_thread_aggregates_sync(conn, &thread_id, now_ms)?;
     Ok(MessageId::parse(message_id).ok())
 }

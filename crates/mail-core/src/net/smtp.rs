@@ -1,30 +1,66 @@
-//! Live SMTP TLS 1.2+ connection verifier backed by `lettre::AsyncSmtpConnection`.
+//! Live SMTP TLS 1.2+ verifier and per-account pooled delivery backed by `lettre`.
 
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
+use lettre::address::{Address, Envelope};
+use lettre::transport::smtp::PoolConfig;
 use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, DEFAULT_MECHANISMS};
 #[cfg(test)]
 use lettre::transport::smtp::client::Certificate;
-use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::transport::smtp::response::{Category, Detail, Severity};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
-use super::{BoxFuture, ConnectionParams, DEFAULT_VERIFY_TIMEOUT, SmtpBackend};
-use crate::domain::TlsMode;
+use super::{
+    BoxFuture, ConnectionParams, DEFAULT_VERIFY_TIMEOUT, SmtpBackend, SmtpFailure, SmtpSendRequest,
+};
+use crate::domain::{AccountId, TlsMode};
 use crate::error::CoreError;
 
-/// Live SMTP verifier backed by `lettre` (`ring` + `rustls-platform-verifier`).
-#[derive(Debug, Clone)]
+/// Upper bound for one pooled SMTP delivery (connection, auth, DATA) including attachments.
+pub const SMTP_SEND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Live SMTP verifier and per-account pooled delivery backend (`ring` + `rustls-platform-verifier`).
 pub struct LettreSmtpBackend {
     timeout: Duration,
+    transports: StdMutex<HashMap<AccountId, AsyncSmtpTransport<Tokio1Executor>>>,
     #[cfg(test)]
     extra_root_cert_der: Option<Vec<u8>>,
+}
+
+impl Clone for LettreSmtpBackend {
+    fn clone(&self) -> Self {
+        let transports = self
+            .transports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Self {
+            timeout: self.timeout,
+            transports: StdMutex::new(transports),
+            #[cfg(test)]
+            extra_root_cert_der: self.extra_root_cert_der.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for LettreSmtpBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LettreSmtpBackend")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LettreSmtpBackend {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_VERIFY_TIMEOUT,
+            transports: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             extra_root_cert_der: None,
         }
@@ -36,6 +72,7 @@ impl LettreSmtpBackend {
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
             timeout,
+            transports: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             extra_root_cert_der: None,
         }
@@ -45,6 +82,7 @@ impl LettreSmtpBackend {
     pub(super) fn with_test_root_cert(timeout: Duration, cert_der: Vec<u8>) -> Self {
         Self {
             timeout,
+            transports: StdMutex::new(HashMap::new()),
             extra_root_cert_der: Some(cert_der),
         }
     }
@@ -68,6 +106,62 @@ impl LettreSmtpBackend {
         TlsParameters::builder(host.to_owned())
             .build_rustls()
             .map_err(|err| map_lettre_error(&err, true, tls_mode, host.to_owned(), port))
+    }
+
+    fn transport_for(
+        &self,
+        request: &SmtpSendRequest,
+    ) -> Result<AsyncSmtpTransport<Tokio1Executor>, SmtpFailure> {
+        {
+            let guard = self
+                .transports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(transport) = guard.get(&request.account_id) {
+                return Ok(transport.clone());
+            }
+        }
+
+        let tls_parameters = self
+            .build_tls_parameters(&request.host, request.tls_mode, request.port)
+            .map_err(|_| SmtpFailure {
+                code: None,
+                class: "smtp_tls",
+                delivery_unknown: false,
+            })?;
+        let builder = match request.tls_mode {
+            TlsMode::ImplicitTls => AsyncSmtpTransport::<Tokio1Executor>::relay(&request.host),
+            TlsMode::RequiredStartTls => {
+                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&request.host)
+            }
+        }
+        .map_err(|_| SmtpFailure {
+            code: None,
+            class: "smtp_config",
+            delivery_unknown: false,
+        })?;
+        let tls = match request.tls_mode {
+            TlsMode::ImplicitTls => Tls::Wrapper(tls_parameters),
+            TlsMode::RequiredStartTls => Tls::Required(tls_parameters),
+        };
+        let transport = builder
+            .port(request.port)
+            .tls(tls)
+            .credentials(SmtpCredentials::new(
+                request.username.clone(),
+                request.password.expose_secret().to_owned(),
+            ))
+            .authentication(DEFAULT_MECHANISMS.to_vec())
+            .timeout(Some(SMTP_SEND_TIMEOUT))
+            .pool_config(PoolConfig::new().max_size(1))
+            .build();
+
+        let mut guard = self
+            .transports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(request.account_id.clone(), transport.clone());
+        Ok(transport)
     }
 
     async fn connect_and_verify(
@@ -101,13 +195,7 @@ impl LettreSmtpBackend {
                 .map_err(|err| map_lettre_error(&err, true, params.tls_mode, host.clone(), port))?;
                 if let Err(err) = conn.starttls(tls_params, &hello).await {
                     let pre_tls = !conn.is_encrypted();
-                    return Err(map_lettre_error(
-                        &err,
-                        pre_tls,
-                        params.tls_mode,
-                        host,
-                        port,
-                    ));
+                    return Err(map_lettre_error(&err, pre_tls, params.tls_mode, host, port));
                 }
                 conn
             }
@@ -153,6 +241,94 @@ impl SmtpBackend for LettreSmtpBackend {
             let _ = tokio::time::timeout(quit_timeout, conn.quit()).await;
             Ok(())
         })
+    }
+
+    fn send_raw<'a>(&'a self, request: SmtpSendRequest) -> BoxFuture<'a, Result<(), SmtpFailure>> {
+        Box::pin(async move {
+            let transport = self.transport_for(&request)?;
+            let from = request
+                .envelope_from
+                .parse::<Address>()
+                .map_err(|_| envelope_failure())?;
+            let recipients = request
+                .recipients
+                .iter()
+                .map(|raw| raw.parse::<Address>().map_err(|_| envelope_failure()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let envelope = Envelope::new(Some(from), recipients).map_err(|_| envelope_failure())?;
+            let result =
+                tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send_raw(&envelope, &request.eml))
+                    .await;
+            match result {
+                Err(_) => Err(SmtpFailure {
+                    code: None,
+                    class: "smtp_timeout",
+                    delivery_unknown: true,
+                }),
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => Err(map_send_failure(&err)),
+            }
+        })
+    }
+
+    fn drop_account(&self, account_id: &AccountId) {
+        let mut guard = self
+            .transports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(account_id);
+    }
+}
+
+fn envelope_failure() -> SmtpFailure {
+    SmtpFailure {
+        code: None,
+        class: "smtp_envelope",
+        delivery_unknown: false,
+    }
+}
+
+fn map_send_failure(err: &lettre::transport::smtp::Error) -> SmtpFailure {
+    if let Some(code) = err.status() {
+        let code = u16::from(code);
+        let class = if code == 535 {
+            "smtp_auth_rejected"
+        } else if (400..500).contains(&code) {
+            "smtp_transient_rejected"
+        } else {
+            "smtp_permanent_rejected"
+        };
+        return SmtpFailure {
+            code: Some(code),
+            class,
+            delivery_unknown: false,
+        };
+    }
+    if err.is_timeout() {
+        return SmtpFailure {
+            code: None,
+            class: "smtp_timeout",
+            delivery_unknown: true,
+        };
+    }
+    if is_tls_error_chain(err) {
+        return SmtpFailure {
+            code: None,
+            class: "smtp_tls",
+            delivery_unknown: false,
+        };
+    }
+    if err.is_client() {
+        return SmtpFailure {
+            code: None,
+            class: "smtp_client",
+            delivery_unknown: false,
+        };
+    }
+    SmtpFailure {
+        code: None,
+        class: "smtp_network",
+        delivery_unknown: true,
     }
 }
 

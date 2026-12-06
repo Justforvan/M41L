@@ -15,7 +15,7 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::sync::Notify;
 
 use crate::credentials::SecretString;
-use crate::domain::TlsMode;
+use crate::domain::{AccountId, TlsMode};
 use crate::error::CoreError;
 use crate::sync::folders::RemoteMailbox;
 
@@ -193,6 +193,14 @@ pub trait ImapSyncSession: Send {
         rfc_message_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u32>, CoreError>>;
 
+    /// `APPEND <mailbox> (\Seen) {size}` with the stored RFC 822 bytes. A server `NO`/`BAD` maps
+    /// to `imap_command_rejected`; transport failures map to other reasons.
+    fn append_message<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        rfc822_bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), CoreError>>;
+
     fn logout(self: Box<Self>) -> BoxFuture<'static, Result<(), CoreError>>;
 }
 
@@ -222,12 +230,55 @@ pub trait ImapBackend: Send + Sync {
     }
 }
 
-/// Abstract SMTP backend port for live TLS/authentication verification.
+/// Abstract SMTP backend port for live TLS/authentication verification, pooled delivery, and
+/// per-account transport lifecycle.
 pub trait SmtpBackend: Send + Sync {
     fn verify_connection<'a>(
         &'a self,
         params: &'a ConnectionParams,
     ) -> BoxFuture<'a, Result<(), CoreError>>;
+
+    /// Sends one prebuilt RFC 822 message with an explicit envelope (Bcc included) over the
+    /// per-account pooled transport.
+    fn send_raw<'a>(&'a self, request: SmtpSendRequest) -> BoxFuture<'a, Result<(), SmtpFailure>> {
+        let _ = request;
+        Box::pin(async move {
+            Err(SmtpFailure {
+                code: None,
+                class: "smtp_unsupported",
+                delivery_unknown: false,
+            })
+        })
+    }
+
+    /// Drops the pooled transport for `account_id` after connection edits or account removal.
+    fn drop_account(&self, _account_id: &AccountId) {}
+}
+
+/// Fully owned SMTP delivery request so pooled sends can outlive caller borrows.
+#[derive(Clone)]
+pub struct SmtpSendRequest {
+    pub account_id: AccountId,
+    pub host: String,
+    pub port: u16,
+    pub tls_mode: TlsMode,
+    pub username: String,
+    pub password: SecretString,
+    /// SMTP envelope reverse path (`MAIL FROM`).
+    pub envelope_from: String,
+    /// SMTP envelope forward paths (`RCPT TO`, including Bcc).
+    pub recipients: Vec<String>,
+    /// Full canonical RFC 822 bytes.
+    pub eml: Vec<u8>,
+}
+
+/// Redacted SMTP delivery failure: status code when the server replied, a structural class, and
+/// whether the message may still have been accepted (post-DATA ambiguity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtpFailure {
+    pub code: Option<u16>,
+    pub class: &'static str,
+    pub delivery_unknown: bool,
 }
 
 /// Builds a strict TLS 1.2+ `rustls` client configuration using `ring` and the Windows OS cert store.

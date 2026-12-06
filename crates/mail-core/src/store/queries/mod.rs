@@ -3,6 +3,7 @@
 mod accounts;
 mod drafts;
 mod mailbox;
+mod outbox;
 mod preferences;
 mod replay;
 mod thread;
@@ -13,7 +14,9 @@ pub(crate) use drafts::{
     load_quick_reply_for_thread_sync, load_thread_account_sync,
     load_thread_messages_for_draft_seed_sync, query_draft_list_page_sync,
 };
+pub(crate) use outbox::{expected_outbox_attachment_path, expected_outbox_eml_path};
 
+pub use outbox::{CompleteOutboxSend, LocalSentAttachment};
 pub use replay::{ConfirmedMove, PendingOpRecord};
 
 pub(crate) use mailbox::{
@@ -35,8 +38,8 @@ use super::sync::{
 };
 use crate::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AppSettings, AppSnapshot,
-    EnvelopeFromMode, FolderMapping, ProviderKind, SenderIdentity, SenderIdentityId,
-    SyncInterval, TlsMode,
+    EnvelopeFromMode, FolderMapping, ProviderKind, SenderIdentity, SenderIdentityId, SyncInterval,
+    TlsMode,
 };
 use crate::error::CoreError;
 

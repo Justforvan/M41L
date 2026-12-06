@@ -4,8 +4,9 @@ use serde::de::value::Error as DeError;
 
 use super::{
     AccountId, AddAccountRequest, ProviderKind, SenderIdentityId, TlsMode,
-    UpdateAccountConnectionRequest, validate_account_request, validate_email_address,
-    validate_host, validate_sender_identity_input, validate_update_account_connection_request,
+    UpdateAccountConnectionRequest, parse_recipient_lists, validate_account_request,
+    validate_email_address, validate_host, validate_sender_identity_input,
+    validate_update_account_connection_request,
 };
 use crate::credentials::SecretString;
 use crate::error::CoreError;
@@ -311,5 +312,58 @@ fn validates_update_account_connection_and_sender_identity_inputs() {
     assert_eq!(
         validate_sender_identity_input("Support", "not-an-email"),
         Err(CoreError::Validation("Invalid From email address"))
+    );
+}
+
+#[test]
+fn recipient_lists_split_validate_and_name_the_failing_field() {
+    let parsed = parse_recipient_lists(
+        &[
+            String::from(" a@example.test, b@example.test "),
+            String::from("a@example.test"),
+        ],
+        &[String::from("Name <cc@example.test>")],
+        &[String::from("bcc@example.test; bcc2@example.test")],
+    )
+    .expect("valid recipients");
+    assert_eq!(
+        parsed.to,
+        vec![
+            String::from("a@example.test"),
+            String::from("b@example.test")
+        ]
+    );
+    assert_eq!(parsed.cc, vec![String::from("cc@example.test")]);
+    assert_eq!(
+        parsed.bcc,
+        vec![
+            String::from("bcc@example.test"),
+            String::from("bcc2@example.test")
+        ]
+    );
+
+    assert_eq!(
+        parse_recipient_lists(&[String::from("not-an-email")], &[], &[]),
+        Err(CoreError::Validation("Invalid To"))
+    );
+    assert_eq!(
+        parse_recipient_lists(
+            &[String::from("ok@example.test")],
+            &[String::from("bad")],
+            &[]
+        ),
+        Err(CoreError::Validation("Invalid Cc"))
+    );
+    assert_eq!(
+        parse_recipient_lists(
+            &[String::from("ok@example.test")],
+            &[],
+            &[String::from("bad")]
+        ),
+        Err(CoreError::Validation("Invalid Bcc"))
+    );
+    assert_eq!(
+        parse_recipient_lists(&[], &[], &[]),
+        Err(CoreError::Validation("Invalid To"))
     );
 }

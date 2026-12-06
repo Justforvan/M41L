@@ -22,19 +22,17 @@ use iced::{Background, Element, Fill, Size, Task, Theme, window};
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
-    AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail,
-    FolderCounts, LocalDraft, MailboxScope, MessageId, ProviderKind, SaveDraftRequest,
-    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId,
-    ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
+    AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail, FolderCounts,
+    LocalDraft, MailboxScope, MessageId, ProviderKind, SaveDraftRequest, SenderIdentityId,
+    StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId, ThreadListPage,
+    ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 use mail_render::document::EmailDocumentSession;
 use mail_render::links::MailtoTarget;
 
-use self::composer::{
-    ComposerField, ComposerOrigin, ComposerState, composer_save_request,
-};
+use self::composer::{ComposerField, ComposerOrigin, ComposerState, composer_save_request};
 #[cfg(test)]
 use self::events::{CoreSubKey, core_event_stream};
 use self::mailbox_list::MailboxListState;
@@ -185,6 +183,8 @@ pub enum Message {
     ComposerBack,
     ComposerDiscardRequested,
     ComposerDiscarded(DraftId, bool, Result<(), String>),
+    ComposerSend,
+    ComposerSent(DraftId, Result<(), String>),
     ComposerAttachRequested,
     ComposerAttachmentPicked(DraftId, u64, Option<PathBuf>),
     ComposerAttachmentAdded(DraftId, u64, Result<DraftAttachment, String>),
@@ -225,6 +225,8 @@ pub enum Message {
     QuickReplyDraftCreated(u64, DraftId, Result<LocalDraft, String>),
     QuickReplyDraftLoaded(u64, DraftId, Result<Option<LocalDraft>, String>),
     QuickReplySaved(DraftId, u64, Result<LocalDraft, String>),
+    QuickReplySend,
+    QuickReplySent(DraftId, Result<(), String>),
     QuickReplyExpand,
     QuickReplyExpanded(DraftId, Result<LocalDraft, String>),
     QuickReplyOrphanPromoted(DraftId, Result<LocalDraft, String>),
@@ -670,6 +672,8 @@ impl AppState {
             Message::ComposerDiscarded(draft_id, exit, result) => {
                 self.handle_composer_discarded(draft_id, exit, result)
             }
+            Message::ComposerSend => self.handle_composer_send(),
+            Message::ComposerSent(draft_id, result) => self.handle_composer_sent(draft_id, result),
             Message::ComposerAttachRequested => self.handle_composer_attach_requested(),
             Message::ComposerAttachmentPicked(draft_id, seq, path) => {
                 self.handle_composer_attachment_picked(draft_id, seq, path)
@@ -683,9 +687,7 @@ impl AppState {
             Message::ComposerAttachmentRemoved(draft_id, seq, attachment_id, result) => {
                 self.handle_composer_attachment_removed(draft_id, seq, attachment_id, result)
             }
-            Message::DraftPageLoaded(seq, result) => {
-                self.handle_draft_page_loaded(seq, result)
-            }
+            Message::DraftPageLoaded(seq, result) => self.handle_draft_page_loaded(seq, result),
             Message::DiscardDraftRequested(draft_id) => {
                 self.handle_discard_draft_requested(draft_id)
             }
@@ -742,6 +744,10 @@ impl AppState {
             }
             Message::QuickReplySaved(draft_id, seq, result) => {
                 self.handle_quick_reply_saved(draft_id, seq, result)
+            }
+            Message::QuickReplySend => self.handle_quick_reply_send(),
+            Message::QuickReplySent(draft_id, result) => {
+                self.handle_quick_reply_sent(draft_id, result)
             }
             Message::QuickReplyExpand => self.handle_quick_reply_expand(),
             Message::QuickReplyExpanded(draft_id, result) => {
@@ -883,9 +889,7 @@ impl AppState {
     }
 
     fn view_error_banner(&self) -> Option<Element<'_, Message>> {
-        self.error_banner
-            .as_deref()
-            .map(widgets::view_error_banner)
+        self.error_banner.as_deref().map(widgets::view_error_banner)
     }
 }
 
@@ -904,6 +908,9 @@ impl AppState {
         let Some(composer) = self.composer.as_ref() else {
             return ComposerClosePlan::None;
         };
+        if composer.sending {
+            return ComposerClosePlan::None;
+        }
         if composer.origin == ComposerOrigin::New && !composer.user_edited {
             return ComposerClosePlan::Discard(composer.draft_id.clone());
         }
@@ -918,6 +925,9 @@ impl AppState {
 
     fn quick_reply_close_plan(&self) -> ComposerClosePlan {
         let quick = &self.message_view.quick_reply;
+        if quick.sending {
+            return ComposerClosePlan::None;
+        }
         if quick.preparing && !quick.user_edited {
             // A find-or-create may land just after this plan; discard it with the close retry.
             if let Some(draft_id) = quick
@@ -945,11 +955,7 @@ impl AppState {
     }
 }
 
-async fn apply_editor_close_plan(
-    core: &CoreHandle,
-    plan: ComposerClosePlan,
-    editor: &'static str,
-) {
+async fn apply_editor_close_plan(core: &CoreHandle, plan: ComposerClosePlan, editor: &'static str) {
     match plan {
         ComposerClosePlan::Discard(draft_id) => {
             if let Err(err) = core.discard_draft(&draft_id).await {

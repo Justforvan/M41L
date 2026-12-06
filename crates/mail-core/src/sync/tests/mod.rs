@@ -401,6 +401,41 @@ impl ImapSyncSession for MockImapSession {
         })
     }
 
+    fn append_message<'a>(
+        &'a mut self,
+        mailbox: &'a str,
+        rfc822_bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let mut g = self.state.lock().unwrap();
+            g.ops_log.push(format!("APPEND {mailbox}"));
+            if g.folder_key(mailbox).is_none() {
+                return Err(mock_rejected());
+            }
+            let header_end = rfc822_bytes
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|idx| idx + 4)
+                .unwrap_or(rfc822_bytes.len());
+            let header_bytes = rfc822_bytes[..header_end].to_vec();
+            let now_ms = Timestamp::now().as_millisecond();
+            let msg = MockMessage {
+                uid: 0,
+                internal_date_ms: now_ms,
+                size_bytes: rfc822_bytes.len() as u64,
+                is_unread: false,
+                is_starred: false,
+                bodystructure: String::from("(\"TEXT\" \"PLAIN\")"),
+                header_bytes,
+                rfc822_bytes: rfc822_bytes.to_vec(),
+            };
+            if g.append_copy(mailbox, msg).is_none() {
+                return Err(mock_rejected());
+            }
+            Ok(())
+        })
+    }
+
     fn list_mailboxes(&mut self) -> BoxFuture<'_, Result<Vec<RemoteMailbox>, CoreError>> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
@@ -608,6 +643,7 @@ fn sample_add_request() -> AddAccountRequest {
 }
 
 
+mod append_replay;
 mod attachments;
 mod fetch_body;
 mod integration;

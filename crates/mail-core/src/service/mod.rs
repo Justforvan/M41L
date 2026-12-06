@@ -4,6 +4,7 @@ mod accounts;
 mod attachments;
 mod drafts;
 mod guards;
+mod outbox;
 mod reading;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 use self::guards::{KeyringRollbackGuard, KeyringWriteSync, SlotRestore};
+use self::outbox::OutboxSupervisor;
 use crate::credentials::{CredentialSlot, CredentialStore, WindowsCredentialStore};
 use crate::domain::{
     AccountId, AccountSummary, AccountUnreadCount, AddAccountRequest, AppSnapshot, FolderCounts,
@@ -83,6 +85,7 @@ pub struct CoreHandle {
     fenced_accounts: Arc<StdMutex<HashSet<AccountId>>>,
     removal_hook: Arc<dyn AccountRemovalHook>,
     sync_supervisor: Arc<SyncSupervisor>,
+    outbox_supervisor: Arc<OutboxSupervisor>,
     shut_down: AtomicBool,
     credentials: Arc<dyn CredentialStore>,
     imap: Arc<dyn ImapBackend>,
@@ -153,6 +156,7 @@ impl CoreHandle {
         // Startup orphan-blob GC against live SQLite `attachments` and `local_drafts` references.
         let referenced_blobs = store.list_referenced_blobs().await?;
         let referenced_draft_blobs = store.list_referenced_draft_blobs().await?;
+        let referenced_outbox_blobs = store.list_referenced_outbox_blobs().await?;
         let gc_paths = paths.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = gc_paths.gc_orphan_blobs(&referenced_blobs);
@@ -167,6 +171,7 @@ impl CoreHandle {
                     );
                 }
             }
+            let _ = gc_paths.gc_orphan_outbox_blobs(&referenced_outbox_blobs);
         })
         .await;
 
@@ -193,6 +198,15 @@ impl CoreHandle {
             sync_supervisor.ensure_worker(acct.account_id.clone()).await;
         }
 
+        let outbox_supervisor = Arc::new(OutboxSupervisor::new(
+            paths.clone(),
+            Arc::clone(&store_arc),
+            Arc::clone(&credentials),
+            Arc::clone(&smtp),
+            Arc::clone(&sync_supervisor),
+            refresh_tx.clone(),
+        ));
+
         let remote_image_fetcher = RemoteImageFetcher::new()?;
 
         Ok(Self {
@@ -203,6 +217,7 @@ impl CoreHandle {
             fenced_accounts: Arc::new(StdMutex::new(HashSet::new())),
             removal_hook,
             sync_supervisor,
+            outbox_supervisor,
             shut_down: AtomicBool::new(false),
             credentials,
             imap,
@@ -558,10 +573,11 @@ impl CoreHandle {
         &self.sync_supervisor
     }
 
-    /// Gracefully stops sync workers, checkpoints SQLite WAL (`TRUNCATE`), closes handles, and cleans `tmp/`.
+    /// Gracefully stops outbox and sync workers, checkpoints SQLite WAL (`TRUNCATE`), closes handles, and cleans `tmp/`.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         let _edit_lock = self.keyring_edit_lock.lock().await;
         self.shut_down.store(true, Ordering::SeqCst);
+        self.outbox_supervisor.shutdown_all().await;
         self.sync_supervisor.shutdown_all().await;
         let mut guard = self.store.lock().await;
         let _ = self.control_tx.is_closed();

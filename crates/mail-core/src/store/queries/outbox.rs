@@ -1,0 +1,589 @@
+//! Durable `outbox_items` persistence: insert, CAS state transitions, local Sent completion,
+//! append-to-sent enqueue, and outbox blob reference listing.
+
+use std::collections::HashSet;
+
+use jiff::Timestamp;
+use rusqlite::{Connection as SyncConnection, OptionalExtension, params};
+
+use super::with_read_txn;
+use crate::domain::{
+    AccountId, AttachmentId, DraftId, MessageId, OutboxAttachment, OutboxId, OutboxItem,
+    OutboxState, ThreadId,
+};
+use crate::error::CoreError;
+use crate::store::SqliteStore;
+use crate::store::fts::{sanitize_fts_body, upsert_message_fts_sync};
+use crate::store::sync::recompute_thread_aggregates_sync;
+
+/// Returns the canonical relative outbox EML path for one item.
+pub(crate) fn expected_outbox_eml_path(account_id: &AccountId, outbox_id: &OutboxId) -> String {
+    format!(
+        "outbox_blobs/{}/{}/sent.eml",
+        account_id.as_str(),
+        outbox_id.as_str()
+    )
+}
+
+/// Returns the canonical relative outbox attachment path for one snapshot.
+pub(crate) fn expected_outbox_attachment_path(
+    account_id: &AccountId,
+    outbox_id: &OutboxId,
+    attachment_id: &AttachmentId,
+) -> String {
+    format!(
+        "outbox_blobs/{}/{}/{}.bin",
+        account_id.as_str(),
+        outbox_id.as_str(),
+        attachment_id.as_str()
+    )
+}
+
+/// One copied attachment projected into the local Sent message.
+#[derive(Debug, Clone)]
+pub struct LocalSentAttachment {
+    pub attachment_id: AttachmentId,
+    pub blob_uuid: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
+/// Post-delivery payload that inserts the local Sent message and closes the outbox row.
+#[derive(Debug, Clone)]
+pub struct CompleteOutboxSend {
+    pub account_id: AccountId,
+    pub outbox_id: OutboxId,
+    pub thread_id: Option<ThreadId>,
+    pub message_id: MessageId,
+    pub rfc_message_id: String,
+    pub from_name: String,
+    pub from_address: String,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub subject: String,
+    pub body_plain: String,
+    pub snippet: String,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub size_bytes: u64,
+    pub received_at: String,
+    pub received_at_ms: i64,
+    pub attachments: Vec<LocalSentAttachment>,
+    pub append_to_sent: bool,
+}
+
+fn decode_json_string_list(raw: &str) -> Vec<String> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+fn encode_json_string_list(values: &[String]) -> String {
+    serde_json::to_string(values).unwrap_or_else(|_| String::from("[]"))
+}
+
+fn decode_outbox_attachments(
+    account_id: &AccountId,
+    outbox_id: &OutboxId,
+    raw: &str,
+) -> Vec<OutboxAttachment> {
+    let mut attachments: Vec<OutboxAttachment> = serde_json::from_str(raw).unwrap_or_default();
+    attachments.retain(|att| {
+        att.blob_path == expected_outbox_attachment_path(account_id, outbox_id, &att.attachment_id)
+    });
+    attachments
+}
+
+fn decode_error_code(raw: Option<String>) -> Option<u16> {
+    raw.and_then(|code| code.parse::<u16>().ok())
+}
+
+fn decode_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxItem> {
+    let outbox_raw: String = row.get(0)?;
+    let acct_raw: String = row.get(1)?;
+    let thread_raw: Option<String> = row.get(2)?;
+    let identity_raw: Option<String> = row.get(3)?;
+    let state_raw: String = row.get(11)?;
+    let error_raw: Option<String> = row.get(12)?;
+    let attachments_json: String = row.get(15)?;
+
+    let outbox_id = OutboxId::parse(&outbox_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let account_id = AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let thread_id = match thread_raw {
+        Some(raw) => Some(ThreadId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?),
+        None => None,
+    };
+    let sender_identity_id = match identity_raw {
+        Some(raw) => Some(
+            crate::domain::SenderIdentityId::parse(&raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        ),
+        None => None,
+    };
+
+    Ok(OutboxItem {
+        outbox_id: outbox_id.clone(),
+        account_id: account_id.clone(),
+        thread_id,
+        sender_identity_id,
+        from_display_name: row.get(4)?,
+        from_email: row.get(5)?,
+        rfc_message_id: row.get(6)?,
+        subject: row.get(7)?,
+        to_addrs: decode_json_string_list(&row.get::<_, String>(8)?),
+        cc_addrs: decode_json_string_list(&row.get::<_, String>(9)?),
+        bcc_addrs: decode_json_string_list(&row.get::<_, String>(10)?),
+        state: OutboxState::from_db_str(&state_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        error_code: decode_error_code(error_raw),
+        error_class: row.get(13)?,
+        eml_blob_path: row.get(14)?,
+        attachments: decode_outbox_attachments(&account_id, &outbox_id, &attachments_json),
+        created_at: row.get(16)?,
+        created_at_ms: row.get(17)?,
+        updated_at: row.get(18)?,
+        updated_at_ms: row.get(19)?,
+    })
+}
+
+fn outbox_select_sql() -> &'static str {
+    "SELECT outbox_id, account_id, thread_id, sender_identity_id, from_display_name, \
+            from_email, rfc_message_id, subject, to_addrs, cc_addrs, bcc_addrs, state, \
+            error_code, error_class, eml_blob_path, attachments_json, created_at, \
+            created_at_ms, updated_at, updated_at_ms \
+     FROM outbox_items"
+}
+
+/// Loads one outbox row by id strictly on `ReadPool`.
+pub(crate) fn load_outbox_item_sync(
+    conn: &SyncConnection,
+    outbox_id: &OutboxId,
+) -> rusqlite::Result<Option<OutboxItem>> {
+    with_read_txn(conn, |conn| {
+        conn.query_row(
+            &format!("{} WHERE outbox_id = ?1", outbox_select_sql()),
+            params![outbox_id.as_str()],
+            decode_outbox_row,
+        )
+        .optional()
+    })
+}
+
+fn insert_outbox_item_row(conn: &SyncConnection, item: &OutboxItem) -> rusqlite::Result<()> {
+    let attachments_json =
+        serde_json::to_string(&item.attachments).unwrap_or_else(|_| String::from("[]"));
+    conn.execute(
+        "INSERT INTO outbox_items ( \
+            outbox_id, account_id, thread_id, sender_identity_id, from_display_name, \
+            from_email, rfc_message_id, subject, to_addrs, cc_addrs, bcc_addrs, state, \
+            error_code, error_class, eml_blob_path, attachments_json, created_at, \
+            created_at_ms, updated_at, updated_at_ms \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        params![
+            item.outbox_id.as_str(),
+            item.account_id.as_str(),
+            item.thread_id.as_ref().map(ThreadId::as_str),
+            item.sender_identity_id
+                .as_ref()
+                .map(crate::domain::SenderIdentityId::as_str),
+            item.from_display_name,
+            item.from_email,
+            item.rfc_message_id,
+            item.subject,
+            encode_json_string_list(&item.to_addrs),
+            encode_json_string_list(&item.cc_addrs),
+            encode_json_string_list(&item.bcc_addrs),
+            item.state.as_db_str(),
+            item.error_code.map(|code| code.to_string()),
+            item.error_class,
+            item.eml_blob_path,
+            attachments_json,
+            item.created_at,
+            item.created_at_ms,
+            item.updated_at,
+            item.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+impl SqliteStore {
+    /// Loads one durable outbox row, or `None` when it no longer exists.
+    pub async fn load_outbox_item(
+        &self,
+        outbox_id: &OutboxId,
+    ) -> Result<Option<OutboxItem>, CoreError> {
+        let id = outbox_id.clone();
+        self.read_pool
+            .read("load_outbox_item", move |conn| {
+                load_outbox_item_sync(conn, &id)
+            })
+            .await
+    }
+
+    /// Inserts a Pending outbox row and deletes its draft in one `BEGIN IMMEDIATE` transaction.
+    pub async fn insert_outbox_and_delete_draft(
+        &self,
+        item: OutboxItem,
+        draft_id: DraftId,
+    ) -> Result<(), CoreError> {
+        self.write_immediate_core("insert_outbox_and_delete_draft", move |conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT account_id FROM local_drafts WHERE draft_id = ?1",
+                    params![draft_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| CoreError::from_rusqlite("insert_outbox_and_delete_draft", &err))?;
+            let Some(existing) = existing else {
+                return Err(CoreError::Validation("Draft not found"));
+            };
+            if existing != item.account_id.as_str() {
+                return Err(CoreError::Validation("Draft account mismatch"));
+            }
+            insert_outbox_item_row(conn, &item)
+                .map_err(|err| CoreError::from_rusqlite("insert_outbox_and_delete_draft", &err))?;
+            conn.execute(
+                "DELETE FROM local_drafts WHERE draft_id = ?1",
+                params![draft_id.as_str()],
+            )
+            .map_err(|err| CoreError::from_rusqlite("insert_outbox_and_delete_draft", &err))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Atomically transitions `expected -> next` and returns `true` only for the winning CAS.
+    pub async fn cas_outbox_state(
+        &self,
+        account_id: &AccountId,
+        outbox_id: &OutboxId,
+        expected: OutboxState,
+        next: OutboxState,
+    ) -> Result<bool, CoreError> {
+        let acct = account_id.clone();
+        let id = outbox_id.clone();
+        let now = Timestamp::now();
+        self.write_immediate("cas_outbox_state", move |conn| {
+            let changed = conn.execute(
+                "UPDATE outbox_items SET state = ?1, updated_at = ?2, updated_at_ms = ?3 \
+                 WHERE outbox_id = ?4 AND account_id = ?5 AND state = ?6",
+                params![
+                    next.as_db_str(),
+                    now.to_string(),
+                    now.as_millisecond(),
+                    id.as_str(),
+                    acct.as_str(),
+                    expected.as_db_str(),
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Stores the terse failure detail when the item is still `sending`.
+    pub async fn fail_outbox_send(
+        &self,
+        account_id: &AccountId,
+        outbox_id: &OutboxId,
+        state: OutboxState,
+        error_code: Option<u16>,
+        error_class: &'static str,
+    ) -> Result<bool, CoreError> {
+        let acct = account_id.clone();
+        let id = outbox_id.clone();
+        let now = Timestamp::now();
+        self.write_immediate("fail_outbox_send", move |conn| {
+            let changed = conn.execute(
+                "UPDATE outbox_items SET state = ?1, error_code = ?2, error_class = ?3, \
+                        updated_at = ?4, updated_at_ms = ?5 \
+                 WHERE outbox_id = ?6 AND account_id = ?7 AND state = 'sending'",
+                params![
+                    state.as_db_str(),
+                    error_code.map(|code| code.to_string()),
+                    error_class,
+                    now.to_string(),
+                    now.as_millisecond(),
+                    id.as_str(),
+                    acct.as_str(),
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Deletes one outbox row (used by tests and completion bookkeeping).
+    pub async fn delete_outbox_item(&self, outbox_id: &OutboxId) -> Result<(), CoreError> {
+        let id = outbox_id.clone();
+        self.write_immediate("delete_outbox_item", move |conn| {
+            conn.execute(
+                "DELETE FROM outbox_items WHERE outbox_id = ?1",
+                params![id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Lists every `(account_id, outbox_id)` directory referenced by live outbox rows or pending
+    /// `append_to_sent` ops for startup orphan GC.
+    pub async fn list_referenced_outbox_blobs(
+        &self,
+    ) -> Result<HashSet<(String, String)>, CoreError> {
+        self.read_pool
+            .read("list_referenced_outbox_blobs", |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT account_id, outbox_id FROM outbox_items \
+                     UNION \
+                     SELECT account_id, outbox_id FROM pending_ops \
+                     WHERE op_type = 'append_to_sent' AND outbox_id IS NOT NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Inserts the local Sent message, deletes the outbox row, and optionally enqueues one
+    /// durable `append_to_sent` op in one transaction.
+    pub async fn complete_outbox_send(&self, done: CompleteOutboxSend) -> Result<(), CoreError> {
+        self.write_immediate_core("complete_outbox_send", move |conn| {
+            let state: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM outbox_items WHERE outbox_id = ?1 AND account_id = ?2",
+                    params![done.outbox_id.as_str(), done.account_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+            let Some(state) = state else {
+                return Err(CoreError::Validation("Outbox item not found"));
+            };
+            if state != OutboxState::Sending.as_db_str() {
+                return Err(CoreError::Runtime {
+                    op: "complete_outbox_send",
+                    reason: "outbox_not_sending",
+                });
+            }
+
+            let now = Timestamp::now();
+            let now_ms = now.as_millisecond();
+            let thread_id = resolve_local_sent_thread(
+                conn,
+                &done.account_id,
+                done.thread_id.as_ref(),
+                &done.subject,
+                &done.snippet,
+                now_ms,
+            )
+            .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+
+            conn.execute(
+                "INSERT INTO messages ( \
+                    message_id, account_id, thread_id, standard_folder, \
+                    remote_folder_name, uidvalidity, uid, \
+                    rfc_message_id, in_reply_to, references_json, \
+                    from_name, from_address, to_json, cc_json, \
+                    delivered_to, reply_to, subject, snippet, \
+                    received_at, received_at_ms, size_bytes, \
+                    is_unread, is_starred, has_attachments, \
+                    body_state, bodystructure_json, created_at_ms, updated_at_ms \
+                 ) VALUES ( \
+                    ?1, ?2, ?3, 'sent', \
+                    NULL, NULL, NULL, \
+                    ?4, ?5, ?6, \
+                    ?7, ?8, ?9, ?10, \
+                    NULL, NULL, ?11, ?12, \
+                    ?13, ?14, ?15, \
+                    0, 0, ?16, \
+                    'Cached', NULL, ?17, ?17 \
+                 )",
+                params![
+                    done.message_id.as_str(),
+                    done.account_id.as_str(),
+                    thread_id.as_str(),
+                    done.rfc_message_id,
+                    done.in_reply_to,
+                    encode_json_string_list(&done.references),
+                    done.from_name,
+                    done.from_address,
+                    encode_json_string_list(&done.to_addrs),
+                    encode_json_string_list(&done.cc_addrs),
+                    done.subject,
+                    done.snippet,
+                    done.received_at,
+                    done.received_at_ms,
+                    done.size_bytes as i64,
+                    i64::from(!done.attachments.is_empty()),
+                    now_ms,
+                ],
+            )
+            .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms) \
+                 VALUES (?1, NULL, ?2, ?3)",
+                params![done.message_id.as_str(), done.body_plain, now_ms],
+            )
+            .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+
+            let fts_body = sanitize_fts_body(Some(done.body_plain.as_str()), None);
+            upsert_message_fts_sync(
+                conn,
+                done.message_id.as_str(),
+                &done.from_name,
+                &done.from_address,
+                &done.subject,
+                &fts_body,
+            )
+            .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+
+            for att in &done.attachments {
+                conn.execute(
+                    "INSERT INTO attachments ( \
+                        attachment_id, account_id, message_id, content_id, \
+                        filename, mime_type, size_bytes, is_inline, \
+                        blob_uuid, blob_state, imap_section \
+                     ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 0, ?7, 'Cached', NULL)",
+                    params![
+                        att.attachment_id.as_str(),
+                        done.account_id.as_str(),
+                        done.message_id.as_str(),
+                        att.filename,
+                        att.mime_type,
+                        att.size_bytes as i64,
+                        att.blob_uuid,
+                    ],
+                )
+                .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+            }
+
+            recompute_thread_aggregates_sync(conn, thread_id.as_str(), now_ms)
+                .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+
+            conn.execute(
+                "DELETE FROM outbox_items WHERE outbox_id = ?1",
+                params![done.outbox_id.as_str()],
+            )
+            .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+
+            if done.append_to_sent {
+                conn.execute(
+                    "INSERT INTO pending_ops ( \
+                        account_id, message_id, source_remote_folder, expected_uidvalidity, \
+                        source_uid, rfc_message_id, outbox_id, op_type, payload, created_at_ms \
+                     ) VALUES (?1, ?2, NULL, NULL, NULL, ?3, ?4, 'append_to_sent', '', ?5)",
+                    params![
+                        done.account_id.as_str(),
+                        done.message_id.as_str(),
+                        done.rfc_message_id,
+                        done.outbox_id.as_str(),
+                        now_ms,
+                    ],
+                )
+                .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// Deletes a completed `append_to_sent` op and binds the local Sent row to remote coordinates
+    /// when a UID was resolved.
+    pub async fn complete_append_to_sent(
+        &self,
+        account_id: &AccountId,
+        op_seq: i64,
+        dest_remote_folder: String,
+        dest_uidvalidity: Option<u32>,
+        dest_uid: Option<u32>,
+    ) -> Result<(), CoreError> {
+        let acct = account_id.clone();
+        let now_ms = Timestamp::now().as_millisecond();
+        self.write_immediate_core("complete_append_to_sent", move |conn| {
+            let message_id: Option<String> = conn
+                .query_row(
+                    "SELECT message_id FROM pending_ops WHERE account_id = ?1 AND op_seq = ?2",
+                    params![acct.as_str(), op_seq],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| CoreError::from_rusqlite("complete_append_to_sent", &err))?
+                .flatten();
+            conn.execute(
+                "DELETE FROM pending_ops WHERE account_id = ?1 AND op_seq = ?2",
+                params![acct.as_str(), op_seq],
+            )
+            .map_err(|err| CoreError::from_rusqlite("complete_append_to_sent", &err))?;
+            if let Some(message_id) = message_id
+                && let Some(dest_uidvalidity) = dest_uidvalidity
+            {
+                conn.execute(
+                    "UPDATE messages SET remote_folder_name = ?1, uidvalidity = ?2, uid = ?3, \
+                            standard_folder = 'sent', updated_at_ms = ?4 \
+                     WHERE message_id = ?5",
+                    params![
+                        dest_remote_folder,
+                        dest_uidvalidity,
+                        dest_uid,
+                        now_ms,
+                        message_id
+                    ],
+                )
+                .map_err(|err| CoreError::from_rusqlite("complete_append_to_sent", &err))?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Resolves an existing thread for the local Sent row or inserts a fresh one.
+fn resolve_local_sent_thread(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    requested: Option<&ThreadId>,
+    subject: &str,
+    snippet: &str,
+    now_ms: i64,
+) -> rusqlite::Result<ThreadId> {
+    if let Some(thread_id) = requested {
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT account_id FROM threads WHERE thread_id = ?1",
+                params![thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.as_deref() == Some(account_id.as_str()) {
+            return Ok(thread_id.clone());
+        }
+    }
+
+    let thread_id = ThreadId::new_v7();
+    conn.execute(
+        "INSERT INTO threads ( \
+            thread_id, account_id, subject, snippet, \
+            latest_message_at, latest_message_at_ms, \
+            is_unread, is_starred, message_count, created_at_ms, updated_at_ms \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 0, ?7, ?7)",
+        params![
+            thread_id.as_str(),
+            account_id.as_str(),
+            subject,
+            snippet,
+            Timestamp::from_millisecond(now_ms)
+                .unwrap_or_else(|_| Timestamp::now())
+                .to_string(),
+            now_ms,
+            now_ms,
+        ],
+    )?;
+    Ok(thread_id)
+}

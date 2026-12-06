@@ -968,3 +968,83 @@ async fn composer_save_rejects_account_mismatch_without_dropping_text() {
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn composer_send_validates_preserves_the_draft_and_clears_on_success() {
+    let (root, _paths, core, mut state) = state_with_account("ui-composer-send").await;
+    let draft_id = open_and_create(&mut state).await;
+
+    state.composer.as_mut().expect("composer").save_status = ComposerSaveStatus::Saving;
+    assert_eq!(
+        state.update(Message::ComposerSend).units(),
+        0,
+        "Send stays disabled while a save is in flight"
+    );
+    assert!(!state.composer.as_ref().expect("composer").sending);
+    state.composer.as_mut().expect("composer").save_status = ComposerSaveStatus::Dirty;
+
+    state.composer.as_mut().expect("composer").to_text = String::from("not-an-address");
+    let task = state.update(Message::ComposerSend);
+    assert!(task.units() > 0);
+    assert!(state.composer.as_ref().expect("composer").sending);
+    let result = drive_output(task).await;
+    let _ = state.update(result);
+    assert_eq!(state.error_banner.as_deref(), Some("Invalid To"));
+    assert!(state.composer.is_some(), "invalid Send keeps the draft open");
+    assert!(!state.composer.as_ref().expect("composer").sending);
+    assert!(core.load_draft(&draft_id).await.expect("load").is_some());
+
+    let composer = state.composer.as_mut().expect("composer");
+    composer.to_text = String::from("to@example.test");
+    composer.subject = String::from("Outbox subject");
+    let task = state.update(Message::ComposerSend);
+    assert!(state.composer.as_ref().expect("composer").sending);
+    let result = drive_output(task).await;
+    let _ = state.update(result);
+    assert!(state.composer.is_none(), "accepted send clears the Composer");
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+    assert!(core.load_draft(&draft_id).await.expect("load").is_none());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn composer_send_is_keyboard_reachable_and_busy_blocks_resurrection() {
+    let (root, _paths, core, mut state) = state_with_account("ui-composer-send-busy").await;
+    let _draft_id = open_and_create(&mut state).await;
+
+    let composer = state.composer.as_mut().expect("composer");
+    composer.to_text = String::from("to@example.test");
+    composer.focus = Some(ComposerFocus::Send);
+    let task = state.update(Message::ComposerActivateFocus);
+    assert!(task.units() > 0, "focused Send must dispatch");
+    assert!(state.composer.as_ref().expect("composer").sending);
+
+    assert_eq!(
+        state
+            .update(Message::ComposerFieldChanged(
+                crate::app::ComposerField::Subject,
+                String::from("blocked"),
+            ))
+            .units(),
+        0
+    );
+    assert_eq!(
+        state.composer.as_ref().expect("composer").subject,
+        "",
+        "edits are refused while sending"
+    );
+    assert_eq!(state.update(Message::ComposerBack).units(), 0);
+    assert!(state.composer.is_some());
+    assert_eq!(state.update(Message::ComposerDiscardRequested).units(), 0);
+    assert_eq!(state.update(Message::ComposerAttachRequested).units(), 0);
+    assert!(state.composer.is_some());
+
+    let result = drive_output(task).await;
+    let _ = state.update(result);
+    assert!(state.composer.is_none());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

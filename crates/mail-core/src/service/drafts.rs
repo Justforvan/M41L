@@ -628,7 +628,7 @@ impl CoreHandle {
             .ok_or(CoreError::Validation("No account available"))
     }
 
-    async fn load_account_summary(
+    pub(super) async fn load_account_summary(
         &self,
         account_id: &AccountId,
     ) -> Result<AccountSummary, CoreError> {
@@ -723,7 +723,7 @@ impl CoreHandle {
         Ok(records)
     }
 
-    async fn purge_draft_blobs_best_effort(&self, account_id: &AccountId, draft_id: &DraftId) {
+    pub(super) async fn purge_draft_blobs_best_effort(&self, account_id: &AccountId, draft_id: &DraftId) {
         let paths = self.paths.clone();
         let acct = account_id.clone();
         let did = draft_id.clone();

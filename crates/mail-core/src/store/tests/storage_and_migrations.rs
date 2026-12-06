@@ -11,7 +11,7 @@ use crate::error::{CoreError, StorageErrorKind};
 use crate::store::{
     LATEST_SCHEMA_VERSION, MIGRATION_0001_INIT, MIGRATION_0002_MAILBOX_SYNC,
     MIGRATION_0003_PENDING_OPS, MIGRATION_0004_MESSAGES_FTS, MIGRATION_0005_LOCAL_DRAFTS,
-    SqliteStore, apply_migrations, load_snapshot_sync,
+    MIGRATION_0006_OUTBOX_ITEMS, SqliteStore, apply_migrations, load_snapshot_sync,
 };
 
 #[tokio::test]
@@ -57,6 +57,7 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
             "messages_fts_data",
             "messages_fts_docsize",
             "messages_fts_idx",
+            "outbox_items",
             "pending_ops",
             "remote_folders",
             "sender_identities",
@@ -88,7 +89,7 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
 }
 
 #[tokio::test]
-async fn v4_to_v5_creates_local_drafts_backup_indexes_and_fk_semantics() {
+async fn v4_to_latest_creates_local_drafts_backup_indexes_and_fk_semantics() {
     let (root, paths) = temp_paths("v4-to-v5");
     paths.ensure_protected_dirs().expect("dirs");
 
@@ -124,10 +125,10 @@ async fn v4_to_v5_creates_local_drafts_backup_indexes_and_fk_semantics() {
         .expect("thread");
     }
 
-    let store = SqliteStore::open(paths.clone()).await.expect("migrate v5");
+    let store = SqliteStore::open(paths.clone()).await.expect("migrate to latest");
     assert!(
         paths.db_backup_path().exists(),
-        "v4 -> v5 migration must create a pre-migration backup"
+        "v4 -> latest migration must create a pre-migration backup"
     );
 
     let (version, indexes): (u32, Vec<String>) = store
@@ -144,8 +145,8 @@ async fn v4_to_v5_creates_local_drafts_backup_indexes_and_fk_semantics() {
             Ok((ver, indexes))
         })
         .await
-        .expect("check v5 schema");
-    assert_eq!(version, 5);
+        .expect("check latest schema");
+    assert_eq!(version, LATEST_SCHEMA_VERSION);
     assert!(
         indexes
             .iter()
@@ -259,6 +260,98 @@ async fn v4_to_v5_creates_local_drafts_backup_indexes_and_fk_semantics() {
 }
 
 #[tokio::test]
+async fn v5_to_v6_adds_outbox_items_and_rebuilds_pending_ops() {
+    let (root, paths) = temp_paths("v5-to-v6");
+    paths.ensure_protected_dirs().expect("dirs");
+
+    let acct = AccountId::new_v7();
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open v5 db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        conn.execute_batch(MIGRATION_0001_INIT).expect("v1");
+        conn.execute_batch(MIGRATION_0002_MAILBOX_SYNC).expect("v2");
+        conn.execute_batch(MIGRATION_0003_PENDING_OPS).expect("v3");
+        conn.execute_batch(MIGRATION_0004_MESSAGES_FTS).expect("v4");
+        conn.execute_batch(MIGRATION_0005_LOCAL_DRAFTS).expect("v5");
+        conn.execute_batch("PRAGMA user_version = 5;").expect("ver 5");
+
+        insert_test_account(&conn, acct.as_str()).expect("account");
+        conn.execute(
+            "INSERT INTO pending_ops (account_id, rfc_message_id, op_type, payload, created_at_ms) \
+             VALUES (?1, 'keep@example.test', 'set_read', 'true', 1000)",
+            rusqlite::params![acct.as_str()],
+        )
+        .expect("pending op");
+    }
+
+    let store = SqliteStore::open(paths.clone()).await.expect("migrate v6");
+    assert!(paths.db_backup_path().exists());
+
+    let (version, outbox_columns, pending_columns): (u32, Vec<String>, Vec<String>) = store
+        .read_pool()
+        .read("check_v6_schema", |conn| {
+            let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            let outbox_columns = table_columns(conn, "outbox_items")?;
+            let pending_columns = table_columns(conn, "pending_ops")?;
+            Ok((ver, outbox_columns, pending_columns))
+        })
+        .await
+        .expect("check v6 schema");
+    assert_eq!(version, 6);
+    assert!(outbox_columns.contains(&String::from("eml_blob_path")));
+    assert!(outbox_columns.contains(&String::from("rfc_message_id")));
+    assert!(pending_columns.contains(&String::from("outbox_id")));
+
+    let preserved: i64 = store
+        .read_pool()
+        .read("check_preserved_pending", |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pending_ops WHERE op_type = 'set_read'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("preserved op");
+    assert_eq!(preserved, 1);
+
+    let acct_str = acct.as_str().to_owned();
+    store
+        .write_immediate("insert_append_op", move |conn| {
+            conn.execute(
+                "INSERT INTO pending_ops (account_id, rfc_message_id, outbox_id, op_type, payload, created_at_ms) \
+                 VALUES (?1, 'sent@example.test', '00000000-0000-7000-8000-000000000001', 'append_to_sent', '', 1001)",
+                rusqlite::params![acct_str],
+            )
+        })
+        .await
+        .expect("append_to_sent accepted");
+
+    let bad = store
+        .write_immediate("insert_bad_op", {
+            let acct = acct.as_str().to_owned();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO pending_ops (account_id, op_type, payload, created_at_ms) \
+                     VALUES (?1, 'unknown_op', '', 1002)",
+                    rusqlite::params![acct],
+                )
+            }
+        })
+        .await;
+    assert!(bad.is_err(), "unknown op types must be rejected");
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn table_columns(conn: &SyncConnection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+    stmt.query_map([], |row| row.get::<_, String>(1))?
+        .collect()
+}
+
+#[tokio::test]
 async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
     let (root, paths) = temp_paths("pre-mig");
     paths.ensure_protected_dirs().expect("dirs");
@@ -285,6 +378,7 @@ async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
             MIGRATION_0003_PENDING_OPS,
             MIGRATION_0004_MESSAGES_FTS,
             MIGRATION_0005_LOCAL_DRAFTS,
+            MIGRATION_0006_OUTBOX_ITEMS,
         )
         .expect_err("broken SQL must fail");
         let _ = err;

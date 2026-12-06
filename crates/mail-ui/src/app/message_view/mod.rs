@@ -52,6 +52,7 @@ pub const BROWSER_FALLBACK_NOTICE: &str =
 pub enum QuickReplyFocus {
     Body,
     Expand,
+    Send,
 }
 
 /// Whether the dock created a fresh row or reopened an existing QuickReply.
@@ -95,6 +96,7 @@ pub struct QuickReplyState {
     pub pending_leave: Option<QuickReplyLeave>,
     pub expand_pending: bool,
     pub promoting: bool,
+    pub sending: bool,
 }
 
 impl QuickReplyState {
@@ -118,6 +120,7 @@ impl QuickReplyState {
             pending_leave: None,
             expand_pending: false,
             promoting: false,
+            sending: false,
         }
     }
 
@@ -1154,7 +1157,12 @@ impl AppState {
             return Task::none();
         }
         let state = &mut self.message_view.quick_reply;
-        if state.preparing || state.promoting || state.expand_pending || state.draft.is_none() {
+        if state.preparing
+            || state.promoting
+            || state.expand_pending
+            || state.sending
+            || state.draft.is_none()
+        {
             return Task::none();
         }
         state.body.perform(action);
@@ -1193,6 +1201,7 @@ impl AppState {
             || state.preparing
             || !state.dirty
             || state.promoting
+            || state.sending
         {
             return Task::none();
         }
@@ -1227,6 +1236,9 @@ impl AppState {
         }
         let state = &self.message_view.quick_reply;
         if state.draft_id() != Some(&draft_id) || state.save_seq != seq {
+            return Task::none();
+        }
+        if state.sending {
             return Task::none();
         }
         match result {
@@ -1279,7 +1291,12 @@ impl AppState {
             return Task::none();
         }
         let state = &mut self.message_view.quick_reply;
-        if state.preparing || state.promoting || state.expand_pending || state.draft.is_none() {
+        if state.preparing
+            || state.promoting
+            || state.expand_pending
+            || state.sending
+            || state.draft.is_none()
+        {
             return Task::none();
         }
         if state.dirty {
@@ -1288,6 +1305,68 @@ impl AppState {
             return self.spawn_quick_reply_save(seq);
         }
         self.spawn_quick_reply_promote()
+    }
+
+    pub(in crate::app) fn handle_quick_reply_send(&mut self) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.surface != ActiveSurface::MessageView
+        {
+            return Task::none();
+        }
+        let state = &mut self.message_view.quick_reply;
+        if state.preparing
+            || state.promoting
+            || state.expand_pending
+            || state.sending
+            || state.save_status == ComposerSaveStatus::Saving
+            || state.draft.is_none()
+        {
+            return Task::none();
+        }
+        let Some(request) = quick_reply_save_request(state) else {
+            return Task::none();
+        };
+        let Some(draft_id) = state.draft_id().cloned() else {
+            return Task::none();
+        };
+        state.sending = true;
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.send_draft(request)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |result| Message::QuickReplySent(draft_id, result),
+        )
+    }
+
+    pub(in crate::app) fn handle_quick_reply_sent(
+        &mut self,
+        draft_id: DraftId,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        if self.shutting_down || self.surface != ActiveSurface::MessageView {
+            return Task::none();
+        }
+        if self.message_view.quick_reply.draft_id() != Some(&draft_id) {
+            return Task::none();
+        }
+        match result {
+            Ok(()) => {
+                self.error_banner = None;
+                self.clear_quick_reply();
+                Task::batch([
+                    self.reload_thread_detail_task(),
+                    self.reload_mailbox_data_task(),
+                ])
+            }
+            Err(err) => {
+                self.message_view.quick_reply.sending = false;
+                self.error_banner = Some(err);
+                Task::none()
+            }
+        }
     }
 
     fn spawn_quick_reply_promote(&mut self) -> Task<Message> {
@@ -1447,7 +1526,8 @@ impl AppState {
             return None;
         }
         let state = &mut self.message_view.quick_reply;
-        if state.pending_leave.is_some() || state.promoting || state.expand_pending {
+        if state.pending_leave.is_some() || state.promoting || state.expand_pending || state.sending
+        {
             return Some(Task::none());
         }
         if state.preparing {
@@ -1496,7 +1576,8 @@ impl AppState {
 
     fn prepare_quick_reply_for_merge_reload(&mut self) -> Option<Task<Message>> {
         let state = &mut self.message_view.quick_reply;
-        if state.pending_leave.is_some() || state.promoting || state.expand_pending {
+        if state.pending_leave.is_some() || state.promoting || state.expand_pending || state.sending
+        {
             return Some(Task::none());
         }
         if state.dirty {
@@ -1521,10 +1602,14 @@ impl AppState {
             return Task::none();
         }
         let state = &mut self.message_view.quick_reply;
-        if state.preparing || state.draft.is_none() {
+        if state.preparing || state.draft.is_none() || state.sending {
             return Task::none();
         }
-        let order = [QuickReplyFocus::Body, QuickReplyFocus::Expand];
+        let order = [
+            QuickReplyFocus::Body,
+            QuickReplyFocus::Expand,
+            QuickReplyFocus::Send,
+        ];
         let next = match state.focus {
             Some(current) => match order.iter().position(|focus| *focus == current) {
                 Some(index) => {
@@ -1539,7 +1624,9 @@ impl AppState {
         state.focus = Some(next);
         match next {
             QuickReplyFocus::Body => operation::focus(state.body_id.clone()),
-            QuickReplyFocus::Expand => operation::focus(state.blur_id.clone()),
+            QuickReplyFocus::Expand | QuickReplyFocus::Send => {
+                operation::focus(state.blur_id.clone())
+            }
         }
     }
 
@@ -1550,10 +1637,11 @@ impl AppState {
     }
 
     pub(in crate::app) fn handle_quick_reply_activate_focus(&mut self) -> Task<Message> {
-        if self.message_view.quick_reply.focus == Some(QuickReplyFocus::Expand) {
-            return self.handle_quick_reply_expand();
+        match self.message_view.quick_reply.focus {
+            Some(QuickReplyFocus::Expand) => self.handle_quick_reply_expand(),
+            Some(QuickReplyFocus::Send) => self.handle_quick_reply_send(),
+            _ => Task::none(),
         }
-        Task::none()
     }
 
     pub(in crate::app) fn handle_quick_reply_thread_merged(&mut self) -> Task<Message> {

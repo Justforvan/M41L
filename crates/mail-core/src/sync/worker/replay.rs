@@ -185,6 +185,10 @@ async fn replay_one(
     op: &PendingOpRecord,
     drain: &mut Drain,
 ) -> Result<(), CoreError> {
+    if op.op_type == PendingOpType::AppendToSent {
+        return replay_append_to_sent(ctx, session, cursors, op, drain).await;
+    }
+
     let (Some(source), Some(expected_uidvalidity), Some(uid)) = (
         op.source_remote_folder.as_deref(),
         op.expected_uidvalidity,
@@ -338,7 +342,154 @@ async fn replay_one(
             };
             confirm(ctx, op, confirmed, drain).await
         }
+        PendingOpType::AppendToSent => {
+            // Handled before the coordinate guard; unreachable for this match.
+            Ok(())
+        }
     }
+}
+
+/// Appends the stored `sent.eml` to the mapped Sent folder, resolves coordinates when available,
+/// deletes the op, and prunes the outbox snapshot directory after commit. Any failure leaves the
+/// op queued for the next sync.
+async fn replay_append_to_sent(
+    ctx: &WorkerContext,
+    session: &mut dyn ImapSyncSession,
+    cursors: &[FolderSyncCursor],
+    op: &PendingOpRecord,
+    drain: &mut Drain,
+) -> Result<(), CoreError> {
+    let Some(sent_folder) = cursors
+        .iter()
+        .find(|cursor| cursor.standard_folder == StandardFolder::Sent)
+        .map(|cursor| cursor.remote_folder_name.clone())
+    else {
+        log_op(ctx, op, "append_deferred_missing_sent_folder");
+        return Ok(());
+    };
+    let Some(outbox_id) = op.outbox_id.clone() else {
+        log_op(ctx, op, "append_deferred_missing_outbox_id");
+        return Ok(());
+    };
+
+    let eml = {
+        let paths = ctx.paths.clone();
+        let acct = ctx.account_id.clone();
+        let oid = outbox_id.clone();
+        tokio::task::spawn_blocking(move || paths.read_outbox_eml_verified(&acct, &oid))
+            .await
+            .map_err(|_| CoreError::Runtime {
+                op: "replay_append_read",
+                reason: "eml_read_task_panicked",
+            })??
+    };
+    let Some(eml) = eml else {
+        log_op(ctx, op, "append_deferred_missing_eml");
+        return Ok(());
+    };
+
+    match session.append_message(&sent_folder, &eml).await {
+        Ok(()) => {}
+        Err(err) if is_rejected(&err) => {
+            tracing::warn!(
+                target: "mail_core::replay",
+                account_id = %ctx.account_id,
+                op_seq = op.op_seq,
+                "append_rejected"
+            );
+            log_op(ctx, op, "append_rejected");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    }
+
+    // The APPEND was confirmed; coordinate lookup is best-effort so a transient failure here
+    // never leaves the op queued for a duplicate second append.
+    drain.selected = None;
+    let (dest_uidvalidity, dest_uid) = match session.select_mailbox(&sent_folder).await {
+        Ok(selected) => {
+            let uid = match op.rfc_message_id.as_deref() {
+                Some(rfc_id) => match session.uid_search_message_id(rfc_id).await {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        match with_store!(ctx, "replay_append_bound_uids", |store| store
+                            .lookup_existing_messages_by_uid(
+                                &ctx.account_id,
+                                &sent_folder,
+                                selected.uidvalidity,
+                                &candidates,
+                            )) {
+                            Ok(bound) => candidates
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|uid| !bound.contains_key(uid)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "mail_core::replay",
+                                    account_id = %ctx.account_id,
+                                    op_seq = op.op_seq,
+                                    error = %err,
+                                    "append_coordinate_lookup_failed"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mail_core::replay",
+                            account_id = %ctx.account_id,
+                            op_seq = op.op_seq,
+                            error = %err,
+                            "append_uid_search_failed"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            (Some(selected.uidvalidity), uid)
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "mail_core::replay",
+                account_id = %ctx.account_id,
+                op_seq = op.op_seq,
+                error = %err,
+                "append_sent_examine_failed"
+            );
+            (None, None)
+        }
+    };
+
+    with_store!(ctx, "replay_append_complete", |store| store
+        .complete_append_to_sent(
+            &ctx.account_id,
+            op.op_seq,
+            sent_folder.clone(),
+            dest_uidvalidity,
+            dest_uid,
+        ))?;
+    drain.outcome.local_changed = true;
+
+    let paths = ctx.paths.clone();
+    let acct = ctx.account_id.clone();
+    let oid = outbox_id;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = paths.purge_outbox_blobs(&acct, &oid) {
+            tracing::warn!(
+                target: "mail_core::replay",
+                account_id = %acct,
+                outbox_id = %oid,
+                error = %err,
+                "append_outbox_blob_cleanup_failed"
+            );
+        }
+    })
+    .await;
+    log_op(ctx, op, "append_completed");
+    Ok(())
 }
 
 /// `EXAMINE dest` + `UID SEARCH HEADER Message-ID`, returning `(dest_uidvalidity, highest UID not

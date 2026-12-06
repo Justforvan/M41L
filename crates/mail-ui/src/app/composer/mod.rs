@@ -11,8 +11,8 @@ use iced::keyboard;
 use iced::widget::{Id, operation, text_editor};
 use iced::{Task, window};
 use mail_core::domain::{
-    AccountId, AttachmentId, DraftAttachment, DraftId, DraftPrefill, LocalDraft,
-    SaveDraftRequest, SenderIdentityId, ThreadId,
+    AccountId, AttachmentId, DraftAttachment, DraftId, DraftPrefill, LocalDraft, SaveDraftRequest,
+    SenderIdentityId, ThreadId,
 };
 
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
@@ -57,6 +57,7 @@ pub enum ComposerFocus {
     AttachmentRemove(usize),
     Attach,
     Discard,
+    Send,
 }
 
 /// State owned by `ActiveSurface::Composer`.
@@ -97,6 +98,7 @@ pub struct ComposerState {
     pub save_status: ComposerSaveStatus,
     pub pending_exit: bool,
     pub discarding: bool,
+    pub sending: bool,
 }
 
 impl ComposerState {
@@ -143,6 +145,7 @@ impl ComposerState {
             save_status: ComposerSaveStatus::Idle,
             pending_exit: false,
             discarding: false,
+            sending: false,
         }
     }
 }
@@ -353,7 +356,7 @@ impl AppState {
         let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
-        if composer.preparing || composer.discarding {
+        if composer.preparing || composer.discarding || composer.sending {
             return Task::none();
         }
         composer.body.perform(action);
@@ -377,7 +380,7 @@ impl AppState {
         let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
-        if composer.preparing || composer.discarding {
+        if composer.preparing || composer.discarding || composer.sending {
             return Task::none();
         }
         match field {
@@ -411,7 +414,7 @@ impl AppState {
         let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
-        if composer.preparing || composer.discarding {
+        if composer.preparing || composer.discarding || composer.sending {
             return Task::none();
         }
         if composer.from_identity.as_ref() == Some(&identity_id) {
@@ -426,7 +429,7 @@ impl AppState {
         let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
-        if composer.preparing || composer.discarding {
+        if composer.preparing || composer.discarding || composer.sending {
             return Task::none();
         }
         composer.show_cc = !composer.show_cc;
@@ -440,7 +443,7 @@ impl AppState {
         let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
-        if composer.preparing || composer.discarding {
+        if composer.preparing || composer.discarding || composer.sending {
             return Task::none();
         }
         composer.show_bcc = !composer.show_bcc;
@@ -484,6 +487,9 @@ impl AppState {
         let Some(composer) = self.composer.as_ref() else {
             return Task::none();
         };
+        if composer.sending {
+            return Task::none();
+        }
         let Some(focus) = composer.focus else {
             return Task::none();
         };
@@ -503,14 +509,13 @@ impl AppState {
                     .and_then(|composer| composer.attachments.get(index))
                     .map(|attachment| attachment.attachment_id.clone());
                 match attachment_id {
-                    Some(attachment_id) => {
-                        self.handle_composer_remove_attachment(attachment_id)
-                    }
+                    Some(attachment_id) => self.handle_composer_remove_attachment(attachment_id),
                     None => Task::none(),
                 }
             }
             ComposerFocus::Attach => self.handle_composer_attach_requested(),
             ComposerFocus::Discard => self.handle_composer_discard(),
+            ComposerFocus::Send => self.handle_composer_send(),
             ComposerFocus::To
             | ComposerFocus::Cc
             | ComposerFocus::Bcc
@@ -607,6 +612,7 @@ impl AppState {
             || composer.preparing
             || !composer.dirty
             || composer.discarding
+            || composer.sending
         {
             return Task::none();
         }
@@ -648,6 +654,9 @@ impl AppState {
         if composer.draft_id != draft_id || seq != composer.save_seq {
             return Task::none();
         }
+        if composer.sending {
+            return Task::none();
+        }
 
         match result {
             Ok(_) => {
@@ -669,6 +678,66 @@ impl AppState {
         Task::none()
     }
 
+    pub(in crate::app) fn handle_composer_send(&mut self) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.surface != ActiveSurface::Composer {
+            return Task::none();
+        }
+        let Some(composer) = self.composer.as_mut() else {
+            return Task::none();
+        };
+        if composer.preparing
+            || composer.sending
+            || composer.discarding
+            || composer.save_status == ComposerSaveStatus::Saving
+        {
+            return Task::none();
+        }
+        let Some(request) = composer_save_request(composer) else {
+            return Task::none();
+        };
+        let draft_id = composer.draft_id.clone();
+        composer.sending = true;
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.send_draft(request)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |result| Message::ComposerSent(draft_id, result),
+        )
+    }
+
+    pub(in crate::app) fn handle_composer_sent(
+        &mut self,
+        draft_id: DraftId,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        if self.shutting_down || self.surface != ActiveSurface::Composer {
+            return Task::none();
+        }
+        let Some(composer) = self.composer.as_ref() else {
+            return Task::none();
+        };
+        if composer.draft_id != draft_id {
+            return Task::none();
+        }
+        match result {
+            Ok(()) => {
+                self.error_banner = None;
+                self.leave_composer_to_return()
+            }
+            Err(err) => {
+                if let Some(composer) = self.composer.as_mut() {
+                    composer.sending = false;
+                }
+                self.error_banner = Some(err);
+                Task::none()
+            }
+        }
+    }
+
     pub(in crate::app) fn handle_composer_back(&mut self) -> Task<Message> {
         if self.shutting_down {
             return Task::none();
@@ -681,11 +750,12 @@ impl AppState {
         let user_edited = composer.user_edited;
         let dirty = composer.dirty;
         let discarding = composer.discarding;
+        let sending = composer.sending;
         let pending_exit = composer.pending_exit;
         let draft_id = composer.draft_id.clone();
         let seq = composer.save_seq;
 
-        if pending_exit || discarding {
+        if pending_exit || discarding || sending {
             return Task::none();
         }
 
@@ -734,7 +804,7 @@ impl AppState {
                 return self.leave_composer_to_return();
             }
         }
-        if composer.discarding {
+        if composer.discarding || composer.sending {
             return Task::none();
         }
         let draft_id = composer.draft_id.clone();
@@ -796,7 +866,7 @@ impl AppState {
         let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
-        if composer.preparing || composer.discarding {
+        if composer.preparing || composer.discarding || composer.sending {
             return Task::none();
         }
         composer.attachment_seq = composer.attachment_seq.wrapping_add(1);
@@ -828,6 +898,7 @@ impl AppState {
         if composer.draft_id != draft_id
             || composer.attachment_seq != seq
             || composer.preparing
+            || composer.sending
         {
             return Task::none();
         }
@@ -901,7 +972,7 @@ impl AppState {
         let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
-        if composer.preparing {
+        if composer.preparing || composer.sending {
             return Task::none();
         }
         let draft_id = composer.draft_id.clone();
@@ -1112,11 +1183,10 @@ fn composer_focus_order(composer: &ComposerState) -> Vec<ComposerFocus> {
     }
     order.push(ComposerFocus::Subject);
     order.push(ComposerFocus::Body);
-    order.extend(
-        (0..composer.attachments.len()).map(ComposerFocus::AttachmentRemove),
-    );
+    order.extend((0..composer.attachments.len()).map(ComposerFocus::AttachmentRemove));
     order.push(ComposerFocus::Attach);
     order.push(ComposerFocus::Discard);
+    order.push(ComposerFocus::Send);
     order
 }
 
@@ -1150,9 +1220,7 @@ pub(in crate::app) fn map_composer_key_event(
                 1
             }))
         }
-        keyboard::Key::Named(keyboard::key::Named::Escape) => {
-            Some(Message::ComposerClearFocus)
-        }
+        keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::ComposerClearFocus),
         keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space)
         | keyboard::Key::Character(" ") => Some(Message::ComposerActivateFocus),
         _ => None,

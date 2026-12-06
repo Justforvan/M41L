@@ -20,8 +20,10 @@ pub(crate) mod sync;
 mod tests;
 
 pub use queries::{ConfirmedMove, NewAccountRecord, PendingOpRecord, UpdateAccountConnectionRecord};
+pub use queries::{CompleteOutboxSend, LocalSentAttachment};
 pub(crate) use queries::{
-    AttachmentFetchTarget, DraftSeedSource, expected_draft_blob_path, inspect_account_removal_sync,
+    AttachmentFetchTarget, DraftSeedSource, expected_draft_blob_path,
+    expected_outbox_attachment_path, expected_outbox_eml_path, inspect_account_removal_sync,
     load_account_summary_sync,
     load_attachment_fetch_target_sync, load_attachment_fetch_targets_for_message_sync,
     load_inline_cid_attachments_sync, load_local_draft_sync,
@@ -33,7 +35,7 @@ pub(crate) use queries::{
 };
 
 /// Current local SQLite schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 5;
+pub const LATEST_SCHEMA_VERSION: u32 = 6;
 
 pub(crate) const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
 pub(crate) const MIGRATION_0002_MAILBOX_SYNC: &str =
@@ -44,6 +46,8 @@ pub(crate) const MIGRATION_0004_MESSAGES_FTS: &str =
     include_str!("migrations/0004_messages_fts.sql");
 pub(crate) const MIGRATION_0005_LOCAL_DRAFTS: &str =
     include_str!("migrations/0005_local_drafts.sql");
+pub(crate) const MIGRATION_0006_OUTBOX_ITEMS: &str =
+    include_str!("migrations/0006_outbox_items.sql");
 const READ_POOL_MAX_CONNECTIONS: usize = 4;
 
 /// Bounded pool of read-only `rusqlite` connections (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
@@ -209,6 +213,7 @@ impl SqliteStore {
                     MIGRATION_0003_PENDING_OPS,
                     MIGRATION_0004_MESSAGES_FTS,
                     MIGRATION_0005_LOCAL_DRAFTS,
+                    MIGRATION_0006_OUTBOX_ITEMS,
                 )
             })
             .await
@@ -381,6 +386,7 @@ fn apply_migrations(
     v3_sql: &str,
     v4_sql: &str,
     v5_sql: &str,
+    v6_sql: &str,
 ) -> rusqlite::Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version >= LATEST_SCHEMA_VERSION {
@@ -417,6 +423,11 @@ fn apply_migrations(
         if version == 4 {
             conn.execute_batch(v5_sql)?;
             conn.execute_batch("PRAGMA user_version = 5;")?;
+            version = 5;
+        }
+        if version == 5 {
+            conn.execute_batch(v6_sql)?;
+            conn.execute_batch("PRAGMA user_version = 6;")?;
         }
         Ok(())
     })();

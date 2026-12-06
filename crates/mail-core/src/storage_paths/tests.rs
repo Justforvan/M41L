@@ -11,7 +11,7 @@ use super::{
 };
 use std::collections::HashSet;
 
-use crate::domain::{AccountId, AttachmentId, DraftId};
+use crate::domain::{AccountId, AttachmentId, DraftId, OutboxId};
 use crate::error::CoreError;
 
 fn unique_temp_dir(label: &str) -> std::path::PathBuf {
@@ -635,6 +635,62 @@ fn purge_account_blobs_records_skipped_locked_for_locked_nested_dirs_and_purges_
         .expect("unlocked dirs purge cleanly");
     assert_eq!(cleanup_report.skipped_locked, 0);
     assert!(!blobs_acct.exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn outbox_blobs_write_read_gc_keep_referenced_and_purge_per_item() {
+    let root = unique_temp_dir("outbox-blobs");
+    let paths = AppPaths::from_root(root.join("m41-mail"));
+    paths.ensure_protected_dirs().expect("ensure dirs");
+
+    let acct = AccountId::new_v7();
+    let keep = OutboxId::new_v7();
+    let drop = OutboxId::new_v7();
+    let attachment = AttachmentId::new_v7();
+
+    let eml_path = paths
+        .write_outbox_eml_atomic(&acct, &keep, b"Subject: keep")
+        .expect("write eml");
+    paths
+        .write_outbox_attachment_atomic(&acct, &keep, &attachment, b"attachment")
+        .expect("write attachment");
+    paths
+        .write_outbox_eml_atomic(&acct, &drop, b"Subject: drop")
+        .expect("write drop eml");
+    let leftover_part = eml_path.with_extension("eml.part");
+    std::fs::write(&leftover_part, b"partial").expect("write part");
+
+    assert_eq!(
+        paths
+            .read_outbox_eml_verified(&acct, &keep)
+            .expect("read eml"),
+        Some(b"Subject: keep".to_vec())
+    );
+    assert_eq!(
+        paths
+            .read_outbox_attachment_verified(&acct, &keep, &attachment)
+            .expect("read attachment"),
+        Some(b"attachment".to_vec())
+    );
+    assert!(paths.outbox_eml_exists(&acct, &keep));
+
+    let mut referenced = HashSet::new();
+    referenced.insert((acct.as_str().to_owned(), keep.as_str().to_owned()));
+    let report = paths
+        .gc_orphan_outbox_blobs(&referenced)
+        .expect("outbox gc");
+    assert!(report.removed_files >= 1);
+    assert!(paths.outbox_blob_dir(&acct, &keep).exists());
+    assert!(!paths.outbox_blob_dir(&acct, &drop).exists());
+    assert!(!leftover_part.exists(), "kept dirs still sweep .part files");
+
+    let purge = paths
+        .purge_outbox_blobs(&acct, &keep)
+        .expect("purge outbox item");
+    assert!(purge.removed_files >= 2);
+    assert!(!paths.outbox_blob_dir(&acct, &keep).exists());
 
     let _ = std::fs::remove_dir_all(&root);
 }

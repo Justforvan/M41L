@@ -72,40 +72,59 @@ pub(super) fn tooltip_icon_button<'a>(
         .into()
 }
 
-/// Disabled Send pill shared by the Composer and the inline Quick Reply dock.
-pub(super) fn disabled_send_pill<'a>() -> Element<'a, Message> {
-    tooltip(
-        button(
-            row![
-                icons::icon(icons::IconKind::Send, icons::ICON_SIZE_SM, tokens::INK_MUTED),
-                text("Send")
-                    .size(tokens::LABEL_LG.size)
-                    .line_height(tokens::LABEL_LG.line_height)
-                    .font(tokens::LABEL_LG.font)
-                    .color(tokens::INK_MUTED),
-            ]
-            .height(Fill)
-            .spacing(tokens::SPACE_2)
-            .align_y(Alignment::Center),
-        )
-        .height(tokens::MIN_TAP_TARGET)
-        .padding(Padding {
-            top: 0.0,
-            bottom: 0.0,
-            left: tokens::SPACE_4,
-            right: tokens::SPACE_4,
-        })
-        .style(|_theme, status| send_pill_style(status))
-        .on_press_maybe(None),
-        text("Send will be available when the Outbox is ready")
-            .size(tokens::LABEL_MD.size)
-            .line_height(tokens::LABEL_MD.line_height)
-            .font(tokens::LABEL_MD.font)
-            .color(tokens::INK_PRIMARY),
-        tooltip::Position::Top,
+/// Primary Send pill shared by the Composer and the inline Quick Reply dock.
+pub(super) fn send_pill<'a>(
+    enabled: bool,
+    sending: bool,
+    focused: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let label = if sending { "Sending" } else { "Send" };
+    let ink = if enabled {
+        tokens::ON_PRIMARY
+    } else {
+        tokens::INK_MUTED
+    };
+    let btn = button(
+        row![
+            icons::icon(icons::IconKind::Send, icons::ICON_SIZE_SM, ink),
+            text(label)
+                .size(tokens::LABEL_LG.size)
+                .line_height(tokens::LABEL_LG.line_height)
+                .font(tokens::LABEL_LG.font)
+                .color(ink),
+        ]
+        .height(Fill)
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center),
     )
-    .style(|_theme| icon_tooltip_style())
-    .into()
+    .height(tokens::MIN_TAP_TARGET)
+    .padding(Padding {
+        top: 0.0,
+        bottom: 0.0,
+        left: tokens::SPACE_4,
+        right: tokens::SPACE_4,
+    })
+    .style(move |_theme, status| {
+        let mut style = if enabled {
+            primary_pill_style(status)
+        } else {
+            send_pill_style(status)
+        };
+        if enabled && focused {
+            style.border = Border {
+                color: tokens::INK_PRIMARY,
+                width: tokens::FOCUS_RING_WIDTH,
+                radius: tokens::RADIUS_FULL.into(),
+            };
+        }
+        style
+    });
+    if enabled {
+        btn.on_press(on_press).into()
+    } else {
+        btn.on_press_maybe(None).into()
+    }
 }
 
 fn send_pill_style(_status: button::Status) -> button::Style {

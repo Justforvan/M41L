@@ -3,6 +3,7 @@ mod edit;
 mod edit_concurrency;
 mod identities;
 mod onboarding;
+mod outbox;
 mod removal;
 mod removal_races;
 

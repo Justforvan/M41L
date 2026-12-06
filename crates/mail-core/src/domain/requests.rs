@@ -2,9 +2,7 @@
 
 use rustls::pki_types::ServerName;
 
-use super::{
-    AccountId, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval, TlsMode,
-};
+use super::{AccountId, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval, TlsMode};
 use crate::credentials::SecretString;
 use crate::error::CoreError;
 
@@ -71,9 +69,9 @@ pub enum AccountPreferenceUpdate {
 pub fn validate_email_address(email: &str) -> Result<(), CoreError> {
     if email.is_empty()
         || email.len() > 254
-        || email
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | '"' | '\\'))
+        || email.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | '"' | '\\')
+        })
     {
         return Err(CoreError::Validation("Invalid From email address"));
     }
@@ -112,6 +110,74 @@ pub fn validate_email_address(email: &str) -> Result<(), CoreError> {
     }
 
     Ok(())
+}
+
+/// Validated recipient lists split and normalized from raw `To`/`Cc`/`Bcc` entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidatedRecipients {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+}
+
+impl ValidatedRecipients {
+    /// Returns every envelope recipient (`To` then `Cc` then `Bcc`) in stable order.
+    pub fn envelope_recipients(&self) -> Vec<String> {
+        self.to
+            .iter()
+            .chain(self.cc.iter())
+            .chain(self.bcc.iter())
+            .cloned()
+            .collect()
+    }
+}
+
+/// Splits every raw entry on comma or semicolon, validates each address, and returns the terse
+/// `Invalid To`/`Invalid Cc`/`Invalid Bcc` class for the first failing field.
+pub fn parse_recipient_lists(
+    to: &[String],
+    cc: &[String],
+    bcc: &[String],
+) -> Result<ValidatedRecipients, CoreError> {
+    let to = parse_recipient_field(to, "Invalid To")?;
+    let cc = parse_recipient_field(cc, "Invalid Cc")?;
+    let bcc = parse_recipient_field(bcc, "Invalid Bcc")?;
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return Err(CoreError::Validation("Invalid To"));
+    }
+    Ok(ValidatedRecipients { to, cc, bcc })
+}
+
+fn parse_recipient_field(
+    values: &[String],
+    invalid: &'static str,
+) -> Result<Vec<String>, CoreError> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in values {
+        for part in raw.split([',', ';']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidate = recipient_address_token(trimmed);
+            validate_email_address(candidate).map_err(|_| CoreError::Validation(invalid))?;
+            if seen.insert(candidate.to_ascii_lowercase()) {
+                out.push(candidate.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Accepts bare addresses and `Display Name <address>` forms, returning the bare address.
+fn recipient_address_token(raw: &str) -> &str {
+    if let (Some(open), Some(close)) = (raw.rfind('<'), raw.rfind('>'))
+        && open < close
+    {
+        return raw[open + 1..close].trim();
+    }
+    raw
 }
 
 /// Validates an IMAP/SMTP hostname or IP literal acceptable for strict TLS SNI verification.
