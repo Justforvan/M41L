@@ -235,15 +235,10 @@ impl AppState {
             left: tokens::SPACE_6,
             right: tokens::SPACE_6,
         })
-        .style(move |_theme, status| {
-            let mut style = primary_pill_style(status);
-            if self.sign_in_focused(&SignInFocus::Connect) {
-                style.border.color = tokens::PRIMARY;
-                style.border.width = tokens::FOCUS_RING_WIDTH;
-            }
-            style
-        })
+        .style(|_theme, status| primary_pill_style(status))
         .on_press_maybe((!self.sign_in.connecting).then_some(Message::ConnectSubmitted));
+        // A PRIMARY border on the PRIMARY fill is invisible; the ring belongs outside the pill.
+        let primary_btn = focus_ring(primary_btn, self.sign_in_focused(&SignInFocus::Connect));
 
         if has_accounts {
             let cancel_btn = button(

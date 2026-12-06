@@ -317,6 +317,10 @@ impl AppState {
                 Message::ToggleStarredFilter,
             ));
         }
+        if self.mailbox_stream_skeleton_active() {
+            // The stream renders skeleton rows, so Reset, rows, and pagination are not built.
+            return stops;
+        }
         if all_clear {
             // The empty state owns the only Compose CTA while All Clear is visible.
             stops.push(stop(

@@ -139,22 +139,15 @@ pub(super) fn send_pill<'a>(
         right: tokens::SPACE_4,
     })
     .style(move |_theme, status| {
-        let mut style = if enabled {
+        if enabled {
             primary_pill_style(status)
         } else {
             send_pill_style(status)
-        };
-        if focused {
-            style.border = Border {
-                color: tokens::PRIMARY,
-                width: tokens::FOCUS_RING_WIDTH,
-                radius: tokens::RADIUS_FULL.into(),
-            };
         }
-        style
     });
     if enabled {
-        btn.on_press(on_press).into()
+        // A PRIMARY border on the PRIMARY fill is invisible; the ring belongs outside the pill.
+        focus_ring(btn.on_press(on_press), focused)
     } else {
         let disabled: Element<'a, Message> = btn.on_press_maybe(None).into();
         match disabled_reason {
@@ -927,18 +920,6 @@ pub(super) fn danger_pill_style(focused: bool, status: button::Status) -> button
         shadow: Shadow::default(),
         snap: true,
     }
-}
-
-pub(super) fn modal_primary_pill_style(
-    focused: bool,
-    status: button::Status,
-) -> button::Style {
-    let mut style = primary_pill_style(status);
-    if focused && status != button::Status::Disabled {
-        style.border.color = tokens::PRIMARY;
-        style.border.width = tokens::FOCUS_RING_WIDTH;
-    }
-    style
 }
 
 pub(super) fn disclosure_button_style(status: button::Status) -> button::Style {

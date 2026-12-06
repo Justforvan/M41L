@@ -13,8 +13,8 @@ use super::{FloatingMenu, MailboxListState, PageNavItem, visible_page_items};
 use crate::app::focus::{MAILBOX_SEARCH_ID, MailboxFocus, SurfaceFocus};
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
-    IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, primary_pill_style,
-    quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style,
+    IconButtonStyle, account_monogram, focus_ring, hairline_rule, icon_tooltip_style,
+    primary_pill_style, quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style,
     tooltip_icon_button, view_loading_status, view_outbox_banner, view_warning_banner,
 };
 use crate::app::{AppState, Message};
@@ -259,6 +259,19 @@ impl AppState {
         }
     }
 
+    /// Mirrors the stream's skeleton early return so focus stops never target unrendered controls.
+    pub(crate) fn mailbox_stream_skeleton_active(&self) -> bool {
+        if self.mailbox.folder == StandardFolder::Drafts {
+            (!self.mailbox.draft_page_loaded && self.mailbox.draft_page.rows.is_empty())
+                || (self.mailbox.draft_page.rows.is_empty()
+                    && self.mailbox.draft_page.total_count > 0)
+        } else {
+            self.is_initial_sync_skeleton_active()
+                || (!self.mailbox.page_loaded && self.mailbox.page.rows.is_empty())
+                || (self.mailbox.page.rows.is_empty() && self.mailbox.page.total_count > 0)
+        }
+    }
+
     fn view_mailbox_stream_area(
         &self,
         icon_btn_size: f32,
@@ -268,10 +281,7 @@ impl AppState {
             return self.view_draft_stream_area(icon_btn_size, is_syncing);
         }
 
-        if self.is_initial_sync_skeleton_active()
-            || (!self.mailbox.page_loaded && self.mailbox.page.rows.is_empty())
-            || (self.mailbox.page.rows.is_empty() && self.mailbox.page.total_count > 0)
-        {
+        if self.mailbox_stream_skeleton_active() {
             let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
             if !is_syncing {
                 loading_col = loading_col.push(view_loading_status("Loading messages..."));
@@ -448,9 +458,7 @@ impl AppState {
     }
 
     fn view_draft_stream_area(&self, icon_btn_size: f32, is_syncing: bool) -> Element<'_, Message> {
-        if (!self.mailbox.draft_page_loaded && self.mailbox.draft_page.rows.is_empty())
-            || (self.mailbox.draft_page.rows.is_empty() && self.mailbox.draft_page.total_count > 0)
-        {
+        if self.mailbox_stream_skeleton_active() {
             let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
             if !is_syncing {
                 loading_col =
@@ -963,7 +971,7 @@ pub(crate) fn filter_chip_style(
 }
 
 fn compose_pill_button<'a>(height: f32, focused: bool) -> Element<'a, Message> {
-    button(
+    let btn = button(
         row![
             icons::icon(icons::IconKind::Compose, icons::ICON_SIZE_SM, tokens::ON_PRIMARY),
             text("Compose")
@@ -983,16 +991,10 @@ fn compose_pill_button<'a>(height: f32, focused: bool) -> Element<'a, Message> {
         left: tokens::SPACE_4,
         right: tokens::SPACE_4,
     })
-    .style(move |_theme, status| {
-        let mut style = primary_pill_style(status);
-        if focused {
-            style.border.color = tokens::PRIMARY;
-            style.border.width = tokens::FOCUS_RING_WIDTH;
-        }
-        style
-    })
-    .on_press(Message::ComposeRequested)
-    .into()
+    .style(|_theme, status| primary_pill_style(status))
+    .on_press(Message::ComposeRequested);
+    // A PRIMARY border on the PRIMARY fill is invisible; the ring belongs outside the pill.
+    focus_ring(btn, focused)
 }
 
 fn header_trigger_style(focused: bool, status: button::Status) -> button::Style {

@@ -17,7 +17,7 @@ use super::{boot_test_core, dummy_account, drive_all_tasks};
 use crate::app::focus::{
     MailboxFocus, MessageViewFocus, PreferencesFocus, SignInFocus, SurfaceFocus,
 };
-use crate::app::mailbox_list::{filter_chip_style, row_column_split};
+use crate::app::mailbox_list::{RowTriageControl, filter_chip_style, row_column_split};
 use crate::app::preferences::preferences_folder_grid_columns;
 use crate::app::sign_in::SignInForm;
 use crate::app::view::titlebar_caption_labels;
@@ -125,6 +125,16 @@ fn folder_grid_and_hit_target_contract_matches_the_v1_floor() {
     assert!(
         narrow_lane >= needed,
         "narrow triage lane {narrow_lane} must fit {needed}"
+    );
+    // The 3:1 lane is tightest at its first width (765px) and must still fit four 38px buttons.
+    let narrowest_3_to_1 = tokens::NARROW_TRIAGE_MAX + 1.0;
+    let content_width =
+        narrowest_3_to_1 - 2.0 * tokens::fluid_gutter_x(narrowest_3_to_1) - tokens::SPACE_4;
+    let band_width = content_width - 2.0 * tokens::SPACE_1 - tokens::SPACE_3;
+    let quarter_lane = band_width / 4.0;
+    assert!(
+        quarter_lane >= desktop_needed,
+        "765px 3:1 lane {quarter_lane} must fit {desktop_needed}"
     );
 
     assert_eq!(tokens::title_bar_height(640.0), 44.0);
@@ -267,25 +277,34 @@ fn tab_cycles_forward_and_shift_tab_reverses_on_every_surface() {
 
     for surface in surfaces {
         state.surface = surface;
-        state.surface_focus = None;
         state.restored_focus = None;
         let stops = state.surface_focus_stops();
         assert!(!stops.is_empty(), "{surface:?} must expose focus stops");
-        let first = stops[0].target.clone();
-        let last = stops[stops.len() - 1].target.clone();
+        let expected: Vec<_> = stops.iter().map(|stop| stop.target.clone()).collect();
+        let first = expected[0].clone();
+        let last = expected[expected.len() - 1].clone();
 
-        for _ in 0..stops.len() {
+        // Every press advances exactly one stop in visual order.
+        state.surface_focus = Some(first.clone());
+        let mut visited = vec![first.clone()];
+        for _ in 1..expected.len() {
             let _ = state.handle_surface_focus_move(1);
+            visited.push(state.surface_focus.clone().expect("focused stop"));
         }
         assert_eq!(
+            visited, expected,
+            "{surface:?} Tab must visit every stop in order"
+        );
+
+        // One further press wraps forward; Shift+Tab from the first wraps backward.
+        let _ = state.handle_surface_focus_move(1);
+        assert_eq!(
             state.surface_focus,
-            Some(first.clone()),
+            Some(first),
             "{surface:?} Tab must wrap to the first stop"
         );
 
-        for _ in 0..stops.len() {
-            let _ = state.handle_surface_focus_move(-1);
-        }
+        let _ = state.handle_surface_focus_move(-1);
         assert_eq!(
             state.surface_focus,
             Some(last),
@@ -416,6 +435,11 @@ fn focused_helper_styles_keep_the_primary_ring() {
     let chip = filter_chip_style(false, true, button::Status::Active);
     assert_eq!(chip.border.color, tokens::PRIMARY);
     assert_eq!(chip.border.width, tokens::FOCUS_RING_WIDTH);
+
+    // The active chip's own border is transparent, so focus is the only ring it can show.
+    let active_chip = filter_chip_style(true, true, button::Status::Active);
+    assert_eq!(active_chip.border.color, tokens::PRIMARY);
+    assert_eq!(active_chip.border.width, tokens::FOCUS_RING_WIDTH);
 
     let unfocused = icon_button_style(false, false, button::Status::Active);
     assert_eq!(unfocused.border.width, 0.0);
@@ -657,6 +681,10 @@ fn focused_stops_render_and_loading_has_no_tick_subscription() {
     snap.accounts = vec![account];
     let (mut state, _) = AppState::new(Arc::clone(&core), snap);
     let _ = state.update(Message::WindowResized(iced::Size::new(640.0, 480.0)));
+    assert_eq!(
+        state.mailbox.viewport_height, 436.0,
+        "the 44px compact title bar must be subtracted from the viewport"
+    );
 
     state.surface = ActiveSurface::MessageView;
     state.message_view.account_id = Some(account_id.clone());
@@ -678,6 +706,12 @@ fn focused_stops_render_and_loading_has_no_tick_subscription() {
     let _ = state.view();
     let recipes = subscription::into_recipes(state.subscription()).len();
     assert_eq!(recipes, 5, "loading state must not add an animation subscription");
+
+    let _ = state.update(Message::WindowResized(iced::Size::new(1040.0, 720.0)));
+    assert_eq!(
+        state.mailbox.viewport_height, 686.0,
+        "the 34px desktop title bar must be subtracted from the viewport"
+    );
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(root);
@@ -712,6 +746,185 @@ fn focus_activation_is_driven_through_the_surface_message() {
     }
     assert!(state.surface_focus.is_none());
     assert!(state.restored_focus.is_none());
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn mailbox_with_rows_keeps_the_surface_and_row_listeners() {
+    use iced::futures::{StreamExt, stream};
+    use iced_runtime::futures::subscription;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("mailbox-subscription", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let account = dummy_account();
+    let account_id = account.account_id.clone();
+    snap.accounts = vec![account];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+
+    state.surface = ActiveSurface::MailboxList;
+    state.mailbox.page_loaded = true;
+    state.mailbox.page = ThreadListPage {
+        total_count: 1,
+        unread_count: 1,
+        offset: 0,
+        rows: vec![sample_row(&account_id)],
+    };
+
+    let mut recipes = subscription::into_recipes(state.subscription());
+    assert_eq!(
+        recipes.len(),
+        6,
+        "a populated mailbox keeps the surface listener and adds the row listener"
+    );
+    let row_listener = recipes.pop().expect("row listener");
+    let surface_listener = recipes.pop().expect("surface listener");
+
+    let win_id = window::Id::unique();
+    let tab = key_event(Key::Named(Named::Tab), false);
+    let input = stream::iter([subscription::Event::Interaction {
+        window: win_id,
+        event: tab,
+        status: event::Status::Ignored,
+    }])
+    .boxed();
+    let msgs = rt.block_on(surface_listener.stream(input).collect::<Vec<_>>());
+    assert!(
+        matches!(msgs.as_slice(), [Message::SurfaceFocusMove(1)]),
+        "Tab must still reach the surface focus model with rows present: {msgs:?}"
+    );
+
+    let down = key_event(Key::Named(Named::ArrowDown), false);
+    let input = stream::iter([subscription::Event::Interaction {
+        window: win_id,
+        event: down,
+        status: event::Status::Ignored,
+    }])
+    .boxed();
+    let msgs = rt.block_on(row_listener.stream(input).collect::<Vec<_>>());
+    assert!(
+        matches!(msgs.as_slice(), [Message::MailboxFocusRowMove(1)]),
+        "ArrowDown must still reach the row listener with rows present: {msgs:?}"
+    );
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn message_view_triage_stops_activate_the_same_actions_as_clicks() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("reading-view-triage-focus", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let account = dummy_account();
+    let account_id = account.account_id.clone();
+    snap.accounts = vec![account];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+
+    let mut detail = sample_detail(&account_id);
+    detail.is_unread = true;
+    detail.messages[0].is_unread = true;
+    let thread_id = detail.thread_id.clone();
+
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id.clone());
+    state.message_view.thread_id = Some(thread_id);
+    state.message_view.folder = StandardFolder::Inbox;
+    state.message_view.detail = Some(detail);
+
+    state.surface_focus = Some(SurfaceFocus::MessageView(MessageViewFocus::Triage(
+        RowTriageControl::ToggleRead,
+    )));
+    let _ = state.activate_surface_stop();
+    let detail = state.message_view.detail.as_ref().expect("detail");
+    assert!(
+        !detail.is_unread,
+        "Enter on the focused Mark read stop must mark the thread read"
+    );
+    assert!(detail.messages.iter().all(|message| !message.is_unread));
+
+    state.message_view.folder = StandardFolder::Trash;
+    state.surface_focus = Some(SurfaceFocus::MessageView(MessageViewFocus::Triage(
+        RowTriageControl::Delete,
+    )));
+    let _ = state.activate_surface_stop();
+    assert!(
+        state.modal.is_some(),
+        "Enter on Delete in Trash must open the same confirmation the click path opens"
+    );
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn mailbox_skeleton_hides_reset_and_pagination_stops() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("mailbox-skeleton-stops", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let account = dummy_account();
+    let account_id = account.account_id.clone();
+    snap.accounts = vec![account];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    state.surface = ActiveSurface::MailboxList;
+
+    // Initial sync skeleton: no Reset control is rendered, so it must not be a focus stop.
+    state.mailbox.unread_only = true;
+    state.mailbox.page_loaded = false;
+    assert!(state.mailbox_stream_skeleton_active());
+    let stops = state.surface_focus_stops();
+    assert!(
+        !stops
+            .iter()
+            .any(|stop| stop.target == SurfaceFocus::Mailbox(MailboxFocus::Reset)),
+        "Reset must not be reachable while the stream renders skeletons"
+    );
+
+    // A page in flight with no rows yet: pagination is not rendered either.
+    state.mailbox.page_loaded = true;
+    state.mailbox.current_page = 1;
+    state.mailbox.page = ThreadListPage {
+        total_count: 26,
+        unread_count: 26,
+        offset: 25,
+        rows: Vec::new(),
+    };
+    assert!(state.mailbox_stream_skeleton_active());
+    let stops = state.surface_focus_stops();
+    assert!(
+        !stops.iter().any(|stop| matches!(
+            stop.target,
+            SurfaceFocus::Mailbox(
+                MailboxFocus::PrevPage | MailboxFocus::NextPage | MailboxFocus::Page(_)
+            )
+        )),
+        "pagination stops must not exist while the stream renders skeletons"
+    );
+
+    // Landing the rows restores both the rows and the pagination stop.
+    state.mailbox.page.rows = vec![sample_row(&account_id)];
+    assert!(!state.mailbox_stream_skeleton_active());
+    let stops = state.surface_focus_stops();
+    assert!(
+        stops
+            .iter()
+            .any(|stop| stop.target == SurfaceFocus::Mailbox(MailboxFocus::PrevPage)),
+        "PrevPage must return once rows render"
+    );
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(root);

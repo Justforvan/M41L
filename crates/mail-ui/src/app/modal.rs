@@ -14,8 +14,8 @@ use mail_core::domain::{
 use super::mailbox_list::RowTriageControl;
 use super::preferences::AccountRowStatus;
 use super::widgets::{
-    danger_pill_style, inline_status_strip, modal_cancel_button_style,
-    modal_primary_pill_style,
+    danger_pill_style, focus_ring, inline_status_strip, modal_cancel_button_style,
+    primary_pill_style,
 };
 use super::{ActiveSurface, AppState, Message, format_user_error};
 use crate::theme::{icons, tokens};
@@ -606,9 +606,14 @@ impl AppState {
         })
         .style(move |_theme, status| match tone {
             ConfirmationTone::Danger => danger_pill_style(confirm_focused, status),
-            ConfirmationTone::Primary => modal_primary_pill_style(confirm_focused, status),
+            ConfirmationTone::Primary => primary_pill_style(status),
         })
         .on_press_maybe((!modal.busy).then_some(Message::ModalConfirmed));
+        let confirm_btn = match tone {
+            // The danger tone keeps its inline ring; the primary fill needs an outside ring.
+            ConfirmationTone::Danger => confirm_btn.into(),
+            ConfirmationTone::Primary => focus_ring(confirm_btn, confirm_focused),
+        };
 
         let mut body_col = column![
             text(modal.title())
