@@ -4,7 +4,6 @@ use iced::widget::{column, container, row, scrollable, space, text, text_editor,
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
 use mail_core::domain::{
     LocalDraft, MessageBodyState, StandardFolder, ThreadDetail, ThreadMessageDetail,
-    ThreadTriageAction,
 };
 
 use super::html_view::{
@@ -12,13 +11,13 @@ use super::html_view::{
 };
 use super::{
     MessageBodyFetchStatus, MessageHtmlState, QuickReplyFocus, format_message_timestamp,
-    has_received_source,
+    has_received_source, header_triage_action,
 };
 use crate::app::composer::ComposerSaveStatus;
 use crate::app::focus::{MessageViewFocus, SurfaceFocus};
 use crate::app::mailbox_list::{RowTriageControl, triage_controls_for_folder};
 use crate::app::widgets::{
-    IconButtonStyle, account_monogram, hairline_rule, quiet_scrollbar_style,
+    IconButtonStyle, account_monogram, focus_ring, hairline_rule, quiet_scrollbar_style,
     quiet_vertical_scrollbar, send_pill, tooltip_icon_button, view_info_banner_with_action,
     view_loading_status,
 };
@@ -598,6 +597,14 @@ impl AppState {
             .into()
         };
 
+        // The dock's own focus state rings the text editor; the surface stop rings the whole
+        // reply box so header/Back Tab reachability stays visible without a double ring.
+        let reply_box = focus_ring(
+            reply_box,
+            self.is_surface_focus(&SurfaceFocus::MessageView(MessageViewFocus::QuickReply))
+                && focus.is_none(),
+        );
+
         let expand = tooltip_icon_button(
             icons::IconKind::Expand,
             icons::ICON_SIZE,
@@ -758,6 +765,7 @@ fn build_header_triage_button<'a>(
     focused: bool,
     button_size: f32,
 ) -> Element<'a, Message> {
+    let action = header_triage_action(control, active_folder, is_unread, is_starred);
     match control {
         RowTriageControl::ToggleRead => {
             let label = if is_unread {
@@ -775,9 +783,7 @@ fn build_header_triage_button<'a>(
                     focused,
                     warning_tint: false,
                 },
-                enabled.then_some(Message::ReadingViewTriageRequested(
-                    ThreadTriageAction::SetRead(is_unread),
-                )),
+                enabled.then_some(Message::ReadingViewTriageRequested(action)),
                 tooltip::Position::Bottom,
             )
         }
@@ -793,9 +799,7 @@ fn build_header_triage_button<'a>(
                     focused,
                     warning_tint: true,
                 },
-                enabled.then_some(Message::ReadingViewTriageRequested(
-                    ThreadTriageAction::SetStarred(!is_starred),
-                )),
+                enabled.then_some(Message::ReadingViewTriageRequested(action)),
                 tooltip::Position::Bottom,
             )
         }
@@ -809,9 +813,7 @@ fn build_header_triage_button<'a>(
                 focused,
                 warning_tint: false,
             },
-            enabled.then_some(Message::ReadingViewTriageRequested(
-                ThreadTriageAction::ArchiveThreadInboxOnly,
-            )),
+            enabled.then_some(Message::ReadingViewTriageRequested(action)),
             tooltip::Position::Bottom,
         ),
         RowTriageControl::MarkNotJunk => tooltip_icon_button(
@@ -824,19 +826,13 @@ fn build_header_triage_button<'a>(
                 focused,
                 warning_tint: false,
             },
-            enabled.then_some(Message::ReadingViewTriageRequested(
-                ThreadTriageAction::MarkNotJunk,
-            )),
+            enabled.then_some(Message::ReadingViewTriageRequested(action)),
             tooltip::Position::Bottom,
         ),
         RowTriageControl::Delete => {
             let is_trash = active_folder == StandardFolder::Trash;
-            let (label, style, action) = if is_trash {
-                (
-                    "Delete permanently",
-                    IconButtonStyle::Danger { focused },
-                    ThreadTriageAction::ExpungeFromTrash,
-                )
+            let (label, style) = if is_trash {
+                ("Delete permanently", IconButtonStyle::Danger { focused })
             } else {
                 (
                     "Move to Trash",
@@ -845,7 +841,6 @@ fn build_header_triage_button<'a>(
                         focused,
                         warning_tint: false,
                     },
-                    ThreadTriageAction::MoveToTrash,
                 )
             };
             tooltip_icon_button(

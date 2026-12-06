@@ -12,6 +12,7 @@ use super::composer::state_with_account;
 use super::message_view::open_thread_with_quick_reply;
 use super::{boot_test_core, drive_all_tasks, drive_output, drive_task_actions};
 use crate::app::composer::ComposerField;
+use crate::app::focus::{MessageViewFocus, SurfaceFocus};
 use crate::app::modal::ConfirmationModal;
 use crate::app::{ActiveSurface, AppState, Message};
 use crate::platform::ipc::{LaunchIntent, dispatch_frame, encode_frame};
@@ -22,13 +23,14 @@ async fn drive_until_settled(state: &mut AppState, mut task: iced::Task<Message>
             return;
         }
         let messages = drive_all_tasks(task).await;
-        task = iced::Task::none();
+        let mut next_tasks = Vec::new();
         for msg in messages {
             let next = state.update(msg);
             if next.units() > 0 {
-                task = next;
+                next_tasks.push(next);
             }
         }
+        task = iced::Task::batch(next_tasks);
     }
 }
 
@@ -176,6 +178,50 @@ async fn deep_link_preserves_modal_and_switches_message_view() {
     assert_eq!(state.surface, ActiveSurface::MessageView);
     assert_eq!(state.message_view.thread_id.as_ref(), Some(&thread_id));
     assert_eq!(state.message_view.account_id.as_ref(), Some(&account_id));
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn deep_link_clears_a_stale_message_view_surface_focus() {
+    let (root, paths, core, mut state) = state_with_account("ui-deep-link-focus").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &thread_id,
+        &MessageId::new_v7(),
+        "inbox",
+        "Received source",
+    );
+    state.surface = ActiveSurface::MessageView;
+    state.surface_focus = Some(SurfaceFocus::MessageView(MessageViewFocus::Reply));
+
+    let task = state.update(Message::CoreControl(CoreEvent::OpenThread(
+        thread_id.clone(),
+    )));
+    drive_until_settled(&mut state, task).await;
+
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&thread_id));
+    assert!(
+        state
+            .message_view
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.messages.iter().any(|message| {
+                !matches!(
+                    message.standard_folder,
+                    StandardFolder::Sent | StandardFolder::Trash | StandardFolder::Junk
+                )
+            })),
+        "the deep-linked thread must load a received source"
+    );
+    assert!(
+        state.surface_focus.is_none(),
+        "a deep link into another thread must clear the previous thread's surface stop"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

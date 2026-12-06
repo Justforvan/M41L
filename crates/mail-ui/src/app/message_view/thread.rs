@@ -53,6 +53,7 @@ impl AppState {
         self.mailbox.floating_menu = None;
         self.error_banner = None;
         self.surface = ActiveSurface::MessageView;
+        self.surface_focus = None;
 
         self.message_view.clear();
         self.message_view.account_id = Some(account_id.clone());
@@ -114,6 +115,7 @@ impl AppState {
                 .flatten()
         };
         self.surface = ActiveSurface::MailboxList;
+        self.surface_focus = None;
         self.message_view.clear();
         self.error_banner = None;
         let restore_scroll = operation::scroll_to(

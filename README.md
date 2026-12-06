@@ -74,7 +74,7 @@ Verify the SHA-256 digest before running `m41-mail.exe`:
 Get-FileHash .\m41-mail.exe -Algorithm SHA256
 ```
 
-Compare the output hash against the corresponding entry in `SHA256SUMS.txt`. Because the standalone binary does not carry a commercial Authenticode signature, Windows Defender SmartScreen may display an "Unknown publisher" prompt on first launch; verify the checksum above and choose **More info -> Run anyway** only if the hash matches. The binary ships no telemetry and writes redacted rotating logs (`5 MB x 3`) that never include credentials, subjects, addresses, bodies, queries, filenames, or remote-image URLs, even at `RUST_LOG=trace`.
+Compare the output hash against the corresponding entry in `SHA256SUMS.txt`. Because the standalone binary does not carry a commercial Authenticode signature, Windows Defender SmartScreen may display an "Unknown publisher" prompt on first launch; verify the checksum above and choose **More info -> Run anyway** only if the hash matches. The binary ships no telemetry and writes rotating logs (`5 MB x 3`) where denylisted structured fields (credentials, subjects, addresses, bodies, queries, filenames, remote-image URLs) are replaced with `[REDACTED]` even at `RUST_LOG=trace`; free-text log messages are source-audited so they carry no message data. This is a field-name and source audit, not a blanket guarantee: any new `?Debug` structured value must be checked against the field denylist before it is logged.
 
 ## Performance
 

@@ -2163,6 +2163,8 @@ async fn quick_reply_keyboard_subscription_maps_tab_to_dock_focus() {
         false,
     );
     open_thread_with_quick_reply(&mut state, &account_id, &thread_id).await;
+    // The dock owns keys only after the Message View QuickReply stop hands focus to it.
+    state.message_view.quick_reply.focus = Some(QuickReplyFocus::Body);
 
     let tab = Event::Keyboard(keyboard::Event::KeyPressed {
         key: Key::Named(Named::Tab),

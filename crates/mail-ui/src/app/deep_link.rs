@@ -66,6 +66,7 @@ impl AppState {
         if self.shutting_down {
             return Task::none();
         }
+        self.surface_focus = None;
         if self.composer.is_some() {
             let blocked = self
                 .composer

@@ -1,233 +1,29 @@
-//! Story 5.2 matrix: responsive tokens, surface focus traversal, layered Esc, IME, static motion.
+//! Surface focus traversal, activation, mouse clear, and Quick Reply hand-off.
 
 use std::sync::Arc;
 
 use iced::event::{self, Event};
-use iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+use iced::keyboard::{Key, key::Named};
 use iced::mouse;
+use iced::widget::button;
 use iced::window;
 use mail_core::domain::{
-    MessageBodyState, MessageId, ProviderKind, StandardFolder, ThreadDetail, ThreadId,
-    ThreadListPage, ThreadListRow, ThreadMessageDetail,
+    DraftId, DraftKind, LocalDraft, ProviderKind, StandardFolder, SyncConnectivity, SyncStatus,
+    ThreadId, ThreadListPage,
 };
 
-use iced::widget::button;
-
-use super::{boot_test_core, dummy_account, drive_all_tasks};
+use super::{key_event, sample_detail, sample_row};
 use crate::app::focus::{
     MailboxFocus, MessageViewFocus, PreferencesFocus, SignInFocus, SurfaceFocus,
+    SurfaceListenerMode,
 };
-use crate::app::mailbox_list::{RowTriageControl, filter_chip_style, row_column_split};
-use crate::app::preferences::preferences_folder_grid_columns;
+use crate::app::mailbox_list::{RowTriageControl, filter_chip_style};
+use crate::app::message_view::QuickReplyFocus;
 use crate::app::sign_in::SignInForm;
-use crate::app::view::titlebar_caption_labels;
+use crate::app::tests::{boot_test_core, drive_all_tasks, dummy_account};
 use crate::app::widgets::{focus_ring_style, icon_button_style, preset_button_style};
 use crate::app::{ActiveSurface, AppState, Message};
 use crate::theme::tokens;
-
-fn key_event(key: Key, shift: bool) -> Event {
-    Event::Keyboard(keyboard::Event::KeyPressed {
-        key: key.clone(),
-        modified_key: key,
-        physical_key: keyboard::key::Physical::Unidentified(
-            keyboard::key::NativeCode::Unidentified,
-        ),
-        location: Location::Standard,
-        modifiers: if shift {
-            Modifiers::SHIFT
-        } else {
-            Modifiers::empty()
-        },
-        text: None,
-        repeat: false,
-    })
-}
-
-fn sample_row(account_id: &mail_core::domain::AccountId) -> ThreadListRow {
-    ThreadListRow {
-        thread_id: ThreadId::new_v7(),
-        account_id: account_id.clone(),
-        account_display_name: String::from("Personal"),
-        sender_name: String::from("Alice"),
-        sender_address: String::from("alice@example.com"),
-        subject: String::from("A long subject that must clip to one line"),
-        snippet: String::from(
-            "A very long snippet that would overflow the right triage lane if it ever wrapped",
-        ),
-        latest_message_at: String::from("2026-01-02T03:04:05Z"),
-        latest_message_at_ms: 0,
-        is_unread: true,
-        is_starred: false,
-        has_attachments: false,
-        message_count: 1,
-    }
-}
-
-fn sample_detail(account_id: &mail_core::domain::AccountId) -> ThreadDetail {
-    let thread_id = ThreadId::new_v7();
-    ThreadDetail {
-        thread_id,
-        account_id: account_id.clone(),
-        account_display_name: String::from("Personal"),
-        subject: String::from("Hello"),
-        is_unread: false,
-        is_starred: false,
-        messages: vec![ThreadMessageDetail {
-            message_id: MessageId::new_v7(),
-            account_id: account_id.clone(),
-            standard_folder: StandardFolder::Inbox,
-            from_name: String::from("Alice"),
-            from_address: String::from("alice@example.com"),
-            to_addresses: vec![String::from("me@example.com")],
-            cc_addresses: Vec::new(),
-            subject: String::from("Hello"),
-            snippet: String::from("Hi"),
-            received_at: String::from("2026-01-02T03:04:05Z"),
-            received_at_ms: 0,
-            is_unread: false,
-            is_starred: false,
-            has_attachments: false,
-            body_state: MessageBodyState::Cached,
-            body_plain: String::from("Hi"),
-            raw_plain: None,
-            raw_html: None,
-            attachments: Vec::new(),
-        }],
-    }
-}
-
-#[test]
-fn folder_grid_and_hit_target_contract_matches_the_v1_floor() {
-    assert_eq!(preferences_folder_grid_columns(640.0), 2);
-    assert_eq!(preferences_folder_grid_columns(899.0), 2);
-    assert_eq!(preferences_folder_grid_columns(900.0), 4);
-    assert_eq!(preferences_folder_grid_columns(1400.0), 4);
-
-    // Four 44px triage controls plus spacing and the strip padding fit the 3:2 narrow lane.
-    assert_eq!(row_column_split(640.0), (3, 2));
-    assert_eq!(row_column_split(720.0), (3, 2));
-    assert_eq!(row_column_split(tokens::NARROW_TRIAGE_MAX), (3, 2));
-    assert_eq!(row_column_split(tokens::NARROW_TRIAGE_MAX + 1.0), (3, 1));
-    assert_eq!(row_column_split(1400.0), (3, 1));
-    // Four 38px desktop triage buttons plus spacing still fit the widened 3:2 lane at 764px.
-    let content_width = 764.0 - 2.0 * tokens::fluid_gutter_x(764.0) - tokens::SPACE_4;
-    let band_width = content_width - 2.0 * tokens::SPACE_1 - tokens::SPACE_3;
-    let boundary_lane = band_width * 2.0 / 5.0;
-    let desktop_needed = 4.0 * tokens::ICON_BUTTON_SIZE + 3.0 * tokens::SPACE_1 + 2.0 * tokens::SPACE_1;
-    assert!(
-        boundary_lane >= desktop_needed,
-        "764px lane {boundary_lane} must fit {desktop_needed}"
-    );
-    let content_width = 640.0 - 2.0 * tokens::fluid_gutter_x(640.0) - tokens::SPACE_4;
-    let band_width = content_width - 2.0 * tokens::SPACE_1 - tokens::SPACE_3;
-    let narrow_lane = band_width * 2.0 / 5.0;
-    let needed = 4.0 * tokens::MIN_TAP_TARGET + 3.0 * tokens::SPACE_1 + 2.0 * tokens::SPACE_1;
-    assert!(
-        narrow_lane >= needed,
-        "narrow triage lane {narrow_lane} must fit {needed}"
-    );
-    // The 3:1 lane is tightest at its first width (765px) and must still fit four 38px buttons.
-    let narrowest_3_to_1 = tokens::NARROW_TRIAGE_MAX + 1.0;
-    let content_width =
-        narrowest_3_to_1 - 2.0 * tokens::fluid_gutter_x(narrowest_3_to_1) - tokens::SPACE_4;
-    let band_width = content_width - 2.0 * tokens::SPACE_1 - tokens::SPACE_3;
-    let quarter_lane = band_width / 4.0;
-    assert!(
-        quarter_lane >= desktop_needed,
-        "765px 3:1 lane {quarter_lane} must fit {desktop_needed}"
-    );
-
-    assert_eq!(tokens::title_bar_height(640.0), 44.0);
-    assert_eq!(tokens::control_height(640.0), 44.0);
-    assert_eq!(tokens::tap_height(640.0), iced::Length::Fixed(44.0));
-    assert_eq!(
-        tokens::tap_padding(640.0, 8.0, tokens::BODY_MD.line_height.0),
-        11.0
-    );
-    assert_eq!(tokens::html_image_max_width(640.0), 552.0);
-}
-
-#[test]
-fn caption_buttons_have_tooltips_and_loading_bar_is_static() {
-    assert_eq!(
-        titlebar_caption_labels(false),
-        ("Minimize", "Maximize", "Close")
-    );
-    assert_eq!(
-        titlebar_caption_labels(true),
-        ("Minimize", "Restore", "Close")
-    );
-    assert_eq!(tokens::LOADING_BAR_HEIGHT, 2.0);
-}
-
-#[test]
-fn all_six_surfaces_render_at_640_without_panicking() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let (root, _paths, _creds, core) =
-        rt.block_on(boot_test_core("surface-view-640", Ok(()), Ok(())));
-    let mut snap = rt.block_on(core.snapshot()).expect("snap");
-    let account = dummy_account();
-    let account_id = account.account_id.clone();
-    snap.accounts = vec![account];
-    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
-    let _ = state.update(Message::WindowResized(iced::Size::new(640.0, 480.0)));
-
-    // Sign In (initial and add-account modes).
-    state.surface = ActiveSurface::SignIn;
-    state.sign_in = SignInForm::new();
-    let _ = state.view();
-    state.sign_in.servers_expanded = true;
-    let _ = state.view();
-
-    // Mailbox list with a row, then the All Clear empty state.
-    state.surface = ActiveSurface::MailboxList;
-    state.mailbox.page_loaded = true;
-    state.mailbox.page = ThreadListPage {
-        total_count: 1,
-        unread_count: 1,
-        offset: 0,
-        rows: vec![sample_row(&account_id)],
-    };
-    let _ = state.view();
-    state.mailbox.page = ThreadListPage::default();
-    state.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::EmptySync));
-    let _ = state.view();
-    state.surface_focus = None;
-
-    // Message View with a cached plain-text message.
-    state.message_view.account_id = Some(account_id.clone());
-    state.message_view.detail = Some(sample_detail(&account_id));
-    state.surface = ActiveSurface::MessageView;
-    let _ = state.view();
-
-    // New Message composer.
-    let _ = state.open_composer(Some(account_id.clone()), mail_core::domain::DraftPrefill::Compose);
-    assert_eq!(state.surface, ActiveSurface::Composer);
-    let _ = state.view();
-
-    // Preferences with an expanded identity disclosure.
-    state.surface = ActiveSurface::Preferences;
-    state.expanded_identities.insert(account_id.clone());
-    state.selected_folders_account = Some(account_id);
-    let _ = state.view();
-    // Account popover with a very long name/email still renders inside the clamped overlay.
-    if let Some(account) = state.snapshot.accounts.first_mut() {
-        account.display_name =
-            String::from("A very long personal account display name that must wrap or clip");
-    }
-    state.mailbox.floating_menu = Some(crate::app::mailbox_list::FloatingMenu::AccountPopover {
-        highlighted: 0,
-    });
-    state.surface = ActiveSurface::MailboxList;
-    let _ = state.view();
-    state.mailbox.floating_menu = None;
-
-    rt.block_on(async { core.shutdown().await.expect("shutdown") });
-    let _ = std::fs::remove_dir_all(root);
-}
 
 #[test]
 fn tab_cycles_forward_and_shift_tab_reverses_on_every_surface() {
@@ -358,9 +154,9 @@ fn enter_activation_matches_click_and_disabled_stops_are_skipped() {
     );
     state.sync_statuses.insert(
         account_id_clone(&state),
-        mail_core::domain::SyncStatus {
+        SyncStatus {
             account_id: account_id_clone(&state),
-            connectivity: mail_core::domain::SyncConnectivity::Syncing,
+            connectivity: SyncConnectivity::Syncing,
             pending_ops_count: 0,
             initial_sync_completed: true,
             missing_credentials: false,
@@ -401,23 +197,6 @@ fn mouse_press_clears_the_keyboard_stop() {
 }
 
 #[test]
-fn captured_escape_still_maps_to_surface_escape() {
-    for status in [event::Status::Ignored, event::Status::Captured] {
-        assert!(
-            matches!(
-                crate::app::focus::map_surface_key_event(
-                    key_event(Key::Named(Named::Escape), false),
-                    status,
-                    window::Id::unique()
-                ),
-                Some(Message::SurfaceEscape)
-            ),
-            "Escape must reach the search-clearing layer even when a text input captured it"
-        );
-    }
-}
-
-#[test]
 fn focused_helper_styles_keep_the_primary_ring() {
     let ring = focus_ring_style(true);
     assert_eq!(ring.border.color, tokens::PRIMARY);
@@ -443,115 +222,6 @@ fn focused_helper_styles_keep_the_primary_ring() {
 
     let unfocused = icon_button_style(false, false, button::Status::Active);
     assert_eq!(unfocused.border.width, 0.0);
-}
-
-#[test]
-fn escape_clears_search_before_restored_focus() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let (root, _paths, _creds, core) =
-        rt.block_on(boot_test_core("surface-esc-search", Ok(()), Ok(())));
-    let mut snap = rt.block_on(core.snapshot()).expect("snap");
-    let account = dummy_account();
-    snap.accounts = vec![account];
-    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
-    state.surface = ActiveSurface::MailboxList;
-    state.mailbox.page_loaded = true;
-    state.mailbox.search_query = String::from("invoice");
-    state.restored_focus = Some(crate::app::modal::FocusTarget::FolderTrigger);
-    state.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::Folder));
-
-    let task = state.update(Message::SurfaceEscape);
-    assert!(
-        state.mailbox.search_query.is_empty(),
-        "first Esc must clear the active search, not only restored focus"
-    );
-    drop(task);
-
-    // Menu layering: Esc closes the menu without touching the search.
-    state.mailbox.search_query = String::from("invoice");
-    state.mailbox.floating_menu =
-        Some(crate::app::mailbox_list::FloatingMenu::FolderDropdown { highlighted: 0 });
-    let _ = state.update(Message::SurfaceEscape);
-    assert!(state.mailbox.floating_menu.is_none());
-    assert_eq!(state.mailbox.search_query, "invoice");
-
-    rt.block_on(async { core.shutdown().await.expect("shutdown") });
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn ime_events_and_text_stops_never_activate() {
-    let ime_events = [
-        Event::InputMethod(iced_runtime::core::input_method::Event::Preedit(
-            String::from("に"),
-            None,
-        )),
-        Event::InputMethod(iced_runtime::core::input_method::Event::Commit(
-            String::from("日本"),
-        )),
-    ];
-    for event in ime_events.clone() {
-        let win = window::Id::unique();
-        // Every custom key map ignores composition events: no submit, no focus move.
-        for mapped in [
-            crate::app::focus::map_surface_key_event(event.clone(), event::Status::Ignored, win),
-            crate::app::mailbox_list::map_mailbox_row_key_event(
-                event.clone(),
-                event::Status::Ignored,
-                win,
-            ),
-            crate::app::composer::map_composer_key_event(
-                event.clone(),
-                event::Status::Ignored,
-                win,
-            ),
-            crate::app::message_view::map_quick_reply_key_event(
-                event.clone(),
-                event::Status::Ignored,
-                win,
-            ),
-            crate::app::modal::map_modal_event(event.clone(), event::Status::Ignored, win),
-            crate::app::mailbox_list::map_floating_menu_event(
-                event.clone(),
-                event::Status::Ignored,
-                win,
-            ),
-        ] {
-            assert!(
-                mapped.is_none(),
-                "IME composition must never map to an action"
-            );
-        }
-    }
-    // A captured Enter (text editor) is ignored by the surface mapper.
-    assert!(
-        crate::app::focus::map_surface_key_event(
-            key_event(Key::Named(Named::Enter), false),
-            event::Status::Captured,
-            window::Id::unique()
-        )
-        .is_none()
-    );
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let (root, _paths, _creds, core) =
-        rt.block_on(boot_test_core("surface-ime", Ok(()), Ok(())));
-    let snap = rt.block_on(core.snapshot()).expect("snap");
-    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
-    state.surface = ActiveSurface::SignIn;
-    state.surface_focus = Some(SurfaceFocus::SignIn(SignInFocus::Email));
-    let task = state.update(Message::SurfaceActivateFocus);
-    assert_eq!(task.units(), 0, "text stop activation is a no-op");
-    assert!(!state.sign_in.connecting, "no submit fired during composition");
-
-    rt.block_on(async { core.shutdown().await.expect("shutdown") });
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -646,12 +316,12 @@ fn tab_onto_row_triage_mirrors_fields_and_activates_triage() {
     state.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::Row(thread_id.clone())));
     let _ = state.handle_surface_focus_move(1);
     assert_eq!(state.surface_focus, Some(SurfaceFocus::Mailbox(
-        MailboxFocus::RowTriage(thread_id.clone(), crate::app::mailbox_list::RowTriageControl::ToggleRead)
+        MailboxFocus::RowTriage(thread_id.clone(), RowTriageControl::ToggleRead)
     )));
     assert_eq!(state.mailbox.focused_thread_row, Some(thread_id.clone()));
     assert_eq!(
         state.mailbox.focused_triage_control,
-        Some(crate::app::mailbox_list::RowTriageControl::ToggleRead)
+        Some(RowTriageControl::ToggleRead)
     );
 
     let _ = state.update(Message::SurfaceActivateFocus);
@@ -659,58 +329,6 @@ fn tab_onto_row_triage_mirrors_fields_and_activates_triage() {
     assert!(
         !state.mailbox.page.rows[0].is_unread,
         "Enter marks the focused row read"
-    );
-
-    rt.block_on(async { core.shutdown().await.expect("shutdown") });
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn focused_stops_render_and_loading_has_no_tick_subscription() {
-    use iced_runtime::futures::subscription;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let (root, _paths, _creds, core) =
-        rt.block_on(boot_test_core("surface-ring", Ok(()), Ok(())));
-    let mut snap = rt.block_on(core.snapshot()).expect("snap");
-    let account = dummy_account();
-    let account_id = account.account_id.clone();
-    snap.accounts = vec![account];
-    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
-    let _ = state.update(Message::WindowResized(iced::Size::new(640.0, 480.0)));
-    assert_eq!(
-        state.mailbox.viewport_height, 436.0,
-        "the 44px compact title bar must be subtracted from the viewport"
-    );
-
-    state.surface = ActiveSurface::MessageView;
-    state.message_view.account_id = Some(account_id.clone());
-    state.message_view.detail = Some(sample_detail(&account_id));
-    for stop in state.surface_focus_stops() {
-        state.surface_focus = Some(stop.target.clone());
-        let _ = state.view();
-    }
-
-    // Preferences always renders a loading-free surface: base 4 + surface listener only.
-    state.surface = ActiveSurface::Preferences;
-    state.surface_focus = None;
-    let recipes = subscription::into_recipes(state.subscription()).len();
-    assert_eq!(recipes, 5, "no 80ms loading tick subscription may exist");
-
-    // Message View loading state still renders a static bar with the same subscription count.
-    state.surface = ActiveSurface::MessageView;
-    state.message_view.loading = true;
-    let _ = state.view();
-    let recipes = subscription::into_recipes(state.subscription()).len();
-    assert_eq!(recipes, 5, "loading state must not add an animation subscription");
-
-    let _ = state.update(Message::WindowResized(iced::Size::new(1040.0, 720.0)));
-    assert_eq!(
-        state.mailbox.viewport_height, 686.0,
-        "the 34px desktop title bar must be subtracted from the viewport"
     );
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
@@ -924,6 +542,162 @@ fn mailbox_skeleton_hides_reset_and_pagination_stops() {
             .iter()
             .any(|stop| stop.target == SurfaceFocus::Mailbox(MailboxFocus::PrevPage)),
         "PrevPage must return once rows render"
+    );
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn quick_reply_draft(account_id: &mail_core::domain::AccountId) -> LocalDraft {
+    LocalDraft {
+        draft_id: DraftId::new_v7(),
+        account_id: account_id.clone(),
+        thread_id: Some(ThreadId::new_v7()),
+        draft_kind: DraftKind::QuickReply,
+        sender_identity_id: None,
+        to_addrs: vec![String::from("alice@example.test")],
+        cc_addrs: Vec::new(),
+        bcc_addrs: Vec::new(),
+        subject: String::from("Re: Hello"),
+        body_text: String::from("Reply body"),
+        in_reply_to: None,
+        references_header: None,
+        attachments: Vec::new(),
+        updated_at: String::new(),
+        updated_at_ms: 0,
+    }
+}
+
+#[test]
+fn quick_reply_listener_mode_tracks_dock_focus_not_the_open_draft() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("quick-reply-listener", Ok(()), Ok(())));
+    let snap = rt.block_on(core.snapshot()).expect("snap");
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.quick_reply.draft = Some(quick_reply_draft(
+        &mail_core::domain::AccountId::new_v7(),
+    ));
+
+    assert_eq!(
+        state.surface_listener_mode(),
+        SurfaceListenerMode::Surface,
+        "an open Quick Reply draft must not steal Tab from the header stops"
+    );
+    state.message_view.quick_reply.focus = Some(QuickReplyFocus::Body);
+    assert_eq!(
+        state.surface_listener_mode(),
+        SurfaceListenerMode::QuickReply,
+        "the dock only owns keys while its own focus is set"
+    );
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn message_view_stops_reach_header_before_the_quick_reply_stop() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("quick-reply-stops", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let account = dummy_account();
+    let account_id = account.account_id.clone();
+    snap.accounts = vec![account];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id.clone());
+    state.message_view.detail = Some(sample_detail(&account_id));
+    state.message_view.quick_reply.draft = Some(quick_reply_draft(&account_id));
+
+    let targets: Vec<_> = state
+        .surface_focus_stops()
+        .into_iter()
+        .map(|stop| stop.target)
+        .collect();
+    let back = targets
+        .iter()
+        .position(|target| *target == SurfaceFocus::MessageView(MessageViewFocus::Back))
+        .expect("Back stop");
+    let reply = targets
+        .iter()
+        .position(|target| *target == SurfaceFocus::MessageView(MessageViewFocus::Reply))
+        .expect("Reply stop");
+    let quick_reply = targets
+        .iter()
+        .position(|target| *target == SurfaceFocus::MessageView(MessageViewFocus::QuickReply))
+        .expect("QuickReply stop");
+    assert!(back < reply);
+    assert!(reply < quick_reply);
+    assert_eq!(
+        targets.last(),
+        Some(&SurfaceFocus::MessageView(MessageViewFocus::QuickReply)),
+        "the dock is the final Message View stop"
+    );
+
+    // Preparing or sending hides the dock stop.
+    state.message_view.quick_reply.preparing = true;
+    assert!(
+        !state
+            .surface_focus_stops()
+            .iter()
+            .any(|stop| stop.target == SurfaceFocus::MessageView(MessageViewFocus::QuickReply))
+    );
+    state.message_view.quick_reply.preparing = false;
+    state.message_view.quick_reply.sending = true;
+    assert!(
+        !state
+            .surface_focus_stops()
+            .iter()
+            .any(|stop| stop.target == SurfaceFocus::MessageView(MessageViewFocus::QuickReply))
+    );
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn activating_quick_reply_stop_focuses_the_dock_body() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("quick-reply-activate", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let account = dummy_account();
+    let account_id = account.account_id.clone();
+    snap.accounts = vec![account];
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.account_id = Some(account_id.clone());
+    state.message_view.detail = Some(sample_detail(&account_id));
+    state.message_view.quick_reply.draft = Some(quick_reply_draft(&account_id));
+
+    state.surface_focus = Some(SurfaceFocus::MessageView(MessageViewFocus::QuickReply));
+    let _ = state.update(Message::SurfaceActivateFocus);
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Body),
+        "activating the stop must hand focus to the dock body"
+    );
+    assert_eq!(
+        state.surface_listener_mode(),
+        SurfaceListenerMode::QuickReply
+    );
+
+    // Tab now runs through the Quick Reply mapper instead of the surface mapper.
+    let _ = state.update(Message::QuickReplyFocusMove(1));
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Expand)
     );
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });

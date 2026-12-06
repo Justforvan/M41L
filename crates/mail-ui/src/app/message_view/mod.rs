@@ -6,6 +6,7 @@ mod html_view;
 mod quick_reply;
 mod reply;
 mod thread;
+mod triage;
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -24,6 +25,7 @@ pub(in crate::app) use self::html_view::{
 pub use self::quick_reply::{QuickReplyFocus, QuickReplyLeave, QuickReplyOrigin, QuickReplyState};
 pub(in crate::app) use self::quick_reply::{map_quick_reply_key_event, quick_reply_save_request};
 pub(crate) use self::reply::has_received_source;
+pub(in crate::app) use self::triage::header_triage_action;
 
 /// Redacted error classification for on-demand `fetch_body` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]

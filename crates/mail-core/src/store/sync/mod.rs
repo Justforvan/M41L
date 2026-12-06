@@ -554,6 +554,40 @@ impl SqliteStore {
     }
 }
 
+/// Resolves a thread's owning account and the folder its visible messages live in
+/// (deleted threads return `None`; all-disposal threads resolve to Junk/Trash).
+pub(crate) fn thread_location_sync(
+    conn: &SyncConnection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<(AccountId, StandardFolder)>> {
+    let row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT t.account_id, \
+                    COALESCE(SUM(CASE WHEN m.standard_folder IN ('trash','junk') \
+                         THEN 0 ELSE 1 END), 0), \
+                    COALESCE(SUM(CASE WHEN m.standard_folder = 'junk' \
+                         THEN 1 ELSE 0 END), 0) \
+             FROM threads t LEFT JOIN messages m ON m.thread_id = t.thread_id \
+             WHERE t.thread_id = ?1 \
+             GROUP BY t.account_id",
+            rusqlite::params![thread_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(raw, visible, junk)| {
+        let account_id = AccountId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let folder = if visible > 0 {
+            StandardFolder::Inbox
+        } else if junk > 0 {
+            StandardFolder::Junk
+        } else {
+            StandardFolder::Trash
+        };
+        Ok((account_id, folder))
+    })
+    .transpose()
+}
+
 /// Loads `folder_mappings` for `account_id` inside an active read or write transaction.
 pub(crate) fn load_folder_mappings_inner(
     conn: &SyncConnection,

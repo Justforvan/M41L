@@ -281,15 +281,15 @@ pub fn fluid_gutter_x(window_width: f32) -> f32 {
     }
 }
 
-/// Editor HTML image cap: `min(920, window_width - 2*gutter - paper_padding)`.
+/// Editor HTML image cap: `min(920, window_width - 2*gutter - stream_padding) - paper_padding`.
 pub fn html_image_max_width(window_width: f32) -> f32 {
-    if !window_width.is_finite() {
-        return CANVAS_HTML_FRAME - SPACE_12;
-    }
     let paper_padding = SPACE_6 * 2.0;
-    (HTML_PAPER_MAX_WIDTH)
-        .min(window_width - 2.0 * fluid_gutter_x(window_width) - paper_padding)
-        .max(0.0)
+    if !window_width.is_finite() {
+        return HTML_PAPER_MAX_WIDTH - paper_padding;
+    }
+    let outer = HTML_PAPER_MAX_WIDTH
+        .min(window_width - 2.0 * fluid_gutter_x(window_width) - SPACE_3);
+    (outer - paper_padding).max(0.0)
 }
 
 /// Returns the Iced `Light Calm` application theme built from `DESIGN.md` tokens.
@@ -414,10 +414,10 @@ mod tests {
 
     #[test]
     fn html_images_reflow_inside_the_live_paper_width() {
-        assert_eq!(html_image_max_width(640.0), 552.0);
-        assert_eq!(html_image_max_width(900.0), 812.0);
-        assert_eq!(html_image_max_width(1400.0), HTML_PAPER_MAX_WIDTH);
-        assert_eq!(html_image_max_width(f32::NAN), CANVAS_HTML_FRAME - SPACE_12);
+        assert_eq!(html_image_max_width(640.0), 540.0);
+        assert_eq!(html_image_max_width(900.0), 800.0);
+        assert_eq!(html_image_max_width(1400.0), HTML_PAPER_MAX_WIDTH - SPACE_12);
+        assert_eq!(html_image_max_width(f32::NAN), HTML_PAPER_MAX_WIDTH - SPACE_12);
     }
 
     #[test]

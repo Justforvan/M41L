@@ -14,7 +14,7 @@ use mail_core::domain::{
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
 use super::composer::map_composer_key_event;
-use super::focus::map_surface_key_event;
+use super::focus::{SurfaceListenerMode, map_surface_key_event};
 use super::mailbox_list::{self, map_floating_menu_event, map_mailbox_row_key_event};
 use super::message_view::map_quick_reply_key_event;
 use super::modal::{ConfirmationAction, FocusTarget, map_modal_event};
@@ -489,26 +489,27 @@ impl AppState {
             Subscription::run_with(CoreSubKey(Arc::clone(&self.core)), core_event_stream),
         ];
 
-        if self.modal.is_some() {
-            subs.push(event::listen_with(map_modal_event));
-        } else if self.mailbox.floating_menu.is_some() {
-            subs.push(event::listen_with(map_floating_menu_event));
-        } else if self.surface == ActiveSurface::Composer && self.composer.is_some() {
-            subs.push(event::listen_with(map_composer_key_event));
-        } else if self.surface == ActiveSurface::MessageView
-            && (self.message_view.quick_reply.draft.is_some()
-                || self.message_view.quick_reply.preparing)
-        {
-            subs.push(event::listen_with(map_quick_reply_key_event));
-        } else {
-            subs.push(event::listen_with(map_surface_key_event));
-            // Arrow-key row movement and page navigation stay on the row listener; Tab,
-            // Enter/Space, and Esc belong to the surface focus model.
-            if self.surface == ActiveSurface::MailboxList
-                && (!self.mailbox.page.rows.is_empty()
-                    || !self.mailbox.draft_page.rows.is_empty())
-            {
-                subs.push(event::listen_with(map_mailbox_row_key_event));
+        match self.surface_listener_mode() {
+            SurfaceListenerMode::Modal => subs.push(event::listen_with(map_modal_event)),
+            SurfaceListenerMode::FloatingMenu => {
+                subs.push(event::listen_with(map_floating_menu_event));
+            }
+            SurfaceListenerMode::Composer => {
+                subs.push(event::listen_with(map_composer_key_event));
+            }
+            SurfaceListenerMode::QuickReply => {
+                subs.push(event::listen_with(map_quick_reply_key_event));
+            }
+            SurfaceListenerMode::Surface => {
+                subs.push(event::listen_with(map_surface_key_event));
+                // Arrow-key row movement and page navigation stay on the row listener; Tab,
+                // Enter/Space, and Esc belong to the surface focus model.
+                if self.surface == ActiveSurface::MailboxList
+                    && (!self.mailbox.page.rows.is_empty()
+                        || !self.mailbox.draft_page.rows.is_empty())
+                {
+                    subs.push(event::listen_with(map_mailbox_row_key_event));
+                }
             }
         }
 

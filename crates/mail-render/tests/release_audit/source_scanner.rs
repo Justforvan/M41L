@@ -1,14 +1,12 @@
-//! Host-runnable release, licensing, documentation, and privacy source audit.
-//!
-//! Runs in CI on Linux: it reads the checked-out workspace and fails on a missing
-//! release profile, static CRT, version metadata, notices/OFL text, README
-//! sections, performance doc, packaging scripts, private agent files, or a
-//! production `tracing::` call that logs a denylisted structured field name.
+//! Production-source scanner for denylisted `tracing::` fields and message interpolation.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Expected runtime denylist; the audit also parses `logging.rs` and asserts equality.
+use super::{read, repo_root};
+
+/// Expected runtime denylist; the audit also parses `logging/redact.rs` and asserts equality.
 const EXPECTED_SENSITIVE_FIELD_NAMES: [&str; 17] = [
     "password",
     "secret",
@@ -43,242 +41,6 @@ const TRACING_MACROS: [&str; 12] = [
     "error_span",
     "span",
 ];
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root above crates/mail-render")
-        .to_path_buf()
-}
-
-fn read(relative: &str) -> String {
-    let path = repo_root().join(relative);
-    fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()))
-}
-
-fn assert_contains(haystack: &str, needle: &str, label: &str) {
-    assert!(
-        haystack.contains(needle),
-        "{label} must contain `{needle}`"
-    );
-}
-
-#[test]
-fn release_profile_uses_fat_lto_single_codegen_stripped_and_static_crt() {
-    let cargo = read("Cargo.toml");
-    assert_contains(&cargo, "[profile.release]", "Cargo.toml");
-    assert_contains(&cargo, "lto = \"fat\"", "Cargo.toml");
-    assert_contains(&cargo, "codegen-units = 1", "Cargo.toml");
-    assert_contains(&cargo, "strip = true", "Cargo.toml");
-
-    let config = read(".cargo/config.toml");
-    assert_contains(
-        &config,
-        "[target.x86_64-pc-windows-msvc]",
-        ".cargo/config.toml",
-    );
-    assert_contains(&config, "target-feature=+crt-static", ".cargo/config.toml");
-}
-
-#[test]
-fn windows_build_metadata_pins_file_and_product_version() {
-    let build = read("crates/mail-ui/build.rs");
-    assert_contains(&build, "FileVersion", "mail-ui/build.rs");
-    assert_contains(&build, "ProductVersion", "mail-ui/build.rs");
-    assert_contains(&build, "CARGO_PKG_VERSION", "mail-ui/build.rs");
-}
-
-#[test]
-fn third_party_notices_cover_fonts_and_renderers_with_bundled_ofl() {
-    let notices = read("THIRD_PARTY_NOTICES.md");
-    for needle in [
-        "Plus Jakarta Sans",
-        "SIL Open Font License",
-        "OFL-1.1",
-        "BSD-3-Clause",
-        "Apache-2.0",
-        "tiny-skia",
-        "resvg",
-        "usvg",
-        "LICENSES/OFL-1.1.txt",
-    ] {
-        assert_contains(&notices, needle, "THIRD_PARTY_NOTICES.md");
-    }
-
-    let ofl = read("LICENSES/OFL-1.1.txt");
-    assert_contains(&ofl, "SIL OPEN FONT LICENSE Version 1.1", "LICENSES/OFL-1.1.txt");
-    assert_contains(&ofl, "Plus Jakarta Sans", "LICENSES/OFL-1.1.txt");
-    assert_contains(&ofl, "Copyright", "LICENSES/OFL-1.1.txt");
-    assert_contains(&ofl, "PERMISSION & CONDITIONS", "LICENSES/OFL-1.1.txt");
-    assert_contains(&ofl, "DISCLAIMER", "LICENSES/OFL-1.1.txt");
-}
-
-#[test]
-fn readme_documents_release_build_packaging_checksums_and_performance() {
-    let readme = read("README.md");
-    for needle in [
-        "cargo build --release --target x86_64-pc-windows-msvc",
-        "iCloud+",
-        "SmartScreen",
-        "Get-FileHash",
-        "SHA256SUMS.txt",
-        "cargo deny",
-        "scripts/package-release.ps1",
-        "docs/PERFORMANCE.md",
-        "unsigned",
-        "VC++",
-        "WebView2",
-    ] {
-        assert_contains(&readme, needle, "README.md");
-    }
-}
-
-#[test]
-fn performance_doc_is_explicitly_pending_and_documents_the_benchmark() {
-    let doc = read("docs/PERFORMANCE.md");
-    for needle in [
-        "not yet measured on Windows 11",
-        "scripts/benchmark-windows.ps1",
-        "perf_baseline",
-        "cargo test -p mail-core --release --test perf_baseline",
-        "Thunderbird",
-        "400 MB",
-        "Electron",
-        "MainWindowHandle",
-        "WorkingSet64",
-        "FTS5",
-    ] {
-        assert_contains(&doc, needle, "docs/PERFORMANCE.md");
-    }
-}
-
-#[test]
-fn packaging_script_benchmark_script_and_ci_gate_exist() {
-    let package = read("scripts/package-release.ps1");
-    for needle in [
-        "x86_64-pc-windows-msvc",
-        "Get-FileHash",
-        "SHA256SUMS.txt",
-        "Compress-Archive",
-        "m41l-windows-x64.zip",
-        "LICENSES/OFL-1.1.txt",
-        "THIRD_PARTY_NOTICES.md",
-        "LICENSE",
-        "_bmad",
-        ".claude",
-        "git ls-files",
-        "ErrorActionPreference = 'Continue'",
-    ] {
-        assert_contains(&package, needle, "scripts/package-release.ps1");
-    }
-
-    let benchmark = read("scripts/benchmark-windows.ps1");
-    for needle in [
-        "x86_64-pc-windows-msvc",
-        "MainWindowHandle",
-        "WorkingSet64",
-        "perf_baseline",
-        "cargo test -p mail-core --release",
-        "ErrorActionPreference = 'Continue'",
-        "$activeMb = 'n/a'",
-    ] {
-        assert_contains(&benchmark, needle, "scripts/benchmark-windows.ps1");
-    }
-
-    let ci = read(".github/workflows/ci.yml");
-    for needle in [
-        "cargo test -p mail-render",
-        "cargo test --workspace",
-        "cargo deny check",
-        "package-release.ps1",
-        "actions/upload-artifact",
-        "actions/download-artifact",
-        "gh release create",
-        "m41l-windows-x64.zip",
-        "startsWith(github.ref, 'refs/tags/v')",
-        "x86_64-pc-windows-msvc",
-    ] {
-        assert_contains(&ci, needle, ".github/workflows/ci.yml");
-    }
-}
-
-#[test]
-fn only_the_tag_release_job_can_write_contents() {
-    let ci = read(".github/workflows/ci.yml");
-    let (build_jobs, release_job) = ci
-        .split_once("  release:")
-        .expect("ci.yml must define a release job after the build/test jobs");
-    assert!(
-        !build_jobs.contains("contents: write"),
-        "pull-request test/build jobs must not grant contents: write"
-    );
-    assert!(
-        release_job.contains("contents: write"),
-        "the tag release job needs contents: write"
-    );
-    assert!(
-        release_job.contains("if: startsWith(github.ref, 'refs/tags/v')"),
-        "the write-enabled release job must be tag-only"
-    );
-    assert!(
-        release_job.contains("actions/download-artifact"),
-        "the release job must download the packaged artifact"
-    );
-    assert!(
-        release_job.contains("GH_REPO"),
-        "the release job must set GH_REPO so gh resolves the repository"
-    );
-}
-
-#[test]
-fn tree_contains_no_private_agent_or_planning_files() {
-    assert!(is_private_name("_bmad-output"));
-    assert!(is_private_name("_bmad"));
-    assert!(is_private_name(".agent"));
-    assert!(is_private_name(".agents"));
-    assert!(is_private_name(".claude"));
-    assert!(!is_private_name("src"));
-    assert!(!is_private_name(".github"));
-
-    let root = repo_root();
-    let mut violations = Vec::new();
-    let mut stack = vec![root.clone()];
-
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
-        for entry in entries {
-            let entry = entry.unwrap_or_else(|err| panic!("bad entry in {}: {err}", dir.display()));
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ".git" || name == "target" || name == "dist" {
-                continue;
-            }
-            let path = entry.path();
-            if is_private_name(&name) {
-                violations.push(path.display().to_string());
-                continue;
-            }
-            let is_dir = entry
-                .file_type()
-                .map(|file_type| file_type.is_dir())
-                .unwrap_or(false);
-            if is_dir {
-                stack.push(path);
-            }
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "public tree contains private agent/planning paths: {violations:?}"
-    );
-}
-
-fn is_private_name(name: &str) -> bool {
-    name.starts_with("_bmad") || name.starts_with(".agent") || name.starts_with(".claude")
-}
 
 #[test]
 fn audit_denylist_matches_runtime_sensitive_field_names() {
@@ -417,6 +179,14 @@ fn production_tracing_calls_never_log_sensitive_field_names_or_messages() {
 }
 
 fn production_source_files(root: &Path) -> Vec<PathBuf> {
+    let all = all_source_files(root);
+    let test_only = declared_test_module_files(&all);
+    all.into_iter()
+        .filter(|path| !test_only.contains(path))
+        .collect()
+}
+
+fn all_source_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let crates_dir = root.join("crates");
     let entries = fs::read_dir(&crates_dir)
@@ -431,6 +201,57 @@ fn production_source_files(root: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
+}
+
+/// Files reached only through a `#[cfg(test)] mod name;` declaration are test-only and
+/// stay out of the production tracing audit.
+fn declared_test_module_files(all: &[PathBuf]) -> HashSet<PathBuf> {
+    let mut test_only = HashSet::new();
+    for path in all {
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+        let mut search_from = 0;
+        while let Some(found) = source[search_from..].find("#[cfg(test)]") {
+            let after_attribute = search_from + found + "#[cfg(test)]".len();
+            let cursor = skip_whitespace(&source, after_attribute);
+            if !source[cursor..].starts_with("mod") {
+                search_from = after_attribute;
+                continue;
+            }
+            let after_mod = cursor + "mod".len();
+            if source[after_mod..]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+            {
+                search_from = after_attribute;
+                continue;
+            }
+            let name_start = skip_whitespace(&source, after_mod);
+            if let Some(name) = parse_ident(&source[name_start..]) {
+                let after_name = skip_whitespace(&source, name_start + name.len());
+                if source.as_bytes().get(after_name) == Some(&b';') {
+                    let parent = path.parent().expect("module file parent");
+                    let module_dir = if path.file_name().is_some_and(|file| file == "mod.rs") {
+                        parent.to_path_buf()
+                    } else {
+                        parent.join(path.file_stem().expect("module file stem"))
+                    };
+                    for candidate in [
+                        module_dir.join(format!("{name}.rs")),
+                        module_dir.join(name).join("mod.rs"),
+                    ] {
+                        if candidate.exists() {
+                            test_only.insert(candidate);
+                        }
+                    }
+                }
+            }
+            search_from = after_attribute;
+        }
+    }
+    test_only
 }
 
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -455,11 +276,11 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn runtime_sensitive_field_names() -> Vec<String> {
-    let source = read("crates/mail-core/src/logging.rs");
+    let source = read("crates/mail-core/src/logging/redact.rs");
     let marker = "pub const SENSITIVE_FIELD_NAMES";
     let start = source
         .find(marker)
-        .unwrap_or_else(|| panic!("{marker} missing from logging.rs"));
+        .unwrap_or_else(|| panic!("{marker} missing from logging/redact.rs"));
     let equals = source[start..]
         .find('=')
         .map(|offset| start + offset)
