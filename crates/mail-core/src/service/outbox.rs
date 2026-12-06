@@ -19,16 +19,16 @@ use uuid::Uuid;
 use super::CoreHandle;
 use crate::credentials::{CredentialSlot, CredentialStore};
 use crate::domain::{
-    AccountId, AccountSummary, DraftAttachment, OutboxAttachment, OutboxId, OutboxItem,
-    OutboxState, SaveDraftRequest, SenderIdentity, SenderIdentityId,
+    AccountId, AccountSummary, DraftAttachment, DraftId, DraftKind, LocalDraft, OutboxAttachment,
+    OutboxId, OutboxItem, OutboxState, SaveDraftRequest, SenderIdentity, SenderIdentityId,
 };
 use crate::error::CoreError;
 use crate::net::{SmtpBackend, SmtpSendRequest};
 use crate::service::RefreshSignal;
 use crate::storage_paths::AppPaths;
 use crate::store::{
-    CompleteOutboxSend, LocalSentAttachment, SqliteStore, expected_outbox_attachment_path,
-    expected_outbox_eml_path,
+    CompleteOutboxSend, LocalSentAttachment, SqliteStore, expected_draft_blob_path,
+    expected_outbox_attachment_path, expected_outbox_eml_path,
 };
 use crate::sync::SyncSupervisor;
 use crate::sync::ingest::PREVIEW_SNIPPET_MAX_CHARS;
@@ -36,8 +36,10 @@ use crate::sync::threading::parse_reference_ids;
 
 const OUTBOX_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 
+#[derive(Clone)]
 enum OutboxCommand {
     Submit(OutboxId),
+    Retry(OutboxId),
     Shutdown,
 }
 
@@ -84,6 +86,18 @@ impl OutboxSupervisor {
 
     /// Queues one item and starts the account's worker when it is not already running.
     pub async fn submit(&self, account_id: AccountId, outbox_id: OutboxId) {
+        self.enqueue(account_id, OutboxCommand::Submit(outbox_id))
+            .await;
+    }
+
+    /// Queues an explicit user retry for a row already claimed as `sending` by the facade.
+    /// Returns `false` when shutdown, removal, or a lost worker prevents dispatch.
+    pub async fn retry(&self, account_id: AccountId, outbox_id: OutboxId) -> bool {
+        self.enqueue(account_id, OutboxCommand::Retry(outbox_id))
+            .await
+    }
+
+    async fn enqueue(&self, account_id: AccountId, command: OutboxCommand) -> bool {
         if self.shut_down.load(Ordering::SeqCst)
             || self
                 .stopped_accounts
@@ -91,7 +105,7 @@ impl OutboxSupervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains(&account_id)
         {
-            return;
+            return false;
         }
         let mut guard = self.workers.lock().await;
         if self.shut_down.load(Ordering::SeqCst)
@@ -101,15 +115,12 @@ impl OutboxSupervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains(&account_id)
         {
-            return;
+            return false;
         }
         if let Some(entry) = guard.get(&account_id)
-            && entry
-                .cmd_tx
-                .send(OutboxCommand::Submit(outbox_id.clone()))
-                .is_ok()
+            && entry.cmd_tx.send(command.clone()).is_ok()
         {
-            return;
+            return true;
         }
         guard.remove(&account_id);
 
@@ -126,7 +137,7 @@ impl OutboxSupervisor {
             cancelled: Arc::clone(&cancelled),
         };
         let handle = tokio::spawn(run_outbox_worker(ctx, cmd_rx));
-        let _ = cmd_tx.send(OutboxCommand::Submit(outbox_id));
+        let _ = cmd_tx.send(command);
         guard.insert(
             account_id,
             OutboxEntry {
@@ -135,6 +146,7 @@ impl OutboxSupervisor {
                 handle,
             },
         );
+        true
     }
 
     /// Stops scheduling new sends, lets the in-flight send finish, joins the worker, and drops
@@ -228,13 +240,27 @@ async fn run_outbox_worker(
                 if ctx.cancelled.load(Ordering::SeqCst) {
                     continue;
                 }
-                if let Err(err) = process_outbox_item(&ctx, &outbox_id).await {
+                if let Err(err) = process_outbox_item(&ctx, &outbox_id, false).await {
                     tracing::warn!(
                         target: "mail_core::outbox",
                         account_id = %ctx.account_id,
                         outbox_id = %outbox_id,
                         error = %err,
                         "outbox_item_failed"
+                    );
+                }
+            }
+            OutboxCommand::Retry(outbox_id) => {
+                if ctx.cancelled.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Err(err) = process_outbox_item(&ctx, &outbox_id, true).await {
+                    tracing::warn!(
+                        target: "mail_core::outbox",
+                        account_id = %ctx.account_id,
+                        outbox_id = %outbox_id,
+                        error = %err,
+                        "outbox_retry_failed"
                     );
                 }
             }
@@ -246,6 +272,7 @@ async fn run_outbox_worker(
 async fn process_outbox_item(
     ctx: &OutboxWorkerContext,
     outbox_id: &OutboxId,
+    manual_retry: bool,
 ) -> Result<(), CoreError> {
     let item = {
         let guard = ctx.store.lock().await;
@@ -260,29 +287,39 @@ async fn process_outbox_item(
     let Some(item) = item else {
         return Ok(());
     };
-    if item.account_id != ctx.account_id || item.state != OutboxState::Pending {
+    if item.account_id != ctx.account_id {
         return Ok(());
     }
 
-    let won = {
-        let guard = ctx.store.lock().await;
-        let Some(store) = guard.as_ref() else {
-            return Err(CoreError::Runtime {
-                op: "outbox_send",
-                reason: "core_shut_down",
-            });
+    if manual_retry {
+        // The facade already performed the ManualRetry CAS; a different worker may have won.
+        if item.state != OutboxState::Sending {
+            return Ok(());
+        }
+    } else {
+        if item.state != OutboxState::Pending {
+            return Ok(());
+        }
+        let won = {
+            let guard = ctx.store.lock().await;
+            let Some(store) = guard.as_ref() else {
+                return Err(CoreError::Runtime {
+                    op: "outbox_send",
+                    reason: "core_shut_down",
+                });
+            };
+            store
+                .cas_outbox_state(
+                    &ctx.account_id,
+                    outbox_id,
+                    OutboxState::Pending,
+                    OutboxState::Sending,
+                )
+                .await?
         };
-        store
-            .cas_outbox_state(
-                &ctx.account_id,
-                outbox_id,
-                OutboxState::Pending,
-                OutboxState::Sending,
-            )
-            .await?
-    };
-    if !won {
-        return Ok(());
+        if !won {
+            return Ok(());
+        }
     }
 
     let account = {
@@ -408,6 +445,9 @@ async fn process_outbox_item(
     let send_result = tokio::time::timeout(OUTBOX_SEND_TIMEOUT, ctx.smtp.send_raw(request)).await;
     match send_result {
         Err(_) => {
+            if reconcile_if_sent(ctx, &item).await {
+                return Ok(());
+            }
             fail_item(ctx, outbox_id, None, "smtp_timeout", OutboxState::Uncertain).await;
         }
         Ok(Err(failure)) => {
@@ -416,6 +456,9 @@ async fn process_outbox_item(
             } else {
                 OutboxState::Failed
             };
+            if state == OutboxState::Uncertain && reconcile_if_sent(ctx, &item).await {
+                return Ok(());
+            }
             fail_item(ctx, outbox_id, failure.code, failure.class, state).await;
             tracing::warn!(
                 target: "mail_core::outbox",
@@ -432,6 +475,7 @@ async fn process_outbox_item(
                 let _ = ctx
                     .refresh_tx
                     .send(RefreshSignal::MailboxUpdated(ctx.account_id.clone()));
+                let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
                 if append_enqueued {
                     ctx.sync_supervisor.wake_account(&ctx.account_id).await;
                 }
@@ -458,6 +502,42 @@ async fn process_outbox_item(
     Ok(())
 }
 
+async fn reconcile_if_sent(ctx: &OutboxWorkerContext, item: &OutboxItem) -> bool {
+    let reconciled = {
+        let guard = ctx.store.lock().await;
+        match guard.as_ref() {
+            Some(store) => {
+                store
+                    .reconcile_outbox_if_sent(&item.account_id, &item.outbox_id)
+                    .await
+            }
+            None => Ok(false),
+        }
+    };
+    match reconciled {
+        Ok(true) => {
+            let paths = ctx.paths.clone();
+            let acct = item.account_id.clone();
+            let oid = item.outbox_id.clone();
+            let _ = tokio::task::spawn_blocking(move || paths.purge_outbox_blobs(&acct, &oid))
+                .await;
+            let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
+            true
+        }
+        Ok(false) => false,
+        Err(err) => {
+            tracing::warn!(
+                target: "mail_core::outbox",
+                account_id = %ctx.account_id,
+                outbox_id = %item.outbox_id,
+                error = %err,
+                "outbox_reconcile_failed"
+            );
+            false
+        }
+    }
+}
+
 async fn fail_item(
     ctx: &OutboxWorkerContext,
     outbox_id: &OutboxId,
@@ -480,6 +560,8 @@ async fn fail_item(
             error = %err,
             "outbox_failure_persist_failed"
         );
+    } else {
+        let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
     }
 }
 
@@ -619,6 +701,271 @@ async fn complete_local_sent(
 }
 
 impl CoreHandle {
+    /// Claims one `Failed`/`Uncertain` row with a `ManualRetry` CAS and dispatches the worker with
+    /// the stored EML and Message-ID. A lost CAS is refused without a second send.
+    pub async fn retry_outbox_item(&self, outbox_id: &OutboxId) -> Result<(), CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "retry_outbox_item",
+                reason: "core_shut_down",
+            });
+        }
+        let item = self.load_outbox_item_row(outbox_id).await?;
+        let Some(item) = item else {
+            return Err(CoreError::Validation("Outbox item not retryable"));
+        };
+        self.ensure_not_fenced(&item.account_id)?;
+        if !matches!(item.state, OutboxState::Failed | OutboxState::Uncertain) {
+            return Err(CoreError::Validation("Outbox item not retryable"));
+        }
+
+        let won = {
+            let guard = self.store.lock().await;
+            let Some(store) = guard.as_ref() else {
+                return Err(CoreError::Runtime {
+                    op: "retry_outbox_item",
+                    reason: "core_shut_down",
+                });
+            };
+            store
+                .retry_outbox_item_cas(&item.account_id, outbox_id)
+                .await?
+        };
+        if !won {
+            return Err(CoreError::Validation("Outbox item not retryable"));
+        }
+
+        let _ = self.refresh_tx.send(RefreshSignal::SnapshotChanged);
+        if !self.shut_down.load(Ordering::SeqCst)
+            && self.ensure_not_fenced(&item.account_id).is_ok()
+            && self
+                .outbox_supervisor
+                .retry(item.account_id.clone(), outbox_id.clone())
+                .await
+        {
+            return Ok(());
+        }
+        // No worker can send this claim: restore the original retryable state.
+        {
+            let guard = self.store.lock().await;
+            if let Some(store) = guard.as_ref() {
+                let _ = store
+                    .cas_outbox_state(&item.account_id, outbox_id, OutboxState::Sending, item.state)
+                    .await;
+            }
+        }
+        let _ = self.refresh_tx.send(RefreshSignal::SnapshotChanged);
+        Ok(())
+    }
+
+    /// Deletes one `Pending`/`Failed`/`Uncertain` row and prunes its outbox blobs. `Sending` and
+    /// `Sent` rows are refused.
+    pub async fn discard_outbox_item(&self, outbox_id: &OutboxId) -> Result<(), CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "discard_outbox_item",
+                reason: "core_shut_down",
+            });
+        }
+        let item = self.load_outbox_item_row(outbox_id).await?;
+        let Some(item) = item else {
+            return Ok(());
+        };
+        self.ensure_not_fenced(&item.account_id)?;
+        if !matches!(
+            item.state,
+            OutboxState::Pending | OutboxState::Failed | OutboxState::Uncertain
+        ) {
+            return Err(CoreError::Validation("Outbox item not discardable"));
+        }
+
+        let deleted = {
+            let guard = self.store.lock().await;
+            let Some(store) = guard.as_ref() else {
+                return Err(CoreError::Runtime {
+                    op: "discard_outbox_item",
+                    reason: "core_shut_down",
+                });
+            };
+            store
+                .discard_unsent_outbox_item(&item.account_id, outbox_id)
+                .await?
+        };
+        if !deleted {
+            return Err(CoreError::Validation("Outbox item not discardable"));
+        }
+        self.purge_outbox_blobs_best_effort(&item.account_id, outbox_id)
+            .await;
+        let _ = self.refresh_tx.send(RefreshSignal::SnapshotChanged);
+        Ok(())
+    }
+
+    /// Copies a `Failed`/`Uncertain` item back into a fresh Composer Local Draft (plain body,
+    /// reply headers, attachment snapshots), then deletes the outbox row and its blobs.
+    pub async fn edit_outbox_item(&self, outbox_id: &OutboxId) -> Result<LocalDraft, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "edit_outbox_item",
+                reason: "core_shut_down",
+            });
+        }
+        let item = self.load_outbox_item_row(outbox_id).await?;
+        let Some(item) = item else {
+            return Err(CoreError::Validation("Outbox item not editable"));
+        };
+        self.ensure_not_fenced(&item.account_id)?;
+        if !matches!(item.state, OutboxState::Failed | OutboxState::Uncertain) {
+            return Err(CoreError::Validation("Outbox item not editable"));
+        }
+
+        let paths = self.paths.clone();
+        let acct = item.account_id.clone();
+        let oid = item.outbox_id.clone();
+        let attachments = item.attachments.clone();
+        let draft_id = DraftId::new_v7();
+        let draft_id_for_blobs = draft_id.clone();
+        let prepared = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<u8>, Vec<DraftAttachment>), CoreError> {
+                let eml = paths
+                    .read_outbox_eml_verified(&acct, &oid)?
+                    .ok_or(CoreError::Validation("Outbox content unavailable"))?;
+                let mut records = Vec::with_capacity(attachments.len());
+                for att in &attachments {
+                    let Some(bytes) =
+                        paths.read_outbox_attachment_verified(&acct, &oid, &att.attachment_id)?
+                    else {
+                        return Err(CoreError::Validation("Attachment unavailable"));
+                    };
+                    paths.write_draft_blob_atomic(
+                        &acct,
+                        &draft_id_for_blobs,
+                        &att.attachment_id,
+                        &bytes,
+                    )?;
+                    records.push(DraftAttachment {
+                        attachment_id: att.attachment_id.clone(),
+                        filename: att.filename.clone(),
+                        mime_type: att.mime_type.clone(),
+                        size_bytes: bytes.len() as u64,
+                        blob_path: expected_draft_blob_path(
+                            &acct,
+                            &draft_id_for_blobs,
+                            &att.attachment_id,
+                        ),
+                        blob_available: true,
+                    });
+                }
+                Ok((eml, records))
+            },
+        )
+        .await
+        .map_err(|_| CoreError::Runtime {
+            op: "edit_outbox_item",
+            reason: "prepare_task_panicked",
+        })?;
+
+        let (eml, draft_attachments) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.purge_draft_blobs_best_effort(&item.account_id, &draft_id)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let parsed = MessageParser::default().parse(&eml);
+        let body_text = parsed
+            .as_ref()
+            .and_then(|message| message.body_text(0))
+            .map(|body| body.into_owned())
+            .unwrap_or_default();
+        let in_reply_to = parsed.as_ref().and_then(|message| {
+            let raws: Vec<&str> = message
+                .in_reply_to()
+                .map(|list| list.iter().collect())
+                .unwrap_or_default();
+            parse_reference_ids(&raws, None).into_iter().next()
+        });
+        let references = parsed
+            .as_ref()
+            .map(|message| {
+                let raws: Vec<&str> = message
+                    .references()
+                    .map(|list| list.iter().collect())
+                    .unwrap_or_default();
+                parse_reference_ids(&raws, None)
+            })
+            .unwrap_or_default();
+        let references_header = (!references.is_empty()).then(|| references.join(" "));
+
+        let now = Timestamp::now();
+        let draft = LocalDraft {
+            draft_id: draft_id.clone(),
+            account_id: item.account_id.clone(),
+            thread_id: item.thread_id.clone(),
+            draft_kind: DraftKind::Composer,
+            sender_identity_id: item.sender_identity_id.clone(),
+            to_addrs: item.to_addrs.clone(),
+            cc_addrs: item.cc_addrs.clone(),
+            bcc_addrs: item.bcc_addrs.clone(),
+            subject: item.subject.clone(),
+            body_text,
+            in_reply_to,
+            references_header,
+            attachments: draft_attachments,
+            updated_at: now.to_string(),
+            updated_at_ms: now.as_millisecond(),
+        };
+
+        let stored = {
+            let guard = self.store.lock().await;
+            let Some(store) = guard.as_ref() else {
+                drop(guard);
+                self.purge_draft_blobs_best_effort(&item.account_id, &draft_id)
+                    .await;
+                return Err(CoreError::Runtime {
+                    op: "edit_outbox_item",
+                    reason: "core_shut_down",
+                });
+            };
+            store
+                .edit_outbox_to_draft(&item.account_id, outbox_id, draft.clone())
+                .await
+        };
+        match stored {
+            Ok(true) => {
+                self.purge_outbox_blobs_best_effort(&item.account_id, outbox_id)
+                    .await;
+                let _ = self.refresh_tx.send(RefreshSignal::SnapshotChanged);
+                Ok(draft)
+            }
+            Ok(false) => {
+                self.purge_draft_blobs_best_effort(&item.account_id, &draft_id)
+                    .await;
+                Err(CoreError::Validation("Outbox item not editable"))
+            }
+            Err(err) => {
+                self.purge_draft_blobs_best_effort(&item.account_id, &draft_id)
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn load_outbox_item_row(
+        &self,
+        outbox_id: &OutboxId,
+    ) -> Result<Option<OutboxItem>, CoreError> {
+        let guard = self.store.lock().await;
+        let Some(store) = guard.as_ref() else {
+            return Err(CoreError::Runtime {
+                op: "load_outbox_item",
+                reason: "core_shut_down",
+            });
+        };
+        store.load_outbox_item(outbox_id).await
+    }
+
     /// Validates recipients, mints one immutable Message-ID, writes `sent.eml` and attachment
     /// snapshot blobs, inserts a Pending outbox row, deletes the draft in the same transaction,
     /// and dispatches the account's outbox worker.

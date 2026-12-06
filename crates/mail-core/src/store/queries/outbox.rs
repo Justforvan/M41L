@@ -6,10 +6,11 @@ use std::collections::HashSet;
 use jiff::Timestamp;
 use rusqlite::{Connection as SyncConnection, OptionalExtension, params};
 
+use super::drafts::insert_local_draft_row;
 use super::with_read_txn;
 use crate::domain::{
-    AccountId, AttachmentId, DraftId, MessageId, OutboxAttachment, OutboxId, OutboxItem,
-    OutboxState, ThreadId,
+    AccountId, AttachmentId, DraftId, LocalDraft, MessageId, OutboxAttachment, OutboxId,
+    OutboxItem, OutboxState, ThreadId,
 };
 use crate::error::CoreError;
 use crate::store::SqliteStore;
@@ -167,6 +168,17 @@ pub(crate) fn load_outbox_item_sync(
     })
 }
 
+/// Lists every non-Sent outbox row oldest first for the boot snapshot and banner.
+pub(crate) fn list_unsent_outbox_items_sync(
+    conn: &SyncConnection,
+) -> rusqlite::Result<Vec<OutboxItem>> {
+    let mut stmt = conn.prepare(&format!(
+        "{} WHERE state != 'sent' ORDER BY created_at_ms ASC, outbox_id ASC",
+        outbox_select_sql()
+    ))?;
+    stmt.query_map([], decode_outbox_row)?.collect()
+}
+
 fn insert_outbox_item_row(conn: &SyncConnection, item: &OutboxItem) -> rusqlite::Result<()> {
     let attachments_json =
         serde_json::to_string(&item.attachments).unwrap_or_else(|_| String::from("[]"));
@@ -217,6 +229,83 @@ impl SqliteStore {
                 load_outbox_item_sync(conn, &id)
             })
             .await
+    }
+
+    /// Recovers crash-stranded rows in one transaction before the boot snapshot and blob GC:
+    /// `pending -> failed` and `sending -> uncertain` with interruption classes.
+    pub async fn recover_outbox_states(&self) -> Result<(), CoreError> {
+        let now = Timestamp::now();
+        self.write_immediate("recover_outbox_states", move |conn| {
+            conn.execute(
+                "UPDATE outbox_items SET state = 'failed', error_code = NULL, \
+                        error_class = 'outbox_interrupted_before_send', updated_at = ?1, \
+                        updated_at_ms = ?2 \
+                 WHERE state = 'pending'",
+                params![now.to_string(), now.as_millisecond()],
+            )?;
+            conn.execute(
+                "UPDATE outbox_items SET state = 'uncertain', error_code = NULL, \
+                        error_class = 'outbox_interrupted_during_send', updated_at = ?1, \
+                        updated_at_ms = ?2 \
+                 WHERE state = 'sending'",
+                params![now.to_string(), now.as_millisecond()],
+            )?;
+            // A provider Sent copy may already prove delivery for a recovered row.
+            conn.execute(
+                "DELETE FROM outbox_items \
+                 WHERE state = 'uncertain' AND EXISTS ( \
+                    SELECT 1 FROM messages m \
+                    WHERE m.account_id = outbox_items.account_id \
+                      AND m.standard_folder = 'sent' \
+                      AND m.rfc_message_id = outbox_items.rfc_message_id \
+                 )",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Deletes a `sending`/`uncertain` row when a local Sent copy with the same Message-ID exists.
+    pub async fn reconcile_outbox_if_sent(
+        &self,
+        account_id: &AccountId,
+        outbox_id: &OutboxId,
+    ) -> Result<bool, CoreError> {
+        let acct = account_id.clone();
+        let id = outbox_id.clone();
+        self.write_immediate("reconcile_outbox_if_sent", move |conn| {
+            let rfc_message_id: Option<String> = conn
+                .query_row(
+                    "SELECT rfc_message_id FROM outbox_items \
+                     WHERE outbox_id = ?1 AND account_id = ?2 \
+                       AND state IN ('sending', 'uncertain')",
+                    params![id.as_str(), acct.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(rfc_message_id) = rfc_message_id else {
+                return Ok(false);
+            };
+            let delivered: bool = conn.query_row(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM messages \
+                    WHERE account_id = ?1 AND standard_folder = 'sent' \
+                      AND rfc_message_id = ?2 \
+                 )",
+                params![acct.as_str(), rfc_message_id],
+                |row| row.get(0),
+            )?;
+            if !delivered {
+                return Ok(false);
+            }
+            conn.execute(
+                "DELETE FROM outbox_items WHERE outbox_id = ?1",
+                params![id.as_str()],
+            )?;
+            Ok(true)
+        })
+        .await
     }
 
     /// Lists the ids of an account's outbox rows that are still `pending`, oldest first.
@@ -305,6 +394,32 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomically claims a `failed`/`uncertain` row for an explicit user retry, returning `true`
+    /// only for the winning CAS.
+    pub async fn retry_outbox_item_cas(
+        &self,
+        account_id: &AccountId,
+        outbox_id: &OutboxId,
+    ) -> Result<bool, CoreError> {
+        let acct = account_id.clone();
+        let id = outbox_id.clone();
+        let now = Timestamp::now();
+        self.write_immediate("retry_outbox_item_cas", move |conn| {
+            let changed = conn.execute(
+                "UPDATE outbox_items SET state = 'sending', updated_at = ?1, updated_at_ms = ?2 \
+                 WHERE outbox_id = ?3 AND account_id = ?4 AND state IN ('failed', 'uncertain')",
+                params![
+                    now.to_string(),
+                    now.as_millisecond(),
+                    id.as_str(),
+                    acct.as_str(),
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     /// Stores the terse failure detail when the item is still `sending`.
     pub async fn fail_outbox_send(
         &self,
@@ -333,6 +448,59 @@ impl SqliteStore {
                 ],
             )?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Deletes one non-Sent outbox row, returning `true` only when a `pending`/`failed`/`uncertain`
+    /// row was removed. `sending` and `sent` rows are never discarded.
+    pub async fn discard_unsent_outbox_item(
+        &self,
+        account_id: &AccountId,
+        outbox_id: &OutboxId,
+    ) -> Result<bool, CoreError> {
+        let acct = account_id.clone();
+        let id = outbox_id.clone();
+        self.write_immediate("discard_unsent_outbox_item", move |conn| {
+            let changed = conn.execute(
+                "DELETE FROM outbox_items \
+                 WHERE outbox_id = ?1 AND account_id = ?2 \
+                   AND state IN ('pending', 'failed', 'uncertain')",
+                params![id.as_str(), acct.as_str()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Inserts a fresh Composer draft and deletes the `failed`/`uncertain` outbox row in one
+    /// transaction. Returns `false` (rolling back the draft) when the row is no longer editable.
+    pub async fn edit_outbox_to_draft(
+        &self,
+        account_id: &AccountId,
+        outbox_id: &OutboxId,
+        draft: LocalDraft,
+    ) -> Result<bool, CoreError> {
+        let acct = account_id.clone();
+        let id = outbox_id.clone();
+        self.write_immediate_core("edit_outbox_to_draft", move |conn| {
+            if draft.account_id != acct {
+                return Err(CoreError::Validation("Draft account mismatch"));
+            }
+            let changed = conn
+                .execute(
+                    "DELETE FROM outbox_items \
+                     WHERE outbox_id = ?1 AND account_id = ?2 \
+                       AND state IN ('failed', 'uncertain')",
+                    params![id.as_str(), acct.as_str()],
+                )
+                .map_err(|err| CoreError::from_rusqlite("edit_outbox_to_draft", &err))?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            insert_local_draft_row(conn, &draft)
+                .map_err(|err| CoreError::from_rusqlite("edit_outbox_to_draft", &err))?;
+            Ok(true)
         })
         .await
     }

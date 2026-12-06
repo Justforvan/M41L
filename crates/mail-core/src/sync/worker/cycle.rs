@@ -9,7 +9,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{FULL_FETCH_CHUNK, HEADER_FETCH_CHUNK, WorkerContext, format_imap_since_date};
 use crate::credentials::CredentialSlot;
-use crate::domain::{AccountSummary, MessageId, SyncInterval};
+use crate::domain::{AccountSummary, MessageId, OutboxId, SyncInterval};
 use crate::error::CoreError;
 use crate::net::{ConnectionParams, ImapSyncSession};
 use crate::service::{CoreEvent, RefreshSignal};
@@ -543,6 +543,10 @@ async fn ingest_batch_with_blobs(
                 });
             }
             purge_blob_dirs(ctx, outcome.orphaned_parsed_ids).await;
+            if !outcome.reconciled_outbox_ids.is_empty() {
+                purge_outbox_dirs(ctx, outcome.reconciled_outbox_ids).await;
+                let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
+            }
             Ok(outcome.rebound_pending_ops)
         }
         Err(err) => {
@@ -557,6 +561,29 @@ async fn ingest_batch_with_blobs(
             Err(err)
         }
     }
+}
+
+/// Best-effort post-commit removal of outbox blob directories for reconciled `Uncertain` rows.
+async fn purge_outbox_dirs(ctx: &WorkerContext, outbox_ids: Vec<OutboxId>) {
+    if outbox_ids.is_empty() {
+        return;
+    }
+    let paths = ctx.paths.clone();
+    let acct = ctx.account_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for outbox_id in outbox_ids {
+            if let Err(err) = paths.purge_outbox_blobs(&acct, &outbox_id) {
+                tracing::warn!(
+                    target: "mail_core::sync",
+                    account_id = %acct,
+                    outbox_id = %outbox_id,
+                    error = %err,
+                    "outbox_blob_cleanup_failed"
+                );
+            }
+        }
+    })
+    .await;
 }
 
 /// Best-effort post-commit removal of blob directories for deleted (or orphaned) message ids.

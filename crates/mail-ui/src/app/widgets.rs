@@ -5,7 +5,7 @@ use iced::widget::{
     button, column, container, pick_list, row, rule, scrollable, text, text_input, tooltip,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
-use mail_core::domain::TlsMode;
+use mail_core::domain::{OutboxItem, OutboxState, TlsMode};
 
 use super::Message;
 use crate::theme::{icons, tokens};
@@ -250,6 +250,120 @@ pub(super) fn view_info_banner_with_action<'a>(
         background: Some(Background::Color(tokens::INFO_SOFT)),
         border: Border {
             color: tokens::INFO,
+            width: tokens::HAIRLINE_WIDTH,
+            radius: tokens::RADIUS_MD.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// Progressive Outbox banner for the oldest `Failed`/`Uncertain` item: terse subject copy,
+/// SMTP code/class tooltip, and icon-only Retry/Edit/Discard actions.
+pub(super) fn view_outbox_banner<'a>(
+    item: &'a OutboxItem,
+    retry_focused: bool,
+    button_size: f32,
+) -> Element<'a, Message> {
+    let (label, fg, bg) = match item.state {
+        OutboxState::Uncertain => ("Uncertain", tokens::WARNING, tokens::WARNING_SOFT),
+        _ => ("Failed", tokens::DANGER, tokens::DANGER_SOFT),
+    };
+    let subject = item.subject.trim();
+    let label_text = if subject.is_empty() {
+        format!("{label}: (no subject)")
+    } else {
+        format!("{label}: {subject}")
+    };
+    let detail = match (item.error_code, item.error_class.as_deref()) {
+        (Some(code), Some(class)) => format!("{code} · {class}"),
+        (None, Some(class)) => class.to_owned(),
+        (Some(code), None) => code.to_string(),
+        (None, None) => String::new(),
+    };
+
+    let label_el: Element<'a, Message> = text(label_text)
+        .size(tokens::BODY_MD.size)
+        .line_height(tokens::BODY_MD.line_height)
+        .font(tokens::BODY_MD.font)
+        .color(fg)
+        .width(Fill)
+        .into();
+    let label_el = if detail.is_empty() {
+        label_el
+    } else {
+        tooltip(
+            label_el,
+            text(detail)
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::INK_PRIMARY),
+            tooltip::Position::Top,
+        )
+        .style(|_theme| icon_tooltip_style())
+        .into()
+    };
+
+    let retry = tooltip_icon_button(
+        icons::IconKind::Sync,
+        icons::ICON_SIZE_SM,
+        button_size,
+        "Retry",
+        IconButtonStyle::Triage {
+            active: false,
+            focused: retry_focused,
+            warning_tint: false,
+        },
+        Some(Message::RetryOutboxRequested(item.outbox_id.clone())),
+        tooltip::Position::Top,
+    );
+    let edit = tooltip_icon_button(
+        icons::IconKind::Compose,
+        icons::ICON_SIZE_SM,
+        button_size,
+        "Edit",
+        IconButtonStyle::Triage {
+            active: false,
+            focused: false,
+            warning_tint: false,
+        },
+        Some(Message::EditOutboxRequested(item.outbox_id.clone())),
+        tooltip::Position::Top,
+    );
+    let discard = tooltip_icon_button(
+        icons::IconKind::Delete,
+        icons::ICON_SIZE_SM,
+        button_size,
+        "Discard",
+        IconButtonStyle::Danger { focused: false },
+        Some(Message::DiscardOutboxRequested(item.outbox_id.clone())),
+        tooltip::Position::Top,
+    );
+
+    container(
+        row![
+            icons::icon(icons::IconKind::Alert, icons::ICON_SIZE, fg),
+            label_el,
+            retry,
+            edit,
+            discard,
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center)
+        .width(Fill),
+    )
+    .width(Fill)
+    .padding(Padding {
+        top: tokens::SPACE_2,
+        bottom: tokens::SPACE_2,
+        left: tokens::SPACE_4,
+        right: tokens::SPACE_2,
+    })
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: fg,
             width: tokens::HAIRLINE_WIDTH,
             radius: tokens::RADIUS_MD.into(),
         },
@@ -637,6 +751,18 @@ pub(super) fn danger_pill_style(focused: bool, status: button::Status) -> button
         shadow: Shadow::default(),
         snap: true,
     }
+}
+
+pub(super) fn modal_primary_pill_style(
+    focused: bool,
+    status: button::Status,
+) -> button::Style {
+    let mut style = primary_pill_style(status);
+    if focused && status != button::Status::Disabled {
+        style.border.color = tokens::INK_PRIMARY;
+        style.border.width = tokens::FOCUS_RING_WIDTH;
+    }
+    style
 }
 
 pub(super) fn disclosure_button_style(status: button::Status) -> button::Style {

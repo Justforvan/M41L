@@ -8,13 +8,16 @@ use iced::mouse;
 use iced::widget::{button, center, column, container, mouse_area, opaque, row, space, text};
 use iced::{Alignment, Background, Border, Element, Fill, Padding, Task, window};
 use mail_core::domain::{
-    AccountId, AccountRemovalInspection, StandardFolder, ThreadId, ThreadTriageAction,
+    AccountId, AccountRemovalInspection, OutboxId, StandardFolder, ThreadId, ThreadTriageAction,
     TriageOutcome,
 };
 
 use super::mailbox_list::RowTriageControl;
 use super::preferences::AccountRowStatus;
-use super::widgets::{danger_pill_style, inline_status_strip, modal_cancel_button_style};
+use super::widgets::{
+    danger_pill_style, inline_status_strip, modal_cancel_button_style,
+    modal_primary_pill_style,
+};
 use super::{ActiveSurface, AppState, Message, format_user_error};
 use crate::theme::{icons, tokens};
 
@@ -40,6 +43,7 @@ impl ModalFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationTone {
     Danger,
+    Primary,
 }
 
 /// Underlying trigger that receives a restored `2px` focus ring when a modal or popover dismisses.
@@ -49,6 +53,7 @@ pub enum FocusTarget {
     FolderTrigger,
     AccountTrigger,
     ThreadDeleteButton(ThreadId),
+    OutboxRetryButton(OutboxId),
 }
 
 /// Typed action guarded by the single-level `ConfirmationModal`.
@@ -64,6 +69,9 @@ pub enum ConfirmationAction {
         account_id: AccountId,
         thread_id: ThreadId,
         subject: String,
+    },
+    RetryUncertainOutbox {
+        outbox_id: OutboxId,
     },
 }
 
@@ -115,6 +123,18 @@ impl ConfirmationModal {
         }
     }
 
+    /// Creates the single-level duplicate-risk guard for retrying an `Uncertain` item.
+    pub fn for_retry_uncertain_outbox(outbox_id: OutboxId) -> Self {
+        let return_focus = FocusTarget::OutboxRetryButton(outbox_id.clone());
+        Self {
+            action: ConfirmationAction::RetryUncertainOutbox { outbox_id },
+            return_focus,
+            focused: ModalFocus::Cancel,
+            busy: false,
+            error: None,
+        }
+    }
+
     pub fn title(&self) -> String {
         match &self.action {
             ConfirmationAction::RemoveAccount { display_name, .. } => {
@@ -126,6 +146,7 @@ impl ConfirmationModal {
                 }
             }
             ConfirmationAction::ExpungeFromTrash { .. } => String::from("Delete permanently?"),
+            ConfirmationAction::RetryUncertainOutbox { .. } => String::from("Retry?"),
         }
     }
 
@@ -140,6 +161,9 @@ impl ConfirmationModal {
             ConfirmationAction::ExpungeFromTrash { .. } => String::from(
                 "Permanently deletes Trash messages in this thread and cannot be undone.",
             ),
+            ConfirmationAction::RetryUncertainOutbox { .. } => String::from(
+                "This message may already have been delivered. Retrying can send a duplicate.",
+            ),
         }
     }
 
@@ -151,6 +175,7 @@ impl ConfirmationModal {
         match &self.action {
             ConfirmationAction::RemoveAccount { .. } => "Remove",
             ConfirmationAction::ExpungeFromTrash { .. } => "Delete",
+            ConfirmationAction::RetryUncertainOutbox { .. } => "Retry",
         }
     }
 
@@ -158,6 +183,7 @@ impl ConfirmationModal {
         match &self.action {
             ConfirmationAction::RemoveAccount { .. }
             | ConfirmationAction::ExpungeFromTrash { .. } => ConfirmationTone::Danger,
+            ConfirmationAction::RetryUncertainOutbox { .. } => ConfirmationTone::Primary,
         }
     }
 
@@ -165,7 +191,15 @@ impl ConfirmationModal {
         match &self.action {
             ConfirmationAction::RemoveAccount { account_id: id, .. }
             | ConfirmationAction::ExpungeFromTrash { account_id: id, .. } => id == account_id,
+            ConfirmationAction::RetryUncertainOutbox { .. } => false,
         }
+    }
+
+    pub fn targets_outbox(&self, outbox_id: &OutboxId) -> bool {
+        matches!(
+            &self.action,
+            ConfirmationAction::RetryUncertainOutbox { outbox_id: id } if id == outbox_id
+        )
     }
 
     pub fn targets_thread(&self, thread_id: &ThreadId) -> bool {
@@ -340,6 +374,19 @@ impl AppState {
                     move |res| Message::RemoveAccountCompleted(acct_id, res),
                 )
             }
+            ConfirmationAction::RetryUncertainOutbox { outbox_id } => {
+                let id = outbox_id.clone();
+                let id_for_msg = id.clone();
+                let core = Arc::clone(&self.core);
+                Task::perform(
+                    async move {
+                        core.retry_outbox_item(&id)
+                            .await
+                            .map_err(|err| format_user_error(&err))
+                    },
+                    move |res| Message::RetryOutboxCompleted(id_for_msg, res),
+                )
+            }
             ConfirmationAction::ExpungeFromTrash {
                 account_id,
                 thread_id,
@@ -465,6 +512,11 @@ impl AppState {
             Some(FocusTarget::AccountTrigger) if self.surface == ActiveSurface::MailboxList => {
                 self.handle_toggle_account_popover()
             }
+            Some(FocusTarget::OutboxRetryButton(outbox_id))
+                if self.surface == ActiveSurface::MailboxList =>
+            {
+                self.handle_retry_outbox_requested(outbox_id)
+            }
             Some(FocusTarget::ThreadDeleteButton(thread_id))
                 if self.surface == ActiveSurface::MailboxList
                     && self.mailbox.folder == StandardFolder::Trash =>
@@ -555,6 +607,7 @@ impl AppState {
         })
         .style(move |_theme, status| match tone {
             ConfirmationTone::Danger => danger_pill_style(confirm_focused, status),
+            ConfirmationTone::Primary => modal_primary_pill_style(confirm_focused, status),
         })
         .on_press_maybe((!modal.busy).then_some(Message::ModalConfirmed));
 

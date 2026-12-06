@@ -13,7 +13,8 @@ use super::thread_row::{
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, primary_pill_style,
-    quiet_scrollbar_style, secondary_button_style, tooltip_icon_button, view_warning_banner,
+    quiet_scrollbar_style, secondary_button_style, tooltip_icon_button, view_outbox_banner,
+    view_warning_banner,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -195,6 +196,14 @@ impl AppState {
 
         if let Some(label) = self.offline_banner_label() {
             body = body.push(view_warning_banner(label));
+        }
+
+        if let Some(item) = self.oldest_unsent_outbox() {
+            body = body.push(view_outbox_banner(
+                item,
+                self.outbox_retry_focused(&item.outbox_id),
+                icon_btn_size,
+            ));
         }
 
         let main_area = self.view_mailbox_stream_area(icon_btn_size, is_syncing);

@@ -472,3 +472,78 @@ async fn append_lookup_failure_defers_without_appending_a_duplicate() {
 
     harness.finish().await;
 }
+
+#[tokio::test]
+async fn sync_sent_reconciliation_purges_the_uncertain_outbox_directory() {
+    let mut state = mock_state(Vec::new(), false);
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "reconcile-outbox-blob",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+
+    let outbox_id = OutboxId::new_v7();
+    {
+        let conn = harness.db();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .expect("busy");
+        conn.execute(
+            "INSERT INTO outbox_items (
+                outbox_id, account_id, thread_id, sender_identity_id, from_display_name,
+                from_email, rfc_message_id, subject, to_addrs, cc_addrs, bcc_addrs, state,
+                error_code, error_class, eml_blob_path, attachments_json, created_at,
+                created_at_ms, updated_at, updated_at_ms
+             ) VALUES (
+                ?1, ?2, NULL, NULL, 'Me', 'me@example.com', ?3, 'Local sent subject',
+                '[\"to@example.com\"]', '[]', '[]', 'uncertain', NULL, 'smtp_timeout',
+                'sent.eml', '[]', '2026-12-06T00:00:00Z', 1000, '2026-12-06T00:00:00Z', 1000
+             )",
+            rusqlite::params![
+                outbox_id.as_str(),
+                harness.acct_id.as_str(),
+                LOCAL_RFC_ID,
+            ],
+        )
+        .expect("seed uncertain outbox row");
+    }
+    let eml_path = harness.paths.outbox_eml_path(&harness.acct_id, &outbox_id);
+    std::fs::create_dir_all(eml_path.parent().unwrap()).expect("outbox dir");
+    std::fs::write(&eml_path, b"From: me@example.com\r\nSubject: x\r\n\r\nBody\r\n")
+        .expect("write eml");
+    {
+        let mut state = harness.imap.state.lock().unwrap();
+        state
+            .folders
+            .get_mut("Sent")
+            .unwrap()
+            .messages
+            .push(mock_msg(1, Some(LOCAL_RFC_ID), "Local sent subject", false));
+    }
+
+    let _ = harness.sync_once().await;
+
+    let conn = harness.db();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM outbox_items WHERE outbox_id = ?1",
+            rusqlite::params![outbox_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("count outbox rows");
+    assert_eq!(rows, 0, "the reconciled uncertain row is deleted");
+    assert!(
+        !harness
+            .paths
+            .outbox_blob_dir(&harness.acct_id, &outbox_id)
+            .exists(),
+        "sync purges the reconciled outbox snapshot after commit"
+    );
+
+    harness.finish().await;
+}

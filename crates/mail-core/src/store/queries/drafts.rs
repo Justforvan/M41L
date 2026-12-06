@@ -163,7 +163,10 @@ fn load_quick_reply_inner(
     .optional()
 }
 
-fn insert_local_draft_row(conn: &SyncConnection, draft: &LocalDraft) -> rusqlite::Result<()> {
+pub(super) fn insert_local_draft_row(
+    conn: &SyncConnection,
+    draft: &LocalDraft,
+) -> rusqlite::Result<()> {
     let attachments_json =
         serde_json::to_string(&draft.attachments).unwrap_or_else(|_| String::from("[]"));
     conn.execute(

@@ -762,6 +762,7 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
                 updated_at_ms: 100,
             },
             accounts: vec![acct2_summary],
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::Preferences);
@@ -799,6 +800,7 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
                 updated_at_ms: 101,
             },
             accounts: Vec::new(),
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::SignIn);

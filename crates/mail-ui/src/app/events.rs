@@ -25,6 +25,9 @@ impl AppState {
         self.snapshot
             .accounts
             .retain(|acct| &acct.account_id != account_id);
+        self.snapshot
+            .outbox_items
+            .retain(|item| &item.account_id != account_id);
         if self.snapshot.settings.default_account_id.as_ref() == Some(account_id) {
             self.snapshot.settings.default_account_id = self
                 .snapshot
@@ -335,12 +338,23 @@ impl AppState {
         ) {
             self.restored_focus = None;
         }
+        if matches!(
+            &self.restored_focus,
+            Some(FocusTarget::OutboxRetryButton(id))
+                if !snapshot.outbox_items.iter().any(|item| &item.outbox_id == id)
+        ) {
+            self.restored_focus = None;
+        }
         if let Some(modal) = &self.modal
             && match &modal.action {
                 ConfirmationAction::RemoveAccount { account_id, .. }
                 | ConfirmationAction::ExpungeFromTrash { account_id, .. } => {
                     !live_ids.contains(account_id)
                 }
+                ConfirmationAction::RetryUncertainOutbox { outbox_id } => !snapshot
+                    .outbox_items
+                    .iter()
+                    .any(|item| &item.outbox_id == outbox_id),
             }
         {
             self.modal = None;

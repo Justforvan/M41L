@@ -385,5 +385,11 @@ fn load_snapshot_inner(conn: &SyncConnection) -> rusqlite::Result<AppSnapshot> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    Ok(AppSnapshot { settings, accounts })
+    let outbox_items = outbox::list_unsent_outbox_items_sync(conn)?;
+
+    Ok(AppSnapshot {
+        settings,
+        accounts,
+        outbox_items,
+    })
 }

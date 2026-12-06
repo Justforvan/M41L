@@ -566,6 +566,8 @@ pub struct AccountUnreadCount {
 pub struct AppSnapshot {
     pub settings: AppSettings,
     pub accounts: Vec<AccountSummary>,
+    /// Non-Sent outbox rows, oldest first; the banner renders the first Failed/Uncertain item.
+    pub outbox_items: Vec<OutboxItem>,
 }
 
 /// Read-only inspection summary of unsent local data that would be lost by removing an account.

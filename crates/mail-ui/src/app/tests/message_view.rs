@@ -426,6 +426,7 @@ fn message_view_handles_snapshot_loaded_account_removed_refresh_and_merge_modal(
     let snap_only_acct2 = AppSnapshot {
         settings: snap.settings.clone(),
         accounts: vec![acct2.clone()],
+        outbox_items: Vec::new(),
     };
     let snap_seq = state.snapshot_seq;
     let _ = state.update(Message::SnapshotLoaded(snap_seq, Ok(snap_only_acct2)));
@@ -442,6 +443,7 @@ fn message_view_handles_snapshot_loaded_account_removed_refresh_and_merge_modal(
     let snap_empty = AppSnapshot {
         settings: snap.settings.clone(),
         accounts: Vec::new(),
+        outbox_items: Vec::new(),
     };
     let snap_seq2 = state.snapshot_seq;
     let _ = state.update(Message::SnapshotLoaded(snap_seq2, Ok(snap_empty)));

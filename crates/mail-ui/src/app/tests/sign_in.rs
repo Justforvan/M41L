@@ -36,6 +36,7 @@ async fn app_state_selects_sign_in_when_empty_and_mailbox_when_account_present()
                 updated_at_ms: 1,
             },
             accounts: vec![dummy_account()],
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::MailboxList);
@@ -537,6 +538,7 @@ async fn sign_in_failure_shows_inline_banner_and_preserves_entered_fields() {
                 updated_at_ms: 2,
             },
             accounts: Vec::new(),
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(
@@ -559,6 +561,7 @@ async fn sign_in_failure_shows_inline_banner_and_preserves_entered_fields() {
                 updated_at_ms: 3,
             },
             accounts: Vec::new(),
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.error_banner, None);
@@ -651,6 +654,7 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
                 updated_at_ms: 10,
             },
             accounts: vec![acct1.clone(), acct2.clone()],
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::Preferences);
@@ -668,6 +672,7 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
                 updated_at_ms: 11,
             },
             accounts: vec![acct1.clone(), acct2.clone()],
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(
@@ -684,6 +689,7 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
                 updated_at_ms: 12,
             },
             accounts: vec![acct1.clone(), acct2],
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(
@@ -704,6 +710,7 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
                 updated_at_ms: 13,
             },
             accounts: Vec::new(),
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::SignIn);

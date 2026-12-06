@@ -10,8 +10,8 @@ use rusqlite::{Connection as SyncConnection, OptionalExtension};
 
 use super::SqliteStore;
 use crate::domain::{
-    AccountId, FolderMapping, FolderMappingSource, MessageId, ProviderKind, StandardFolder,
-    ThreadId, canonical_remote_folder_name,
+    AccountId, FolderMapping, FolderMappingSource, MessageId, OutboxId, ProviderKind,
+    StandardFolder, ThreadId, canonical_remote_folder_name,
 };
 use crate::error::CoreError;
 use crate::sync::folders::{RemoteMailbox, resolve_folder_mappings};
@@ -49,6 +49,8 @@ pub struct IngestOutcome {
     pub orphaned_parsed_ids: Vec<MessageId>,
     /// True when at least one queued `pending_ops` row was rebound to a concrete UID during ingest.
     pub rebound_pending_ops: bool,
+    /// `Uncertain` outbox rows deleted because the provider Sent copy arrived; purge their blobs.
+    pub reconciled_outbox_ids: Vec<OutboxId>,
 }
 
 impl SqliteStore {

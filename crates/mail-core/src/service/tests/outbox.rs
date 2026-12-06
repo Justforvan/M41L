@@ -13,7 +13,7 @@ use crate::domain::{
     OutboxId, OutboxState, ProviderKind, SaveDraftRequest, StandardFolder, ThreadId, TlsMode,
 };
 use crate::net::{BoxFuture, ConnectionParams, SmtpBackend, SmtpFailure, SmtpSendRequest};
-use crate::service::CoreHandle;
+use crate::service::{CoreHandle, RefreshSignal};
 use crate::storage_paths::AppPaths;
 
 use super::StubImap;
@@ -76,6 +76,7 @@ struct GatedSmtp {
     calls: StdMutex<Vec<SmtpSendRequest>>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
+    first_failure: StdMutex<Option<SmtpFailure>>,
 }
 
 impl GatedSmtp {
@@ -84,7 +85,14 @@ impl GatedSmtp {
             calls: StdMutex::new(Vec::new()),
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
+            first_failure: StdMutex::new(None),
         }
+    }
+
+    fn failing_then_gated(failure: SmtpFailure) -> Self {
+        let smtp = Self::new();
+        *smtp.first_failure.lock().expect("lock") = Some(failure);
+        smtp
     }
 
     fn calls(&self) -> Vec<SmtpSendRequest> {
@@ -102,6 +110,9 @@ impl SmtpBackend for GatedSmtp {
 
     fn send_raw<'a>(&'a self, request: SmtpSendRequest) -> BoxFuture<'a, Result<(), SmtpFailure>> {
         self.calls.lock().expect("lock").push(request);
+        if let Some(failure) = self.first_failure.lock().expect("lock").take() {
+            return Box::pin(async move { Err(failure) });
+        }
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
         Box::pin(async move {
@@ -305,6 +316,24 @@ impl Ctx {
             .load_outbox_item(outbox_id)
             .await
             .expect("load outbox")
+    }
+
+    async fn force_state(&self, outbox_id: &OutboxId, state: &'static str, class: Option<&'static str>) {
+        let acct = self.account_id.clone();
+        let id = outbox_id.clone();
+        let guard = self.core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("force_outbox_state", move |conn| {
+                conn.execute(
+                    "UPDATE outbox_items SET state = ?1, error_class = ?2 WHERE outbox_id = ?3 AND account_id = ?4",
+                    rusqlite::params![state, class, id.as_str(), acct.as_str()],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("force state");
     }
 
     async fn wait_dir_gone(path: PathBuf) {
@@ -1349,6 +1378,608 @@ async fn failed_account_delete_resumes_pending_outbox_delivery() {
             .get(&ctx.account_id, CredentialSlot::SmtpPass)
             .is_ok()
     );
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn boot_recovery_maps_stranded_pending_and_sending_rows() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(451),
+        class: "smtp_transient_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("boot-recovery", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let pending_draft = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let pending_item = ctx
+        .core
+        .send_draft(ctx.send_request(pending_draft))
+        .await
+        .expect("send pending");
+    ctx.wait_terminal(&pending_item.outbox_id).await;
+    let sending_draft = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let sending_item = ctx
+        .core
+        .send_draft(ctx.send_request(sending_draft))
+        .await
+        .expect("send sending");
+    ctx.wait_terminal(&sending_item.outbox_id).await;
+    ctx.force_state(&pending_item.outbox_id, "pending", None).await;
+    ctx.force_state(&sending_item.outbox_id, "sending", None)
+        .await;
+
+    let paths = ctx.paths.clone();
+    let creds = ctx.creds.clone();
+    let root = ctx.root.clone();
+    ctx.core.shutdown().await.expect("shutdown");
+
+    let recovered = Arc::new(
+        CoreHandle::boot_with_ports(
+            paths,
+            creds,
+            Arc::new(StubImap::ok()),
+            Arc::new(RecordingSmtp::ok()),
+        )
+        .await
+        .expect("reboot core"),
+    );
+    let snapshot = recovered.snapshot().await.expect("snapshot");
+    let pending = snapshot
+        .outbox_items
+        .iter()
+        .find(|item| item.outbox_id == pending_item.outbox_id)
+        .expect("recovered pending row");
+    assert_eq!(pending.state, OutboxState::Failed);
+    assert_eq!(
+        pending.error_class.as_deref(),
+        Some("outbox_interrupted_before_send")
+    );
+    let sending = snapshot
+        .outbox_items
+        .iter()
+        .find(|item| item.outbox_id == sending_item.outbox_id)
+        .expect("recovered sending row");
+    assert_eq!(sending.state, OutboxState::Uncertain);
+    assert_eq!(
+        sending.error_class.as_deref(),
+        Some("outbox_interrupted_during_send")
+    );
+    assert_eq!(
+        snapshot
+            .outbox_items
+            .first()
+            .map(|item| &item.outbox_id),
+        Some(&pending_item.outbox_id),
+        "snapshot keeps oldest-first order"
+    );
+
+    recovered.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn connect_level_network_failure_is_failed_not_uncertain() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: None,
+        class: "smtp_network",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("connect-failed", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    assert_eq!(
+        ctx.wait_terminal(&item.outbox_id).await,
+        Some(item.outbox_id.clone())
+    );
+    let failed = ctx.stored_item(&item.outbox_id).await.expect("outbox row");
+    assert_eq!(failed.state, OutboxState::Failed);
+    assert_eq!(failed.error_class.as_deref(), Some("smtp_network"));
+    assert_eq!(failed.error_code, None);
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn manual_retry_reuses_the_stored_eml_and_message_id_once() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("retry-reuse", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    assert_eq!(
+        ctx.wait_terminal(&item.outbox_id).await,
+        Some(item.outbox_id.clone())
+    );
+    let stored = ctx.stored_item(&item.outbox_id).await.expect("outbox row");
+    assert_eq!(stored.state, OutboxState::Failed);
+    let stored_eml = ctx
+        .paths
+        .read_outbox_eml_verified(&ctx.account_id, &item.outbox_id)
+        .expect("read eml")
+        .expect("eml exists");
+
+    *smtp.failure.lock().expect("lock") = None;
+    ctx.core
+        .retry_outbox_item(&item.outbox_id)
+        .await
+        .expect("retry");
+    assert!(
+        ctx.wait_terminal(&item.outbox_id).await.is_none(),
+        "successful retry deletes the outbox row"
+    );
+
+    let calls = smtp.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].eml, stored_eml, "initial send uses the stored EML");
+    assert_eq!(calls[0].eml, calls[1].eml, "retry reuses the stored EML");
+    let retry_eml = String::from_utf8_lossy(&calls[1].eml);
+    assert!(retry_eml.contains(&format!("Message-ID: <{}>", item.rfc_message_id)));
+
+    let acct = ctx.account_id.as_str().to_owned();
+    let rfc = item.rfc_message_id.clone();
+    let sent: i64 = ctx
+        .core
+        .read_pool
+        .read("retry_sent_count", move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND rfc_message_id = ?2 AND standard_folder = 'sent'",
+                rusqlite::params![acct, rfc],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("count sent");
+    assert_eq!(sent, 1);
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn retry_race_is_refused_after_the_first_claim() {
+    let smtp = Arc::new(GatedSmtp::failing_then_gated(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot_with_smtp(
+        "retry-race",
+        ProviderKind::Custom,
+        Arc::clone(&smtp) as Arc<dyn SmtpBackend>,
+    )
+    .await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    assert_eq!(
+        ctx.wait_terminal(&item.outbox_id).await,
+        Some(item.outbox_id.clone())
+    );
+
+    ctx.core
+        .retry_outbox_item(&item.outbox_id)
+        .await
+        .expect("first retry claims the row");
+    smtp.entered.notified().await;
+    let second = ctx
+        .core
+        .retry_outbox_item(&item.outbox_id)
+        .await
+        .expect_err("second retry must be refused");
+    assert!(matches!(
+        second,
+        crate::error::CoreError::Validation("Outbox item not retryable")
+    ));
+
+    smtp.release.notify_one();
+    assert!(ctx.wait_terminal(&item.outbox_id).await.is_none());
+    assert_eq!(smtp.calls().len(), 2, "only the initial send and one retry");
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn edit_outbox_item_restores_body_headers_and_attachments_as_a_new_draft() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("edit-draft", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let attachment_source = ctx.root.join("edit.txt");
+    std::fs::write(&attachment_source, b"edit-attachment").expect("write attachment");
+    ctx.core
+        .add_draft_attachment_from_path(&draft_id, attachment_source)
+        .await
+        .expect("add attachment");
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    ctx.wait_terminal(&item.outbox_id).await;
+    let old_rfc_message_id = item.rfc_message_id.clone();
+
+    let edit = ctx
+        .core
+        .edit_outbox_item(&item.outbox_id)
+        .await
+        .expect("edit to draft");
+    assert_eq!(edit.account_id, ctx.account_id);
+    assert_eq!(edit.subject, "Outbox subject");
+    assert_eq!(edit.to_addrs, vec![String::from("to@example.test")]);
+    assert!(edit.body_text.contains("Hello outbox"), "{:?}", edit.body_text);
+    assert_eq!(edit.attachments.len(), 1);
+    assert!(
+        ctx.paths.draft_blob_exists(
+            &ctx.account_id,
+            &edit.draft_id,
+            &edit.attachments[0].attachment_id
+        ),
+        "attachment snapshot is copied into draft blobs"
+    );
+    assert!(
+        ctx.stored_item(&item.outbox_id).await.is_none(),
+        "edit deletes the outbox row"
+    );
+    Ctx::wait_dir_gone(ctx.outbox_dir(&item.outbox_id)).await;
+
+    *smtp.failure.lock().expect("lock") = None;
+    let resent = ctx
+        .core
+        .send_draft(SaveDraftRequest {
+            draft_id: edit.draft_id.clone(),
+            account_id: ctx.account_id.clone(),
+            sender_identity_id: edit.sender_identity_id.clone(),
+            to_addrs: edit.to_addrs.clone(),
+            cc_addrs: edit.cc_addrs.clone(),
+            bcc_addrs: edit.bcc_addrs.clone(),
+            subject: edit.subject.clone(),
+            body_text: edit.body_text.clone(),
+        })
+        .await
+        .expect("resubmit edited draft");
+    assert_ne!(resent.rfc_message_id, old_rfc_message_id);
+    ctx.wait_terminal(&resent.outbox_id).await;
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn discard_refuses_sending_and_prunes_failed_rows() {
+    let smtp = Arc::new(GatedSmtp::new());
+    let ctx = boot_with_smtp(
+        "discard-guards",
+        ProviderKind::Custom,
+        Arc::clone(&smtp) as Arc<dyn SmtpBackend>,
+    )
+    .await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    smtp.entered.notified().await;
+
+    let refused = ctx
+        .core
+        .discard_outbox_item(&item.outbox_id)
+        .await
+        .expect_err("sending rows cannot be discarded");
+    assert!(matches!(
+        refused,
+        crate::error::CoreError::Validation("Outbox item not discardable")
+    ));
+
+    smtp.release.notify_one();
+    assert!(ctx.wait_terminal(&item.outbox_id).await.is_none());
+
+    let failed_smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let failed_ctx = boot("discard-failed", ProviderKind::Custom, failed_smtp).await;
+    let failed_draft = failed_ctx
+        .seed_draft(&["to@example.test"], &[], &[])
+        .await;
+    let failed = failed_ctx
+        .core
+        .send_draft(failed_ctx.send_request(failed_draft))
+        .await
+        .expect("send failed");
+    failed_ctx.wait_terminal(&failed.outbox_id).await;
+    failed_ctx
+        .core
+        .discard_outbox_item(&failed.outbox_id)
+        .await
+        .expect("discard failed row");
+    assert!(failed_ctx.stored_item(&failed.outbox_id).await.is_none());
+    Ctx::wait_dir_gone(failed_ctx.outbox_dir(&failed.outbox_id)).await;
+
+    ctx.finish().await;
+    failed_ctx.finish().await;
+}
+
+#[tokio::test]
+async fn sent_sync_ingest_reconciles_an_uncertain_outbox_row() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: None,
+        class: "smtp_timeout",
+        delivery_unknown: true,
+    }));
+    let ctx = boot("sent-reconcile", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    ctx.wait_terminal(&item.outbox_id).await;
+    ctx.force_state(&item.outbox_id, "uncertain", Some("smtp_timeout"))
+        .await;
+
+    let parsed = crate::sync::ingest::ParsedMessage {
+        message_id: crate::domain::MessageId::new_v7(),
+        standard_folder: StandardFolder::Sent,
+        remote_folder_name: String::from("Sent"),
+        uidvalidity: 9,
+        uid: 42,
+        rfc_message_id: Some(item.rfc_message_id.clone()),
+        in_reply_to: None,
+        references: Vec::new(),
+        from_name: String::from("Me"),
+        from_address: String::from("me@example.com"),
+        to_addresses: vec![String::from("to@example.test")],
+        cc_addresses: Vec::new(),
+        delivered_to: None,
+        reply_to: None,
+        subject: String::from("Outbox subject"),
+        snippet: String::from("Hello outbox"),
+        received_at: String::from("2026-12-06T00:00:00Z"),
+        received_at_ms: 1_000,
+        size_bytes: 10,
+        is_unread: false,
+        is_starred: false,
+        has_attachments: false,
+        body_state: crate::sync::ingest::BodyState::Cached,
+        bodystructure_json: None,
+        raw_html: None,
+        raw_plain: Some(String::from("Hello outbox")),
+        attachments: Vec::new(),
+    };
+    let outcome = {
+        let guard = ctx.core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .ingest_parsed_messages(&ctx.account_id, vec![parsed])
+            .await
+            .expect("ingest sent copy")
+    };
+    assert_eq!(outcome.reconciled_outbox_ids, vec![item.outbox_id.clone()]);
+    assert!(ctx.stored_item(&item.outbox_id).await.is_none());
+    let snapshot = ctx.core.snapshot().await.expect("snapshot");
+    assert!(
+        !snapshot
+            .outbox_items
+            .iter()
+            .any(|row| row.outbox_id == item.outbox_id),
+        "banner snapshot no longer carries the reconciled item"
+    );
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn failed_send_emits_snapshot_changed_for_the_banner() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("failure-refresh", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let mut refresh = ctx.core.subscribe_refresh();
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    ctx.wait_terminal(&item.outbox_id).await;
+
+    let mut saw_snapshot = false;
+    for _ in 0..50 {
+        match tokio::time::timeout(Duration::from_millis(100), refresh.recv()).await {
+            Ok(Ok(RefreshSignal::SnapshotChanged)) => {
+                saw_snapshot = true;
+                break;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(
+        saw_snapshot,
+        "a persisted failure must refresh the outbox banner"
+    );
+
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn boot_recovery_deletes_a_sending_row_with_an_existing_sent_copy() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("boot-reconcile", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    ctx.wait_terminal(&item.outbox_id).await;
+    ctx.force_state(&item.outbox_id, "sending", None).await;
+
+    {
+        let guard = ctx.core.store.lock().await;
+        let store = guard.as_ref().expect("store");
+        let acct = ctx.account_id.clone();
+        let rfc = item.rfc_message_id.clone();
+        store
+            .write_immediate("seed_sent_before_recovery", move |conn| {
+                let thread_id = crate::domain::ThreadId::new_v7();
+                let message_id = crate::domain::MessageId::new_v7();
+                conn.execute(
+                    "INSERT INTO threads ( \
+                        thread_id, account_id, subject, snippet, latest_message_at, \
+                        latest_message_at_ms, is_unread, is_starred, message_count, \
+                        created_at_ms, updated_at_ms \
+                     ) VALUES (?1, ?2, 'Outbox subject', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+                    rusqlite::params![thread_id.as_str(), acct.as_str()],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages ( \
+                        message_id, account_id, thread_id, standard_folder, \
+                        remote_folder_name, uidvalidity, uid, \
+                        rfc_message_id, in_reply_to, references_json, \
+                        from_name, from_address, to_json, cc_json, \
+                        delivered_to, reply_to, subject, snippet, \
+                        received_at, received_at_ms, size_bytes, \
+                        is_unread, is_starred, has_attachments, \
+                        body_state, bodystructure_json, created_at_ms, updated_at_ms \
+                     ) VALUES ( \
+                        ?1, ?2, ?3, 'sent', \
+                        'Sent', 9, 1, \
+                        ?4, NULL, '[]', \
+                        'Me', 'me@example.com', '[\"to@example.test\"]', '[]', \
+                        NULL, NULL, 'Outbox subject', '', \
+                        '2026-12-01T00:00:00Z', 1000, 10, \
+                        0, 0, 0, \
+                        'Cached', NULL, 1000, 1000 \
+                     )",
+                    rusqlite::params![
+                        message_id.as_str(),
+                        acct.as_str(),
+                        thread_id.as_str(),
+                        rfc,
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed sent");
+    }
+
+    let paths = ctx.paths.clone();
+    let creds = ctx.creds.clone();
+    let root = ctx.root.clone();
+    ctx.core.shutdown().await.expect("shutdown");
+
+    let recovered = Arc::new(
+        CoreHandle::boot_with_ports(
+            paths,
+            creds,
+            Arc::new(StubImap::ok()),
+            Arc::new(RecordingSmtp::ok()),
+        )
+        .await
+        .expect("reboot core"),
+    );
+    let snapshot = recovered.snapshot().await.expect("snapshot");
+    assert!(
+        !snapshot
+            .outbox_items
+            .iter()
+            .any(|row| row.outbox_id == item.outbox_id),
+        "a recovered row with a Sent copy is reconciled away"
+    );
+    assert!(
+        !ctx.paths
+            .outbox_blob_dir(&ctx.account_id, &item.outbox_id)
+            .exists(),
+        "boot GC purges the reconciled outbox directory"
+    );
+
+    recovered.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn edit_outbox_item_missing_blobs_keeps_the_outbox_row() {
+    let smtp = Arc::new(RecordingSmtp::failing(SmtpFailure {
+        code: Some(550),
+        class: "smtp_permanent_rejected",
+        delivery_unknown: false,
+    }));
+    let ctx = boot("edit-missing-blob", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let source = ctx.root.join("keep.txt");
+    std::fs::write(&source, b"keep-me").expect("write attachment");
+    ctx.core
+        .add_draft_attachment_from_path(&draft_id, source)
+        .await
+        .expect("add attachment");
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send");
+    ctx.wait_terminal(&item.outbox_id).await;
+
+    let attachment_path = ctx.paths.outbox_attachment_path(
+        &ctx.account_id,
+        &item.outbox_id,
+        &item.attachments[0].attachment_id,
+    );
+    std::fs::remove_file(&attachment_path).expect("remove outbox attachment");
+    let err = ctx
+        .core
+        .edit_outbox_item(&item.outbox_id)
+        .await
+        .expect_err("missing attachment must fail");
+    assert!(matches!(
+        err,
+        crate::error::CoreError::Validation("Attachment unavailable")
+    ));
+    assert!(ctx.stored_item(&item.outbox_id).await.is_some());
+    assert!(
+        ctx.paths
+            .outbox_eml_exists(&ctx.account_id, &item.outbox_id)
+    );
+
+    let eml_path = ctx
+        .paths
+        .outbox_eml_path(&ctx.account_id, &item.outbox_id);
+    std::fs::remove_file(&eml_path).expect("remove outbox eml");
+    let err = ctx
+        .core
+        .edit_outbox_item(&item.outbox_id)
+        .await
+        .expect_err("missing EML must fail");
+    assert!(matches!(
+        err,
+        crate::error::CoreError::Validation("Outbox content unavailable")
+    ));
+    assert!(ctx.stored_item(&item.outbox_id).await.is_some());
 
     ctx.finish().await;
 }

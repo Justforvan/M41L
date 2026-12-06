@@ -5,6 +5,7 @@ mod events;
 mod mailbox_list;
 mod message_view;
 mod modal;
+mod outbox;
 mod preferences;
 mod sign_in;
 mod widgets;
@@ -23,9 +24,9 @@ use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
     AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail, FolderCounts,
-    LocalDraft, MailboxScope, MessageId, ProviderKind, SaveDraftRequest, SenderIdentityId,
-    StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId, ThreadListPage,
-    ThreadTriageAction, TlsMode, TriageOutcome,
+    LocalDraft, MailboxScope, MessageId, OutboxId, ProviderKind, SaveDraftRequest,
+    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId,
+    ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -190,6 +191,12 @@ pub enum Message {
     ComposerAttachmentAdded(DraftId, u64, Result<DraftAttachment, String>),
     ComposerRemoveAttachment(AttachmentId),
     ComposerAttachmentRemoved(DraftId, u64, AttachmentId, Result<(), String>),
+    RetryOutboxRequested(OutboxId),
+    RetryOutboxCompleted(OutboxId, Result<(), String>),
+    EditOutboxRequested(OutboxId),
+    EditOutboxCompleted(OutboxId, Result<LocalDraft, String>),
+    DiscardOutboxRequested(OutboxId),
+    DiscardOutboxCompleted(OutboxId, Result<(), String>),
     DraftPageLoaded(u64, Result<DraftListPage, String>),
     DiscardDraftRequested(DraftId),
     DraftDiscarded(DraftId, Result<(), String>),
@@ -686,6 +693,22 @@ impl AppState {
             }
             Message::ComposerAttachmentRemoved(draft_id, seq, attachment_id, result) => {
                 self.handle_composer_attachment_removed(draft_id, seq, attachment_id, result)
+            }
+            Message::RetryOutboxRequested(outbox_id) => {
+                self.handle_retry_outbox_requested(outbox_id)
+            }
+            Message::RetryOutboxCompleted(outbox_id, result) => {
+                self.handle_retry_outbox_completed(outbox_id, result)
+            }
+            Message::EditOutboxRequested(outbox_id) => self.handle_edit_outbox_requested(outbox_id),
+            Message::EditOutboxCompleted(outbox_id, result) => {
+                self.handle_edit_outbox_completed(outbox_id, result)
+            }
+            Message::DiscardOutboxRequested(outbox_id) => {
+                self.handle_discard_outbox_requested(outbox_id)
+            }
+            Message::DiscardOutboxCompleted(outbox_id, result) => {
+                self.handle_discard_outbox_completed(outbox_id, result)
             }
             Message::DraftPageLoaded(seq, result) => self.handle_draft_page_loaded(seq, result),
             Message::DiscardDraftRequested(draft_id) => {

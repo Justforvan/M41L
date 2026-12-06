@@ -7,7 +7,7 @@ use super::threading::{
     encode_json_string_list, find_jwz_candidate_threads_sync, recompute_thread_aggregates_sync,
 };
 use super::{IngestOutcome, ThreadMergeRecord};
-use crate::domain::{AccountId, MessageId, StandardFolder};
+use crate::domain::{AccountId, MessageId, OutboxId, StandardFolder};
 use crate::error::CoreError;
 use crate::store::SqliteStore;
 use crate::store::fts::{sanitize_fts_body, upsert_message_fts_sync};
@@ -103,6 +103,8 @@ impl SqliteStore {
 
                     recompute_thread_aggregates_sync(conn, &existing_thread_id, now_ms)
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                    reconcile_sent_outbox_for_msg(conn, &acct_id, &msg, &mut outcome)
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                     outcome.updated += 1;
                     continue;
                 }
@@ -127,9 +129,16 @@ impl SqliteStore {
                     {
                         outcome.orphaned_parsed_ids.push(msg.message_id.clone());
                     }
+                    reconcile_sent_outbox_for_msg(conn, &acct_id, &msg, &mut outcome)
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                     outcome.updated += 1;
                     continue;
                 }
+
+                // A provider-synced Sent copy proves an `Uncertain` delivery landed: delete the
+                // stranded outbox row so the banner clears, then ingest the message normally.
+                reconcile_sent_outbox_for_msg(conn, &acct_id, &msg, &mut outcome)
+                    .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
 
                 // Adopt a local uid-less Sent row by `(account_id, rfc_message_id)` before JWZ
                 // insertion so a provider-synced Sent copy never duplicates the local row.
@@ -602,6 +611,46 @@ fn adopt_local_sent_sync(
     }
     recompute_thread_aggregates_sync(conn, &local.thread_id, now_ms)?;
     Ok(())
+}
+
+fn reconcile_sent_outbox_for_msg(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    msg: &ParsedMessage,
+    outcome: &mut IngestOutcome,
+) -> rusqlite::Result<()> {
+    if msg.standard_folder == StandardFolder::Sent
+        && let Some(rfc_id) = msg.rfc_message_id.as_deref()
+        && let Some(reconciled) = reconcile_uncertain_outbox_sync(conn, account_id, rfc_id)?
+    {
+        outcome.reconciled_outbox_ids.push(reconciled);
+    }
+    Ok(())
+}
+
+/// Deletes the `Uncertain` outbox row whose Message-ID the provider just synced in Sent.
+fn reconcile_uncertain_outbox_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    rfc_message_id: &str,
+) -> rusqlite::Result<Option<OutboxId>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT outbox_id FROM outbox_items \
+             WHERE account_id = ?1 AND rfc_message_id = ?2 AND state = 'uncertain' \
+             ORDER BY created_at_ms ASC, outbox_id ASC LIMIT 1",
+            rusqlite::params![account_id.as_str(), rfc_message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    conn.execute(
+        "DELETE FROM outbox_items WHERE outbox_id = ?1",
+        rusqlite::params![&raw],
+    )?;
+    Ok(OutboxId::parse(&raw).ok())
 }
 
 fn find_detached_message_sync(

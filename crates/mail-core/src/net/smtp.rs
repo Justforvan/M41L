@@ -361,6 +361,14 @@ fn map_send_failure(err: &lettre::transport::smtp::Error) -> SmtpFailure {
             delivery_unknown: false,
         };
     }
+    // A connect-level failure happens before any SMTP command, so the message was never accepted.
+    if is_pre_data_connect_failure(err) {
+        return SmtpFailure {
+            code: None,
+            class: "smtp_network",
+            delivery_unknown: false,
+        };
+    }
     if err.is_timeout() {
         return SmtpFailure {
             code: None,
@@ -387,6 +395,12 @@ fn map_send_failure(err: &lettre::transport::smtp::Error) -> SmtpFailure {
         class: "smtp_network",
         delivery_unknown: true,
     }
+}
+
+fn is_pre_data_connect_failure(err: &lettre::transport::smtp::Error) -> bool {
+    // shortcut: lettre 0.11.24 hides `Kind`; `Connection` is emitted only by DNS, socket, and TCP
+    // connect failures (all pre-DATA). Upgrade to a typed accessor when lettre exposes one.
+    err.to_string().starts_with("Connection error")
 }
 
 fn is_tls_error_chain(err: &lettre::transport::smtp::Error) -> bool {

@@ -1179,3 +1179,34 @@ async fn smtp_send_raw_untrusted_tls_is_not_unknown_delivery() {
     assert_eq!(failure.class, "smtp_tls");
     assert!(!failure.delivery_unknown);
 }
+
+#[tokio::test]
+async fn smtp_send_raw_connection_refused_maps_to_retryable_network_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let backend = LettreSmtpBackend::with_timeout(Duration::from_secs(5));
+    let failure = backend
+        .send_raw(SmtpSendRequest {
+            account_id: AccountId::new_v7(),
+            host: String::from("127.0.0.1"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new("secret-pass"),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: refused\r\n\r\nBody\r\n"
+                .to_vec(),
+        })
+        .await
+        .expect_err("a refused connection must fail before DATA");
+
+    assert_eq!(failure.code, None);
+    assert_eq!(failure.class, "smtp_network");
+    assert!(
+        !failure.delivery_unknown,
+        "an offline connect failure is retryable, not duplicate-risky"
+    );
+}

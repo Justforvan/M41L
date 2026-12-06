@@ -153,6 +153,9 @@ impl CoreHandle {
         let store = SqliteStore::open(paths.clone()).await?;
         let _ = paths.purge_tmp_dir()?;
 
+        // Map crash-stranded `pending`/`sending` rows before the boot snapshot and orphan GC.
+        store.recover_outbox_states().await?;
+
         // Startup orphan-blob GC against live SQLite `attachments` and `local_drafts` references.
         let referenced_blobs = store.list_referenced_blobs().await?;
         let referenced_draft_blobs = store.list_referenced_draft_blobs().await?;

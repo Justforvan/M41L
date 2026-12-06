@@ -252,6 +252,7 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
                 updated_at_ms: 200,
             },
             accounts: vec![acct_y.clone()],
+            outbox_items: Vec::new(),
         }),
     ));
     assert!(state.modal.is_none());
@@ -279,6 +280,7 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
                 updated_at_ms: 201,
             },
             accounts: vec![acct_y.clone()],
+            outbox_items: Vec::new(),
         }),
     ));
     assert!(
@@ -302,6 +304,7 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
                 updated_at_ms: 202,
             },
             accounts: Vec::new(),
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::SignIn);
@@ -356,6 +359,7 @@ async fn one_to_zero_removal_during_add_account_preserves_in_progress_form() {
             updated_at_ms: 1,
         },
         accounts: vec![acct.clone()],
+        outbox_items: Vec::new(),
     };
     let (mut state, _) = AppState::new(Arc::clone(&core), initial_snap);
 
@@ -414,6 +418,7 @@ async fn one_to_zero_removal_during_add_account_preserves_in_progress_form() {
                 updated_at_ms: 2,
             },
             accounts: Vec::new(),
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::SignIn);
@@ -445,6 +450,7 @@ async fn one_to_zero_removal_during_add_account_preserves_in_progress_form() {
                 updated_at_ms: 3,
             },
             accounts: Vec::new(),
+            outbox_items: Vec::new(),
         }),
     ));
     assert_eq!(state.error_banner, None);

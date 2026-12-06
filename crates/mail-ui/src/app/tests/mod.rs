@@ -7,6 +7,7 @@ mod message_view_attachments;
 mod message_view_html;
 mod modal;
 mod modal_trash;
+mod outbox;
 mod preferences;
 mod removal;
 mod search_filters;
