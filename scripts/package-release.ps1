@@ -110,6 +110,37 @@ try {
     $sums = $rows | ForEach-Object { '{0}  {1}' -f $_.Hash, $_.Path }
     Set-Content -LiteralPath $sumsPath -Value $sums -Encoding ascii
 
+    $verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("m41l-verify-" + [guid]::NewGuid().ToString('N'))
+    try {
+        Expand-Archive -LiteralPath $archivePath -DestinationPath $verifyDir
+        foreach ($required in $payload.Keys) {
+            $extracted = Join-Path $verifyDir ($required -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $extracted -PathType Leaf)) {
+                throw "Release archive is missing $required"
+            }
+        }
+        foreach ($line in Get-Content -LiteralPath $sumsPath) {
+            if ($line -notmatch '^([0-9A-Fa-f]{64})  (.+)$') {
+                throw "Malformed checksum entry: $line"
+            }
+            $expected = $Matches[1]
+            $relative = $Matches[2]
+            $file = Join-Path $dist ($relative -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+                throw "SHA256SUMS.txt lists a missing file: $relative"
+            }
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ($actual -ne $expected) {
+                throw "Checksum mismatch for $relative"
+            }
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $verifyDir) {
+            Remove-Item -LiteralPath $verifyDir -Recurse -Force
+        }
+    }
+
     $rows | Format-Table -AutoSize Path, Size, Hash | Out-Host
     Write-Host ''
     Write-Host "SHA-256 checksums ($sumsPath):"

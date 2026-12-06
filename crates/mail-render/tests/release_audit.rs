@@ -226,6 +226,10 @@ fn only_the_tag_release_job_can_write_contents() {
         release_job.contains("actions/download-artifact"),
         "the release job must download the packaged artifact"
     );
+    assert!(
+        release_job.contains("GH_REPO"),
+        "the release job must set GH_REPO so gh resolves the repository"
+    );
 }
 
 #[test]
@@ -336,6 +340,15 @@ fn positional() {
 fn explicit_positional() {
     tracing::warn!("{1}", account_id, remote_image_url);
 }
+fn borrowed() {
+    tracing::warn!("{}", &subject);
+}
+fn member() {
+    tracing::warn!("{msg.subject}");
+}
+fn method_receiver() {
+    tracing::warn!("{}", subject.as_str());
+}
 fn allowed() {
     tracing::warn!("{}", account_id);
 }
@@ -345,7 +358,14 @@ fn escaped_braces() {
 "#;
     assert_eq!(
         sensitive_message_names_in(source),
-        ["email_address", "subject", "remote_image_url"]
+        [
+            "email_address",
+            "subject",
+            "remote_image_url",
+            "subject",
+            "subject",
+            "subject"
+        ]
     );
 }
 
@@ -554,23 +574,18 @@ fn format_references<'a>(format: &'a str, positional: &'a [&'a str]) -> Vec<&'a 
         let name_part = placeholder.split(':').next().unwrap_or("").trim();
 
         if name_part.is_empty() {
-            if let Some(argument) = positional.get(implicit_index)
-                && let Some(name) = bare_identifier(argument)
-            {
-                references.push(name);
+            if let Some(argument) = positional.get(implicit_index) {
+                references.extend(reference_names(argument));
             }
             implicit_index += 1;
         } else if name_part.bytes().all(|byte| byte.is_ascii_digit()) {
             if let Ok(position) = name_part.parse::<usize>()
                 && let Some(argument) = positional.get(position)
-                && let Some(name) = bare_identifier(argument)
             {
-                references.push(name);
+                references.extend(reference_names(argument));
             }
-        } else if let Some(name) = parse_ident(name_part)
-            && name.len() == name_part.len()
-        {
-            references.push(name);
+        } else {
+            references.extend(reference_names(name_part));
         }
 
         index = close + 1;
@@ -579,11 +594,33 @@ fn format_references<'a>(format: &'a str, positional: &'a [&'a str]) -> Vec<&'a 
     references
 }
 
-fn bare_identifier(argument: &str) -> Option<&str> {
-    let argument = argument.trim();
-    let argument = argument.strip_prefix("r#").unwrap_or(argument);
-    let name = parse_ident(argument)?;
-    (name.len() == argument.len()).then_some(name)
+/// Returns the identifier segments of a placeholder argument or named reference,
+/// ignoring borrow/deref prefixes, path separators, and method-call segments.
+fn reference_names(reference: &str) -> Vec<&str> {
+    let mut reference = reference.trim();
+    while let Some(rest) = reference
+        .strip_prefix('&')
+        .or_else(|| reference.strip_prefix('*'))
+    {
+        reference = rest.trim_start();
+    }
+
+    let mut names = Vec::new();
+    for path in reference.split("::") {
+        for segment in path.split('.') {
+            let segment = segment.trim();
+            let segment = segment.strip_prefix("r#").unwrap_or(segment);
+            if segment.contains('(') || segment.contains(')') {
+                continue;
+            }
+            if let Some(name) = parse_ident(segment)
+                && name.len() == segment.len()
+            {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 fn string_literal(argument: &str) -> Option<&str> {
