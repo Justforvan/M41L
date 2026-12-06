@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 iced = { workspace = true }
 iced_selection = { workspace = true }
+image = { workspace = true }
+jiff = { workspace = true }
 mail-core = { path = "../mail-core" }
 mail-render = { path = "../mail-render" }
 open = { workspace = true }

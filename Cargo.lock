@@ -2686,6 +2686,8 @@ dependencies = [
  "iced",
  "iced_runtime",
  "iced_selection",
+ "image",
+ "jiff",
  "mail-core",
  "mail-render",
  "open",

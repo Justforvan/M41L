@@ -9,8 +9,8 @@ use mail_core::presets::{ALL_PROVIDERS, preset_for};
 
 use crate::app::widgets::{
     IconButtonStyle, disclosure_button_style, field_label, hairline_rule, input_style,
-    preset_button_style, primary_pill_style, secondary_button_style, tls_mode_row,
-    tooltip_icon_button,
+    preset_button_style, primary_pill_style, quiet_scrollbar_style, quiet_vertical_scrollbar,
+    secondary_button_style, tls_mode_row, tooltip_icon_button, view_loading_status,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -168,7 +168,7 @@ impl AppState {
             right: tokens::SPACE_1,
         })
         .style(|_theme, status| disclosure_button_style(status))
-        .on_press(Message::ToggleServers);
+        .on_press_maybe((!self.sign_in.connecting).then_some(Message::ToggleServers));
 
         stack = stack.push(hairline_rule()).push(servers_toggle);
 
@@ -176,7 +176,19 @@ impl AppState {
             stack = stack.push(self.view_servers_panel());
         }
 
-        let primary_label = if is_edit { "Save" } else { "Connect" };
+        if self.sign_in.connecting {
+            stack = stack.push(view_loading_status(
+                "Verifying IMAP & SMTP connection...",
+                self.loading_tick,
+            ));
+        }
+
+        let primary_label = match (is_edit, self.sign_in.connecting) {
+            (true, true) => "Saving...",
+            (true, false) => "Save",
+            (false, true) => "Connecting...",
+            (false, false) => "Connect",
+        };
         let primary_btn = button(
             container(
                 text(primary_label)
@@ -237,11 +249,16 @@ impl AppState {
                 top: tokens::CANVAS_GUTTER_TOP,
                 bottom: tokens::SPACE_12,
                 left: gutter_x,
-                right: gutter_x,
+                right: gutter_x + tokens::SPACE_3,
             })
             .center_x(Fill);
 
-        scrollable(centered).width(Fill).height(Fill).into()
+        scrollable(centered)
+            .width(Fill)
+            .height(Fill)
+            .direction(quiet_vertical_scrollbar())
+            .style(|_theme, status| quiet_scrollbar_style(status))
+            .into()
     }
 
     fn view_servers_panel(&self) -> Element<'_, Message> {

@@ -131,7 +131,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
     let drive_listener_recipe = |sub: iced::Subscription<Message>, events: Vec<Event>| async move {
         let mut recipes = subscription::into_recipes(sub);
         let count = recipes.len();
-        let msgs = if count > 3 {
+        let msgs = if count > 4 {
             let listener = recipes.pop().expect("listener recipe");
             let input = stream::iter(events.into_iter().map(move |event| {
                 subscription::Event::Interaction {
@@ -148,9 +148,9 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         (count, msgs)
     };
 
-    // Closed state attaches only the 3 base subscriptions (neither modal nor restored-focus listener).
+    // Closed state attaches only the 4 base subscriptions (neither modal nor restored-focus listener).
     let (closed_sub_count, _) = drive_listener_recipe(state.subscription(), Vec::new()).await;
-    assert_eq!(closed_sub_count, 3);
+    assert_eq!(closed_sub_count, 4);
 
     // Click Remove -> starts inspection; duplicate request while inspecting is ignored (depth 1).
     let inspect_task = state.update(Message::RequestRemoveAccount(acct_id.clone()));
@@ -179,7 +179,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         ],
     )
     .await;
-    assert_eq!(modal_sub_count, 4);
+    assert_eq!(modal_sub_count, 5);
     assert!(matches!(
         modal_sub_msgs.as_slice(),
         [Message::ModalFocusToggled, Message::ModalActivateFocused]
@@ -248,7 +248,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         )],
     )
     .await;
-    assert_eq!(both_sub_count, 4);
+    assert_eq!(both_sub_count, 5);
     assert!(matches!(
         both_sub_msgs.as_slice(),
         [Message::ModalFocusToggled]
@@ -355,7 +355,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         ],
     )
     .await;
-    assert_eq!(restored_sub_count, 4);
+    assert_eq!(restored_sub_count, 5);
     assert!(matches!(
         restored_sub_msgs.as_slice(),
         [Message::ClearRestoredFocus, Message::ActivateRestoredFocus]

@@ -1,20 +1,20 @@
-//! `MailboxList` view builders: header chrome, virtualized thread stream, and empty states.
+//! `MailboxList` view builders: header chrome, paginated thread stream, and empty states.
 
 use iced::widget::{
     Svg, button, column, container, row, scrollable, space, stack, svg, text, text_input, tooltip,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
-use mail_core::domain::{MailboxScope, StandardFolder, SyncConnectivity};
+use mail_core::domain::{MailboxScope, StandardFolder};
 
-use super::FloatingMenu;
 use super::thread_row::{
     DraftRowViewState, ThreadRowViewState, view_draft_row, view_skeleton_rows, view_thread_row,
 };
+use super::{FloatingMenu, MailboxListState, PageNavItem, visible_page_items};
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, primary_pill_style,
-    quiet_scrollbar_style, secondary_button_style, tooltip_icon_button, view_outbox_banner,
-    view_warning_banner,
+    quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style, tooltip_icon_button,
+    view_loading_status, view_outbox_banner, view_warning_banner,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -78,18 +78,15 @@ impl AppState {
         .style(move |_theme, status| header_trigger_style(folder_focused, status))
         .on_press(Message::ToggleFolderDropdown);
 
-        let is_syncing = self
-            .sync_statuses
-            .values()
-            .any(|s| s.connectivity == SyncConnectivity::Syncing);
+        let is_syncing = self.is_active_scope_syncing();
 
         let sync_btn = tooltip_icon_button(
             icons::IconKind::Sync,
             icons::ICON_SIZE,
             icon_btn_size,
-            "Sync",
+            if is_syncing { "Syncing..." } else { "Sync" },
             IconButtonStyle::Normal { active: is_syncing },
-            (!self.shutting_down).then_some(Message::ManualSyncRequested),
+            (!self.shutting_down && !is_syncing).then_some(Message::ManualSyncRequested),
             tooltip::Position::Bottom,
         );
 
@@ -207,6 +204,10 @@ impl AppState {
             ));
         }
 
+        if is_syncing {
+            body = body.push(view_loading_status("Syncing...", self.loading_tick));
+        }
+
         let main_area = self.view_mailbox_stream_area(icon_btn_size, is_syncing);
         body = body.push(main_area).width(Fill).height(Fill);
 
@@ -236,11 +237,19 @@ impl AppState {
         is_syncing: bool,
     ) -> Element<'_, Message> {
         if self.mailbox.folder == StandardFolder::Drafts {
-            return self.view_draft_stream_area(icon_btn_size);
+            return self.view_draft_stream_area(icon_btn_size, is_syncing);
         }
 
-        if self.is_initial_sync_skeleton_active() {
-            return view_skeleton_rows();
+        if self.is_initial_sync_skeleton_active()
+            || (!self.mailbox.page_loaded && self.mailbox.page.rows.is_empty())
+            || (self.mailbox.page.rows.is_empty() && self.mailbox.page.total_count > 0)
+        {
+            let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
+            if !is_syncing {
+                loading_col =
+                    loading_col.push(view_loading_status("Loading messages...", self.loading_tick));
+            }
+            return loading_col.push(view_skeleton_rows()).into();
         }
 
         if self.mailbox.page.total_count == 0 {
@@ -285,9 +294,9 @@ impl AppState {
                     icons::IconKind::Sync,
                     icons::ICON_SIZE,
                     icon_btn_size,
-                    "Sync",
+                    if is_syncing { "Syncing..." } else { "Sync" },
                     IconButtonStyle::Normal { active: is_syncing },
-                    (!self.shutting_down).then_some(Message::ManualSyncRequested),
+                    (!self.shutting_down && !is_syncing).then_some(Message::ManualSyncRequested),
                     tooltip::Position::Bottom,
                 );
                 let actions = row![compose_pill_button(tokens::MIN_TAP_TARGET), quiet_sync]
@@ -331,22 +340,8 @@ impl AppState {
         let interactions_enabled =
             self.modal.is_none() && self.mailbox.floating_menu.is_none() && !self.shutting_down;
         let triage_btn_size = icon_btn_size.min(tokens::THREAD_ROW_HEIGHT - tokens::SPACE_2);
-        let stride = tokens::THREAD_ROW_STRIDE;
-        let top_spacer_px = (self.mailbox.page.offset as f32) * stride;
-        let rendered_end = self
-            .mailbox
-            .page
-            .offset
-            .saturating_add(self.mailbox.page.rows.len() as u64)
-            .min(self.mailbox.page.total_count);
-        let bottom_spacer_px =
-            (self.mailbox.page.total_count.saturating_sub(rendered_end) as f32) * stride;
 
         let mut list_col = column![].width(Fill);
-        if top_spacer_px > 0.0 {
-            list_col = list_col.push(space().height(top_spacer_px));
-        }
-
         for row_item in &self.mailbox.page.rows {
             let is_hovered = self.mailbox.hovered_thread.as_ref() == Some(&row_item.thread_id);
             let is_focused = self.mailbox.focused_thread_row.as_ref() == Some(&row_item.thread_id);
@@ -367,10 +362,6 @@ impl AppState {
             }));
         }
 
-        if bottom_spacer_px > 0.0 {
-            list_col = list_col.push(space().height(bottom_spacer_px));
-        }
-
         let padded_list = container(list_col).width(Fill).padding(Padding {
             top: 0.0,
             bottom: 0.0,
@@ -378,25 +369,38 @@ impl AppState {
             right: tokens::SPACE_4,
         });
 
-        scrollable(padded_list)
+        let scroll = scrollable(padded_list)
             .id(self.mailbox.scrollable_id.clone())
             .width(Fill)
             .height(Fill)
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(6.0)
-                    .scroller_width(4.0)
-                    .margin(0.0)
-                    .spacing(4.0),
-            ))
+            .direction(quiet_vertical_scrollbar())
             .style(|_theme, status| quiet_scrollbar_style(status))
-            .on_scroll(Message::MailboxScrolled)
-            .into()
+            .on_scroll(Message::MailboxScrolled);
+
+        let mut area = column![].spacing(tokens::SPACE_2).width(Fill).height(Fill);
+        if self.mailbox.page_loading && !is_syncing {
+            area = area.push(view_loading_status("Loading messages...", self.loading_tick));
+        }
+        area = area.push(scroll);
+        area = area.push(self.view_pagination_footer(
+            self.mailbox.page.offset,
+            self.mailbox.page.rows.len(),
+            self.mailbox.page.total_count,
+            interactions_enabled,
+        ));
+        area.into()
     }
 
-    fn view_draft_stream_area(&self, icon_btn_size: f32) -> Element<'_, Message> {
-        if !self.mailbox.draft_page_loaded && self.mailbox.draft_page.total_count == 0 {
-            return view_skeleton_rows();
+    fn view_draft_stream_area(&self, icon_btn_size: f32, is_syncing: bool) -> Element<'_, Message> {
+        if (!self.mailbox.draft_page_loaded && self.mailbox.draft_page.rows.is_empty())
+            || (self.mailbox.draft_page.rows.is_empty() && self.mailbox.draft_page.total_count > 0)
+        {
+            let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
+            if !is_syncing {
+                loading_col =
+                    loading_col.push(view_loading_status("Loading drafts...", self.loading_tick));
+            }
+            return loading_col.push(view_skeleton_rows()).into();
         }
 
         if self.mailbox.draft_page.total_count == 0 {
@@ -414,24 +418,11 @@ impl AppState {
             .into();
         }
 
-        let stride = tokens::THREAD_ROW_STRIDE;
-        let top_spacer_px = (self.mailbox.draft_page.offset as f32) * stride;
-        let rendered_end = self
-            .mailbox
-            .draft_page
-            .offset
-            .saturating_add(self.mailbox.draft_page.rows.len() as u64)
-            .min(self.mailbox.draft_page.total_count);
-        let bottom_spacer_px =
-            (self.mailbox.draft_page.total_count.saturating_sub(rendered_end) as f32) * stride;
         let show_account_tag = self.mailbox.scope == MailboxScope::AllMailboxes;
         let interactions_enabled =
             self.modal.is_none() && self.mailbox.floating_menu.is_none() && !self.shutting_down;
 
         let mut list_col = column![].width(Fill);
-        if top_spacer_px > 0.0 {
-            list_col = list_col.push(space().height(top_spacer_px));
-        }
         for row_item in &self.mailbox.draft_page.rows {
             let is_focused = self.mailbox.focused_draft_row.as_ref() == Some(&row_item.draft_id);
             list_col = list_col.push(view_draft_row(DraftRowViewState {
@@ -443,9 +434,6 @@ impl AppState {
                 button_size: icon_btn_size,
             }));
         }
-        if bottom_spacer_px > 0.0 {
-            list_col = list_col.push(space().height(bottom_spacer_px));
-        }
 
         let padded_list = container(list_col).width(Fill).padding(Padding {
             top: 0.0,
@@ -454,20 +442,145 @@ impl AppState {
             right: tokens::SPACE_4,
         });
 
-        scrollable(padded_list)
+        let scroll = scrollable(padded_list)
             .id(self.mailbox.scrollable_id.clone())
             .width(Fill)
             .height(Fill)
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(6.0)
-                    .scroller_width(4.0)
-                    .margin(0.0)
-                    .spacing(4.0),
-            ))
+            .direction(quiet_vertical_scrollbar())
             .style(|_theme, status| quiet_scrollbar_style(status))
-            .on_scroll(Message::MailboxScrolled)
-            .into()
+            .on_scroll(Message::MailboxScrolled);
+
+        let mut area = column![].spacing(tokens::SPACE_2).width(Fill).height(Fill);
+        if self.mailbox.draft_page_loading && !is_syncing {
+            area = area.push(view_loading_status("Loading drafts...", self.loading_tick));
+        }
+        area = area.push(scroll);
+        area = area.push(self.view_pagination_footer(
+            self.mailbox.draft_page.offset,
+            self.mailbox.draft_page.rows.len(),
+            self.mailbox.draft_page.total_count,
+            interactions_enabled,
+        ));
+        area.into()
+    }
+
+    fn view_pagination_footer(
+        &self,
+        offset: u64,
+        rows_len: usize,
+        total_count: u64,
+        interactions_enabled: bool,
+    ) -> Element<'_, Message> {
+        let total_pages = MailboxListState::total_pages_for(total_count).max(1);
+        let current = self.mailbox.current_page.min(total_pages - 1);
+        let range_label = match MailboxListState::page_item_range(offset, rows_len, total_count) {
+            Some((start, end, total)) => format!("{start}-{end} of {total}"),
+            None => format!("0 of {total_count}"),
+        };
+        let page_label = format!("Page {} of {total_pages}", current + 1);
+
+        let prev_enabled = interactions_enabled && current > 0;
+        let next_enabled = interactions_enabled && current + 1 < total_pages;
+
+        let prev_btn = button(
+            text("Previous")
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font),
+        )
+        .padding(Padding {
+            top: tokens::SPACE_2,
+            bottom: tokens::SPACE_2,
+            left: tokens::SPACE_3,
+            right: tokens::SPACE_3,
+        })
+        .style(|_theme, status| secondary_button_style(status))
+        .on_press_maybe(prev_enabled.then_some(Message::MailboxPrevPage));
+
+        let next_btn = button(
+            text("Next")
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font),
+        )
+        .padding(Padding {
+            top: tokens::SPACE_2,
+            bottom: tokens::SPACE_2,
+            left: tokens::SPACE_3,
+            right: tokens::SPACE_3,
+        })
+        .style(|_theme, status| secondary_button_style(status))
+        .on_press_maybe(next_enabled.then_some(Message::MailboxNextPage));
+
+        let mut controls = row![
+            text(page_label)
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::INK_MUTED),
+            prev_btn,
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center);
+
+        if total_pages > 1 && self.window_width >= 760.0 {
+            for item in visible_page_items(current, total_pages) {
+                match item {
+                    PageNavItem::Ellipsis => {
+                        controls = controls.push(
+                            text("...")
+                                .size(tokens::LABEL_MD.size)
+                                .line_height(tokens::LABEL_MD.line_height)
+                                .font(tokens::LABEL_MD.font)
+                                .color(tokens::INK_MUTED),
+                        );
+                    }
+                    PageNavItem::Page(page_idx) => {
+                        let is_current = page_idx == current;
+                        let page_btn = button(
+                            text(format!("{}", page_idx + 1))
+                                .size(tokens::LABEL_MD.size)
+                                .line_height(tokens::LABEL_MD.line_height)
+                                .font(tokens::LABEL_MD.font),
+                        )
+                        .padding(Padding {
+                            top: tokens::SPACE_2,
+                            bottom: tokens::SPACE_2,
+                            left: tokens::SPACE_3,
+                            right: tokens::SPACE_3,
+                        })
+                        .style(move |_theme, status| pagination_number_style(is_current, status))
+                        .on_press_maybe(
+                            (interactions_enabled && !is_current)
+                                .then_some(Message::MailboxGoToPage(page_idx)),
+                        );
+                        controls = controls.push(page_btn);
+                    }
+                }
+            }
+        }
+
+        controls = controls.push(next_btn);
+
+        let bar = row![
+            text(range_label)
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::INK_MUTED),
+            space::horizontal(),
+            controls,
+        ]
+        .align_y(Alignment::Center)
+        .width(Fill)
+        .padding(Padding {
+            top: tokens::SPACE_3,
+            bottom: 0.0,
+            left: 0.0,
+            right: 0.0,
+        });
+
+        column![hairline_rule(), bar].width(Fill).into()
     }
 
     fn view_search_and_filter_bar(&self) -> Element<'_, Message> {
@@ -759,4 +872,21 @@ fn header_trigger_style(focused: bool, status: button::Status) -> button::Style 
         shadow: Shadow::default(),
         snap: true,
     }
+}
+
+fn pagination_number_style(active: bool, status: button::Status) -> button::Style {
+    if active {
+        return button::Style {
+            background: Some(Background::Color(tokens::PRIMARY_SOFT)),
+            text_color: tokens::PRIMARY_STRONG,
+            border: Border {
+                color: tokens::PRIMARY,
+                width: tokens::HAIRLINE_WIDTH,
+                radius: tokens::RADIUS_SM.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        };
+    }
+    secondary_button_style(status)
 }

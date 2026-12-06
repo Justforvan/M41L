@@ -140,3 +140,85 @@ impl MessageViewState {
         })
     }
 }
+
+/// Formats a message timestamp in the local system timezone for Message View headers:
+/// `<Weekday>, <D> <Month> <YYYY> (<HH>:<MM> UTC<±H[:MM]>)`.
+pub(crate) fn format_message_timestamp(received_at: &str, received_at_ms: i64) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    format_message_timestamp_in_tz(received_at, received_at_ms, &tz)
+}
+
+/// Pure deterministic message timestamp formatter taking an explicit `TimeZone`.
+pub(crate) fn format_message_timestamp_in_tz(
+    received_at: &str,
+    received_at_ms: i64,
+    tz: &jiff::tz::TimeZone,
+) -> String {
+    let trimmed = received_at.trim();
+    let parsed = if !trimmed.is_empty() {
+        trimmed.parse::<jiff::Timestamp>().ok()
+    } else {
+        None
+    }
+    .or_else(|| {
+        if received_at_ms != 0 {
+            jiff::Timestamp::from_millisecond(received_at_ms).ok()
+        } else {
+            None
+        }
+    });
+
+    let Some(ts) = parsed else {
+        return trimmed.to_owned();
+    };
+
+    let zoned = ts.to_zoned_datetime(tz.clone());
+    let weekday = match zoned.weekday() {
+        jiff::civil::Weekday::Monday => "Monday",
+        jiff::civil::Weekday::Tuesday => "Tuesday",
+        jiff::civil::Weekday::Wednesday => "Wednesday",
+        jiff::civil::Weekday::Thursday => "Thursday",
+        jiff::civil::Weekday::Friday => "Friday",
+        jiff::civil::Weekday::Saturday => "Saturday",
+        jiff::civil::Weekday::Sunday => "Sunday",
+    };
+    let month = match zoned.month() {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    };
+    let offset_label = format_utc_offset(zoned.offset().seconds());
+    format!(
+        "{weekday}, {} {month} {} ({:02}:{:02} {offset_label})",
+        zoned.day(),
+        zoned.year(),
+        zoned.hour(),
+        zoned.minute(),
+    )
+}
+
+fn format_utc_offset(offset_secs: i32) -> String {
+    let total_mins = offset_secs / 60;
+    if total_mins == 0 {
+        return String::from("UTC+0");
+    }
+    let sign = if total_mins > 0 { '+' } else { '-' };
+    let abs_mins = total_mins.unsigned_abs();
+    let hours = abs_mins / 60;
+    let mins = abs_mins % 60;
+    if mins == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{mins:02}")
+    }
+}

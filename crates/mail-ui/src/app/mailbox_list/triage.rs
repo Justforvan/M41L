@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use iced::Task;
+use iced::widget::operation;
+use iced::widget::scrollable::AbsoluteOffset;
 use mail_core::domain::{
     AccountId, StandardFolder, ThreadId, ThreadTriageAction, TriageOutcome,
 };
@@ -278,6 +280,7 @@ impl AppState {
         self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
 
         // Optimistically update the visible slice immediately before async SQLite commit returns.
+        let mut clamped_page = false;
         match action {
             ThreadTriageAction::SetRead(read) => {
                 let current_unread = self
@@ -291,7 +294,7 @@ impl AppState {
                     && was_unread == read
                 {
                     if read && self.mailbox.unread_only {
-                        self.remove_optimistic_row(&thread_id);
+                        clamped_page = self.remove_optimistic_row(&thread_id);
                     } else {
                         if let Some(row) = self
                             .mailbox
@@ -314,7 +317,7 @@ impl AppState {
             }
             ThreadTriageAction::SetStarred(starred) => {
                 if !starred && self.mailbox.starred_only {
-                    self.remove_optimistic_row(&thread_id);
+                    clamped_page = self.remove_optimistic_row(&thread_id);
                 } else if let Some(row) = self
                     .mailbox
                     .page
@@ -328,21 +331,32 @@ impl AppState {
             ThreadTriageAction::ArchiveThreadInboxOnly
             | ThreadTriageAction::MoveToTrash
             | ThreadTriageAction::MarkNotJunk => {
-                self.remove_optimistic_row(&thread_id);
+                clamped_page = self.remove_optimistic_row(&thread_id);
             }
             ThreadTriageAction::ExpungeFromTrash => unreachable!(),
         }
 
         self.mailbox.in_flight_triage = self.mailbox.in_flight_triage.saturating_add(1);
         let core = Arc::clone(&self.core);
-        Task::perform(
+        let triage_task = Task::perform(
             async move {
                 core.triage_thread(&account_id, &thread_id, active_folder, action)
                     .await
                     .map_err(|err| format_user_error(&err))
             },
             Message::ThreadTriageCompleted,
-        )
+        );
+        if clamped_page {
+            Task::batch([
+                operation::scroll_to(
+                    self.mailbox.scrollable_id.clone(),
+                    AbsoluteOffset { x: 0.0, y: 0.0 },
+                ),
+                triage_task,
+            ])
+        } else {
+            triage_task
+        }
     }
 
     pub(in crate::app) fn handle_thread_triage_completed(
@@ -364,7 +378,8 @@ impl AppState {
         }
     }
 
-    pub(in crate::app) fn remove_optimistic_row(&mut self, thread_id: &ThreadId) {
+    pub(in crate::app) fn remove_optimistic_row(&mut self, thread_id: &ThreadId) -> bool {
+        let mut clamped_page = false;
         if let Some(pos) = self
             .mailbox
             .page
@@ -378,6 +393,15 @@ impl AppState {
                 self.mailbox.page.unread_count =
                     self.mailbox.page.unread_count.saturating_sub(1);
             }
+            let clamped = super::MailboxListState::clamp_page_for(
+                self.mailbox.current_page,
+                self.mailbox.page.total_count,
+            );
+            if clamped != self.mailbox.current_page {
+                self.mailbox.current_page = clamped;
+                self.mailbox.scroll_offset_y = 0.0;
+                clamped_page = true;
+            }
         }
         if self.mailbox.hovered_thread.as_ref() == Some(thread_id) {
             self.mailbox.hovered_thread = None;
@@ -386,5 +410,6 @@ impl AppState {
             self.mailbox.focused_thread_row = None;
             self.mailbox.focused_triage_control = None;
         }
+        clamped_page
     }
 }

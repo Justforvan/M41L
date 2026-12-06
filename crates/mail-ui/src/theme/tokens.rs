@@ -158,7 +158,11 @@ pub const SPACE_12: f32 = 48.0;
 pub const CANVAS_GUTTER_X: f32 = 32.0;
 pub const CANVAS_GUTTER_X_MIN: f32 = 20.0;
 pub const CANVAS_GUTTER_X_MAX: f32 = 44.0;
-pub const CANVAS_GUTTER_TOP: f32 = 28.0;
+pub const CANVAS_GUTTER_TOP: f32 = 16.0;
+pub const TITLE_BAR_HEIGHT: f32 = 34.0;
+pub const TITLE_BAR_BUTTON_WIDTH: f32 = 46.0;
+pub const RESIZE_BORDER_WIDTH: f32 = 4.0;
+pub const RESIZE_CORNER_SIZE: f32 = 8.0;
 /// `76ch` plain-text reading prose cap at `16px` Plus Jakarta Sans.
 pub const CANVAS_PROSE_MAX_WIDTH: f32 = 668.0;
 pub const CANVAS_HTML_FRAME: f32 = 920.0;

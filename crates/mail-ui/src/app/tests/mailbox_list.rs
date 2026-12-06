@@ -25,42 +25,68 @@ async fn drive_output_skipping_actions(task_val: iced::Task<Message>) -> Message
     }
 }
 use crate::app::mailbox_list::{
-    FloatingMenu, VIRTUAL_OVERSCAN_ROWS, compute_virtual_window, format_row_timestamp,
-    map_floating_menu_event,
+    FloatingMenu, MAILBOX_PAGE_SIZE, MailboxListState, PageNavItem, format_row_timestamp,
+    map_floating_menu_event, map_mailbox_row_key_event, visible_page_items,
 };
 use crate::app::modal::{ConfirmationModal, FocusTarget};
 use crate::app::{ActiveSurface, AppState, Message};
-use crate::theme::tokens;
 
 #[test]
-fn compute_virtual_window_slices_10k_rows_and_clamps_when_shrinking() {
-    let win = compute_virtual_window(320_000.0, 720.0, 10_000, VIRTUAL_OVERSCAN_ROWS);
-    let stride = tokens::THREAD_ROW_STRIDE;
-    let first_visible = (320_000.0_f32 / stride).floor() as u64;
-    assert_eq!(win.offset, first_visible - VIRTUAL_OVERSCAN_ROWS);
-    assert!(win.limit >= 20);
-    assert!((win.top_spacer_px - (win.offset as f32) * stride).abs() < 1e-3);
-    let expected_bottom = ((10_000 - (win.offset + win.limit)) as f32) * stride;
-    assert!((win.bottom_spacer_px - expected_bottom).abs() < 1e-3);
+fn pagination_window_page_counts_item_ranges_and_visible_page_items() {
+    assert_eq!(MAILBOX_PAGE_SIZE, 25);
+    assert_eq!(MailboxListState::total_pages_for(0), 0);
+    assert_eq!(MailboxListState::total_pages_for(1), 1);
+    assert_eq!(MailboxListState::total_pages_for(25), 1);
+    assert_eq!(MailboxListState::total_pages_for(26), 2);
+    assert_eq!(MailboxListState::total_pages_for(142), 6);
 
-    // Total shrinks below previous scroll offset -> clamps to tail cleanly.
-    let shrunk = compute_virtual_window(320_000.0, 720.0, 12, VIRTUAL_OVERSCAN_ROWS);
-    assert_eq!(shrunk.offset, 0);
-    assert_eq!(shrunk.limit, 12);
-    assert_eq!(shrunk.top_spacer_px, 0.0);
-    assert_eq!(shrunk.bottom_spacer_px, 0.0);
+    assert_eq!(MailboxListState::clamp_page_for(5, 0), 0);
+    assert_eq!(MailboxListState::clamp_page_for(5, 25), 0);
+    assert_eq!(MailboxListState::clamp_page_for(5, 50), 1);
+    assert_eq!(MailboxListState::clamp_page_for(1, 50), 1);
 
-    // Empty list -> zero spacers.
-    let empty = compute_virtual_window(1_000.0, 720.0, 0, VIRTUAL_OVERSCAN_ROWS);
-    assert_eq!(empty.offset, 0);
-    assert_eq!(empty.limit, 0);
-    assert_eq!(empty.top_spacer_px, 0.0);
+    assert_eq!(MailboxListState::page_item_range(0, 0, 0), None);
+    assert_eq!(
+        MailboxListState::page_item_range(0, 25, 142),
+        Some((1, 25, 142))
+    );
+    assert_eq!(
+        MailboxListState::page_item_range(25, 25, 142),
+        Some((26, 50, 142))
+    );
+    assert_eq!(
+        MailboxListState::page_item_range(125, 17, 142),
+        Some((126, 142, 142))
+    );
 
-    // Huge finite viewport height saturates cleanly without overflow panic.
-    let huge = compute_virtual_window(0.0, f32::MAX, 50, VIRTUAL_OVERSCAN_ROWS);
-    assert_eq!(huge.offset, 0);
-    assert_eq!(huge.limit, 50);
-    assert_eq!(empty.bottom_spacer_px, 0.0);
+    assert_eq!(visible_page_items(0, 0), Vec::new());
+    assert_eq!(
+        visible_page_items(0, 4),
+        vec![
+            PageNavItem::Page(0),
+            PageNavItem::Page(1),
+            PageNavItem::Page(2),
+            PageNavItem::Page(3),
+        ]
+    );
+    assert_eq!(
+        visible_page_items(4, 10),
+        vec![
+            PageNavItem::Page(0),
+            PageNavItem::Ellipsis,
+            PageNavItem::Page(3),
+            PageNavItem::Page(4),
+            PageNavItem::Page(5),
+            PageNavItem::Ellipsis,
+            PageNavItem::Page(9),
+        ]
+    );
+
+    let mut state = MailboxListState::new();
+    assert_eq!(state.current_query_window(), (0, 25));
+    state.current_page = 3;
+    assert_eq!(state.current_query_window(), (75, 25));
+    assert_eq!(state.current_draft_query_window(), (75, 25));
 }
 
 #[test]
@@ -395,7 +421,13 @@ fn thread_page_counts_resize_refetch_snapshot_pruning_and_popover_add_account() 
     let cur_counts_seq = state.mailbox.counts_seq;
     let _ = state.update(Message::MailboxCountsLoaded(
         cur_counts_seq.saturating_sub(1),
-        Ok((FolderCounts { inbox: 77, ..Default::default() }, Vec::new())),
+        Ok((
+            FolderCounts {
+                inbox: 77,
+                ..Default::default()
+            },
+            Vec::new(),
+        )),
     ));
     assert_eq!(state.mailbox.folder_counts.inbox, 0);
     let _ = state.update(Message::MailboxCountsLoaded(
@@ -431,11 +463,14 @@ fn thread_page_counts_resize_refetch_snapshot_pruning_and_popover_add_account() 
     assert_eq!(state.mailbox.page.total_count, 50);
     state.shutting_down = false;
 
-    // 2. needs_window_fetch & WindowResized triggers refetch (increments page_seq).
-    assert!(state.mailbox.needs_window_fetch());
+    // 2. Discrete pagination: WindowResized does not refetch; MailboxNextPage advances page & increments page_seq.
     let seq_before_resize = state.mailbox.page_seq;
     let _ = state.update(Message::WindowResized(iced::Size::new(1040.0, 1200.0)));
+    assert_eq!(state.mailbox.page_seq, seq_before_resize);
+    let _ = state.update(Message::MailboxNextPage);
+    assert_eq!(state.mailbox.current_page, 1);
     assert!(state.mailbox.page_seq > seq_before_resize);
+    assert!(state.mailbox.page_loading);
 
     // Offline connectivity clears initial-sync skeleton.
     let mut offline_acct = dummy_account();
@@ -704,7 +739,11 @@ fn offline_banner_is_scoped_counts_pending_ops_and_hides_for_online_syncing_and_
         SyncConnectivity::ManualPaused,
     ] {
         let _ = state.update(status(&work_id, connectivity, 1, false));
-        assert_eq!(state.offline_banner_label(), None, "{connectivity:?} hides the banner");
+        assert_eq!(
+            state.offline_banner_label(),
+            None,
+            "{connectivity:?} hides the banner"
+        );
     }
     state.mailbox.scope = MailboxScope::AllMailboxes;
     assert_eq!(state.offline_banner_label(), None);
@@ -725,13 +764,9 @@ async fn select_drafts_folder_loads_local_draft_rows() {
         super::composer::state_with_account("mailbox-select-drafts").await;
     let account_id = state.active_account().expect("account").account_id.clone();
     let draft_id = DraftId::new_v7();
-    core.create_draft(
-        draft_id.clone(),
-        Some(account_id),
-        DraftPrefill::Compose,
-    )
-    .await
-    .expect("draft");
+    core.create_draft(draft_id.clone(), Some(account_id), DraftPrefill::Compose)
+        .await
+        .expect("draft");
 
     let task = state.update(Message::SelectFolder(StandardFolder::Drafts));
     let loaded = drive_output_skipping_actions(task).await;
@@ -764,5 +799,319 @@ async fn logo_scroll_to_top_reloads_the_draft_window_past_the_first_page() {
     );
 
     core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pagination_navigation_resets_clamping_and_back_preservation() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("mailbox-pagination-nav", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let acct = dummy_account();
+    let acct_id = acct.account_id.clone();
+    snap.accounts = vec![acct];
+
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    let row_id = ThreadId::new_v7();
+    let sample_row = ThreadListRow {
+        thread_id: row_id.clone(),
+        account_id: acct_id.clone(),
+        account_display_name: String::from("Work"),
+        sender_name: String::from("Alice"),
+        sender_address: String::from("alice@work.test"),
+        subject: String::from("Paginated"),
+        snippet: String::from("Snippet"),
+        latest_message_at: String::from("2026-12-03T10:00:00Z"),
+        latest_message_at_ms: 1_000,
+        is_unread: false,
+        is_starred: false,
+        has_attachments: false,
+        message_count: 1,
+    };
+
+    let seq = state.mailbox.page_seq;
+    let _ = state.update(Message::ThreadPageLoaded(
+        seq,
+        Ok(ThreadListPage {
+            total_count: 75,
+            unread_count: 0,
+            offset: 0,
+            rows: vec![sample_row.clone()],
+        }),
+    ));
+    assert_eq!(state.mailbox.current_page, 0);
+    assert!(!state.mailbox.page_loading);
+
+    let page_down = map_mailbox_row_key_event(
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::PageDown),
+            modified_key: Key::Named(Named::PageDown),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::PageDown),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }),
+        event::Status::Ignored,
+        window::Id::unique(),
+    );
+    assert!(matches!(page_down, Some(Message::MailboxNextPage)));
+    let page_up = map_mailbox_row_key_event(
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::PageUp),
+            modified_key: Key::Named(Named::PageUp),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::PageUp),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }),
+        event::Status::Ignored,
+        window::Id::unique(),
+    );
+    assert!(matches!(page_up, Some(Message::MailboxPrevPage)));
+
+    state.mailbox.scroll_offset_y = 240.0;
+    state.mailbox.hovered_thread = Some(row_id.clone());
+    state.mailbox.focused_thread_row = Some(row_id.clone());
+    let _ = state.update(Message::MailboxGoToPage(2));
+    assert_eq!(state.mailbox.current_page, 2);
+    assert_eq!(state.mailbox.scroll_offset_y, 0.0);
+    assert_eq!(state.mailbox.hovered_thread, None);
+    assert_eq!(state.mailbox.focused_thread_row, None);
+    assert_eq!(
+        state.mailbox.current_query_window(),
+        (50, MAILBOX_PAGE_SIZE)
+    );
+
+    for w in [640.0, 720.0, 1040.0, 1920.0] {
+        let _ = state.update(Message::WindowResized(iced::Size::new(w, 720.0)));
+        let _ = state.view();
+    }
+
+    state.mailbox.scroll_offset_y = 110.0;
+    let _ = state.update(Message::OpenThread {
+        account_id: acct_id.clone(),
+        thread_id: row_id.clone(),
+    });
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    let _ = state.update(Message::BackFromMessageView);
+    assert_eq!(state.surface, ActiveSurface::MailboxList);
+    assert_eq!(state.mailbox.current_page, 2);
+    assert_eq!(state.mailbox.scroll_offset_y, 110.0);
+
+    let seq_before_clamp = state.mailbox.page_seq;
+    let clamp_task = state.update(Message::ThreadPageLoaded(
+        seq_before_clamp,
+        Ok(ThreadListPage {
+            total_count: 50,
+            unread_count: 0,
+            offset: 50,
+            rows: Vec::new(),
+        }),
+    ));
+    assert_eq!(state.mailbox.current_page, 1);
+    assert!(
+        state.mailbox.page_seq > seq_before_clamp,
+        "clamped page must trigger reload of last valid page"
+    );
+    assert!(clamp_task.units() > 0);
+
+    let _ = state.update(Message::ToggleUnreadFilter);
+    assert_eq!(state.mailbox.current_page, 0);
+    state.mailbox.current_page = 1;
+    let _ = state.update(Message::SearchQueryChanged(String::from("invoice")));
+    assert_eq!(state.mailbox.current_page, 0);
+    state.mailbox.current_page = 1;
+    let _ = state.update(Message::SelectFolder(StandardFolder::Archive));
+    assert_eq!(state.mailbox.current_page, 0);
+
+    let _ = state.update(Message::SelectFolder(StandardFolder::Drafts));
+    state.mailbox.current_page = 2;
+    let d_seq = state.mailbox.draft_page_seq;
+    let _ = state.update(Message::DraftPageLoaded(
+        d_seq,
+        Ok(DraftListPage {
+            total_count: 25,
+            offset: 50,
+            rows: Vec::new(),
+        }),
+    ));
+    assert_eq!(state.mailbox.current_page, 0);
+    assert!(state.mailbox.draft_page_seq > d_seq);
+
+    // Cross-folder race guard: late DraftPageLoaded while viewing Inbox cannot clamp Inbox current_page.
+    let stale_draft_seq = state.mailbox.draft_page_seq;
+    let _ = state.update(Message::SelectFolder(StandardFolder::Inbox));
+    let inbox_seq = state.mailbox.page_seq;
+    let _ = state.update(Message::ThreadPageLoaded(
+        inbox_seq,
+        Ok(ThreadListPage {
+            total_count: 75,
+            unread_count: 0,
+            offset: 0,
+            rows: vec![sample_row.clone()],
+        }),
+    ));
+    let _ = state.update(Message::MailboxGoToPage(2));
+    assert_eq!(state.mailbox.current_page, 2);
+    assert!(state.mailbox.page_loading);
+    // Stale ThreadPageLoaded must keep page_loading == true.
+    let _ = state.update(Message::ThreadPageLoaded(
+        inbox_seq,
+        Ok(ThreadListPage::default()),
+    ));
+    assert!(state.mailbox.page_loading);
+    assert_eq!(state.mailbox.current_page, 2);
+    // Late DraftPageLoaded with previous Drafts seq must be ignored in Inbox.
+    let cross_task = state.update(Message::DraftPageLoaded(
+        stale_draft_seq,
+        Ok(DraftListPage {
+            total_count: 1,
+            offset: 0,
+            rows: Vec::new(),
+        }),
+    ));
+    assert_eq!(cross_task.units(), 0);
+    assert_eq!(state.mailbox.current_page, 2);
+
+    // Optimistic removal of the sole item on page 1 (26th item) clamps to page 0 and resets scroll.
+    let page1_seq = state.mailbox.page_seq;
+    let _ = state.update(Message::ThreadPageLoaded(
+        page1_seq,
+        Ok(ThreadListPage {
+            total_count: 26,
+            unread_count: 0,
+            offset: 25,
+            rows: vec![sample_row.clone()],
+        }),
+    ));
+    state.mailbox.current_page = 1;
+    state.mailbox.scroll_offset_y = 80.0;
+    let clamped = state.remove_optimistic_row(&row_id);
+    assert!(clamped);
+    assert_eq!(state.mailbox.current_page, 0);
+    assert_eq!(state.mailbox.scroll_offset_y, 0.0);
+    let _ = state.view();
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn loading_and_sync_state_transitions_stop_cleanly_at_idle() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("mailbox-loading-states", Ok(()), Ok(())));
+    let mut snap = rt.block_on(core.snapshot()).expect("snap");
+    let mut acct1 = dummy_account();
+    acct1.initial_sync_completed = true;
+    let mut acct2 = dummy_account();
+    acct2.initial_sync_completed = true;
+    let acct1_id = acct1.account_id.clone();
+    let acct2_id = acct2.account_id.clone();
+    snap.accounts = vec![acct1, acct2];
+
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+    assert!(state.has_active_loading());
+    let seq = state.mailbox.page_seq;
+    let _ = state.update(Message::ThreadPageLoaded(
+        seq,
+        Ok(ThreadListPage::default()),
+    ));
+    assert!(
+        !state.has_active_loading(),
+        "idle mailbox must have 0 loading ticks"
+    );
+
+    let sync_task = state.update(Message::ManualSyncRequested);
+    assert!(sync_task.units() > 0);
+    assert!(state.manual_sync_pending);
+    assert!(state.is_active_scope_syncing());
+    assert!(state.has_active_loading());
+    let _ = state.view();
+
+    let dup = state.update(Message::ManualSyncRequested);
+    assert_eq!(
+        dup.units(),
+        0,
+        "duplicate manual sync while syncing must be ignored"
+    );
+
+    let _ = state.update(Message::ManualSyncCompleted(Err(String::from(
+        "Network error",
+    ))));
+    assert!(!state.manual_sync_pending);
+    assert!(!state.is_active_scope_syncing());
+    assert!(!state.has_active_loading());
+    assert_eq!(state.error_banner.as_deref(), Some("Network error"));
+
+    state.mailbox.scope = MailboxScope::Account(acct1_id.clone());
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::SyncStatusChanged(
+        SyncStatus {
+            account_id: acct2_id.clone(),
+            connectivity: SyncConnectivity::Syncing,
+            pending_ops_count: 0,
+            initial_sync_completed: true,
+            missing_credentials: false,
+        },
+    )));
+    assert!(!state.is_active_scope_syncing());
+    assert!(!state.has_active_loading());
+
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::SyncStatusChanged(
+        SyncStatus {
+            account_id: acct1_id.clone(),
+            connectivity: SyncConnectivity::Syncing,
+            pending_ops_count: 0,
+            initial_sync_completed: true,
+            missing_credentials: false,
+        },
+    )));
+    assert!(state.is_active_scope_syncing());
+    assert!(state.has_active_loading());
+
+    let _ = state.update(Message::CoreRefresh(RefreshSignal::SyncStatusChanged(
+        SyncStatus {
+            account_id: acct1_id,
+            connectivity: SyncConnectivity::Online,
+            pending_ops_count: 0,
+            initial_sync_completed: true,
+            missing_credentials: false,
+        },
+    )));
+    assert!(!state.is_active_scope_syncing());
+    assert!(!state.has_active_loading());
+
+    state.surface = ActiveSurface::SignIn;
+    state.sign_in.connecting = true;
+    state.sign_in.servers_expanded = false;
+    assert!(state.has_active_loading());
+    let _ = state.update(Message::ToggleServers);
+    assert!(
+        !state.sign_in.servers_expanded,
+        "ToggleServers must be blocked while connecting"
+    );
+    let _ = state.view();
+    let sign_in_seq = state.sign_in_seq;
+    let _ = state.update(Message::AddAccountCompleted(
+        sign_in_seq,
+        Err(String::from("Auth failed")),
+    ));
+    assert!(!state.sign_in.connecting);
+    assert!(!state.has_active_loading());
+
+    state.loading_tick = u8::MAX;
+    let _ = state.update(Message::LoadingAnimationTick);
+    assert_eq!(state.loading_tick, 0);
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(&root);
 }

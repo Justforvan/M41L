@@ -3,12 +3,15 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::Duration;
 
 use iced::event;
 use iced::futures::{SinkExt, Stream};
-use iced::{Subscription, Task, stream, window};
+use iced::{Subscription, Task, stream, time, window};
 
-use mail_core::domain::{AccountId, AppSnapshot, MailboxScope, ThreadListPage};
+use mail_core::domain::{
+    AccountId, AppSnapshot, DraftListPage, MailboxScope, SyncConnectivity, ThreadListPage,
+};
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
 use super::composer::map_composer_key_event;
@@ -73,9 +76,16 @@ impl AppState {
         self.mailbox.account_unread_counts.remove(account_id);
         if matches!(&self.mailbox.scope, MailboxScope::Account(id) if id == account_id) {
             self.mailbox.scope = MailboxScope::AllMailboxes;
+            self.mailbox.current_page = 0;
             self.mailbox.scroll_offset_y = 0.0;
             self.mailbox.page = ThreadListPage::default();
+            self.mailbox.draft_page = DraftListPage::default();
             self.mailbox.page_loaded = false;
+            self.mailbox.page_loading = false;
+            self.mailbox.draft_page_loaded = false;
+            self.mailbox.draft_page_loading = false;
+            self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+            self.mailbox.draft_page_seq = self.mailbox.draft_page_seq.wrapping_add(1);
         }
 
         if self
@@ -228,8 +238,12 @@ impl AppState {
             RefreshSignal::SyncStatusChanged(status) => {
                 if !self.shutting_down {
                     let completed_now = status.initial_sync_completed;
+                    let finished_cycle = status.connectivity != SyncConnectivity::Syncing;
                     let acct_id = status.account_id.clone();
                     self.sync_statuses.insert(acct_id.clone(), status);
+                    if finished_cycle {
+                        self.manual_sync_pending = false;
+                    }
                     if completed_now
                         && let Some(acct) = self
                             .snapshot
@@ -380,9 +394,16 @@ impl AppState {
         ) {
             self.mailbox.scope = MailboxScope::AllMailboxes;
             self.mailbox.floating_menu = None;
+            self.mailbox.current_page = 0;
             self.mailbox.scroll_offset_y = 0.0;
             self.mailbox.page = ThreadListPage::default();
+            self.mailbox.draft_page = DraftListPage::default();
             self.mailbox.page_loaded = false;
+            self.mailbox.page_loading = false;
+            self.mailbox.draft_page_loaded = false;
+            self.mailbox.draft_page_loading = false;
+            self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+            self.mailbox.draft_page_seq = self.mailbox.draft_page_seq.wrapping_add(1);
         }
         self.mailbox
             .account_unread_counts
@@ -441,10 +462,17 @@ impl AppState {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
+            window::open_events().map(Message::WindowOpened),
             window::close_requests().map(Message::CloseRequested),
             window::resize_events().map(|(_id, size)| Message::WindowResized(size)),
             Subscription::run_with(CoreSubKey(Arc::clone(&self.core)), core_event_stream),
         ];
+
+        if self.has_active_loading() {
+            subs.push(
+                time::every(Duration::from_millis(80)).map(|_| Message::LoadingAnimationTick),
+            );
+        }
 
         if self.modal.is_some() {
             subs.push(event::listen_with(map_modal_event));

@@ -1,4 +1,4 @@
-//! Primary `MailboxList` surface: state, viewport virtualization, header chrome, and empty states.
+//! Primary `MailboxList` surface: state, discrete pagination, header chrome, and empty states.
 
 mod controls;
 mod drafts;
@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use iced::event::{self, Event};
 use iced::keyboard;
-use iced::widget::Id;
+use iced::widget::scrollable::AbsoluteOffset;
+use iced::widget::{Id, operation};
 use iced::{Task, window};
 use mail_core::domain::{
     AccountId, AccountUnreadCount, DraftId, DraftListPage, DraftListQuery, FolderCounts,
@@ -25,72 +26,51 @@ use crate::theme::{icons, tokens};
 pub use self::popovers::FloatingMenu;
 pub(crate) use self::popovers::map_floating_menu_event;
 pub use self::thread_row::{RowTriageControl, triage_controls_for_folder};
+#[cfg(test)]
 pub(crate) use self::thread_row::format_row_timestamp;
 
-/// Extra rows rendered above and below the visible viewport for smooth scrolling.
-pub const VIRTUAL_OVERSCAN_ROWS: u64 = 8;
+/// Fixed discrete page size for both thread lists and the Drafts folder.
+pub const MAILBOX_PAGE_SIZE: u64 = 25;
 
-/// Computed virtualized slice and top/bottom spacer heights in logical pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VirtualWindow {
-    pub offset: u64,
-    pub limit: u64,
-    pub top_spacer_px: f32,
-    pub bottom_spacer_px: f32,
+/// Compact page-bar slot used by the pagination footer on wide desktop windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageNavItem {
+    Page(u64),
+    Ellipsis,
 }
 
-/// Computes the visible + overscan row slice and deterministic spacer heights for `scrollable`.
-pub fn compute_virtual_window(
-    scroll_offset_y: f32,
-    viewport_height: f32,
-    total_count: u64,
-    overscan_rows: u64,
-) -> VirtualWindow {
-    if total_count == 0 {
-        return VirtualWindow {
-            offset: 0,
-            limit: 0,
-            top_spacer_px: 0.0,
-            bottom_spacer_px: 0.0,
-        };
+/// Computes compact page buttons with ellipses around `current_page` (0-based).
+pub(crate) fn visible_page_items(current_page: u64, total_pages: u64) -> Vec<PageNavItem> {
+    if total_pages == 0 {
+        return Vec::new();
+    }
+    if total_pages <= 7 {
+        return (0..total_pages).map(PageNavItem::Page).collect();
     }
 
-    let stride = tokens::THREAD_ROW_STRIDE;
-    let safe_y = if scroll_offset_y.is_finite() {
-        scroll_offset_y.max(0.0)
-    } else {
-        0.0
-    };
-    let safe_h = if viewport_height.is_finite() && viewport_height > 0.0 {
-        viewport_height
-    } else {
-        tokens::DEFAULT_WINDOW_HEIGHT
-    };
+    let last = total_pages - 1;
+    let cur = current_page.min(last);
+    let mut items = vec![PageNavItem::Page(0)];
 
-    let first_visible = (safe_y / stride).floor() as u64;
-    let visible_rows = ((safe_h / stride).ceil() as u64).saturating_add(1);
-    let desired_limit = visible_rows
-        .saturating_add(overscan_rows.saturating_mul(2))
-        .max(20);
-
-    let raw_offset = first_visible.saturating_sub(overscan_rows);
-    let offset = if raw_offset >= total_count {
-        total_count.saturating_sub(desired_limit)
+    let (win_start, win_end) = if cur <= 2 {
+        (1, 3)
+    } else if cur + 3 >= total_pages {
+        (last - 3, last - 1)
     } else {
-        raw_offset
+        (cur - 1, cur + 1)
     };
 
-    let end = offset.saturating_add(desired_limit).min(total_count);
-    let limit = end.saturating_sub(offset);
-    let top_spacer_px = (offset as f32) * stride;
-    let bottom_spacer_px = (total_count.saturating_sub(end) as f32) * stride;
-
-    VirtualWindow {
-        offset,
-        limit,
-        top_spacer_px,
-        bottom_spacer_px,
+    if win_start > 1 {
+        items.push(PageNavItem::Ellipsis);
     }
+    for p in win_start..=win_end {
+        items.push(PageNavItem::Page(p));
+    }
+    if win_end + 1 < last {
+        items.push(PageNavItem::Ellipsis);
+    }
+    items.push(PageNavItem::Page(last));
+    items
 }
 
 /// Returns the `1.65px` stroke icon paired with each canonical `StandardFolder`.
@@ -105,7 +85,7 @@ pub(crate) const fn folder_icon(folder: StandardFolder) -> icons::IconKind {
     }
 }
 
-/// Active mailbox navigation, Layer 3 popover, and virtualized thread stream state.
+/// Active mailbox navigation, Layer 3 popover, and paginated thread stream state.
 pub struct MailboxListState {
     pub scope: MailboxScope,
     pub folder: StandardFolder,
@@ -113,12 +93,15 @@ pub struct MailboxListState {
     pub starred_only: bool,
     pub search_query: String,
     pub floating_menu: Option<FloatingMenu>,
+    pub current_page: u64,
     pub page: ThreadListPage,
     pub draft_page: DraftListPage,
     pub folder_counts: FolderCounts,
     pub account_unread_counts: HashMap<AccountId, u64>,
     pub page_loaded: bool,
+    pub page_loading: bool,
     pub draft_page_loaded: bool,
+    pub draft_page_loading: bool,
     pub page_seq: u64,
     pub draft_page_seq: u64,
     pub counts_seq: u64,
@@ -148,12 +131,15 @@ impl MailboxListState {
             starred_only: false,
             search_query: String::new(),
             floating_menu: None,
+            current_page: 0,
             page: ThreadListPage::default(),
             draft_page: DraftListPage::default(),
             folder_counts: FolderCounts::default(),
             account_unread_counts: HashMap::new(),
             page_loaded: false,
+            page_loading: false,
             draft_page_loaded: false,
+            draft_page_loading: false,
             page_seq: 0,
             draft_page_seq: 0,
             counts_seq: 0,
@@ -167,6 +153,40 @@ impl MailboxListState {
             focused_draft_discard: false,
             in_flight_triage: 0,
         }
+    }
+
+    pub fn total_pages_for(total_count: u64) -> u64 {
+        total_count.div_ceil(MAILBOX_PAGE_SIZE)
+    }
+
+    pub fn clamp_page_for(current_page: u64, total_count: u64) -> u64 {
+        let total_pages = Self::total_pages_for(total_count);
+        if total_pages == 0 {
+            0
+        } else {
+            current_page.min(total_pages - 1)
+        }
+    }
+
+    pub fn active_total_count(&self) -> u64 {
+        if self.folder == StandardFolder::Drafts {
+            self.draft_page.total_count
+        } else {
+            self.page.total_count
+        }
+    }
+
+    pub fn active_total_pages(&self) -> u64 {
+        Self::total_pages_for(self.active_total_count())
+    }
+
+    pub fn page_item_range(offset: u64, rows_len: usize, total_count: u64) -> Option<(u64, u64, u64)> {
+        if total_count == 0 || rows_len == 0 {
+            return None;
+        }
+        let start = offset.saturating_add(1).min(total_count);
+        let end = offset.saturating_add(rows_len as u64).min(total_count);
+        Some((start, end, total_count))
     }
 
     pub fn has_active_search(&self) -> bool {
@@ -217,12 +237,15 @@ impl MailboxListState {
         self.starred_only = false;
         self.search_query.clear();
         self.floating_menu = None;
+        self.current_page = 0;
         self.page = ThreadListPage::default();
         self.draft_page = DraftListPage::default();
         self.folder_counts = FolderCounts::default();
         self.account_unread_counts.clear();
         self.page_loaded = false;
+        self.page_loading = false;
         self.draft_page_loaded = false;
+        self.draft_page_loading = false;
         self.page_seq = self.page_seq.wrapping_add(1);
         self.draft_page_seq = self.draft_page_seq.wrapping_add(1);
         self.counts_seq = self.counts_seq.wrapping_add(1);
@@ -230,76 +253,20 @@ impl MailboxListState {
         self.clear_row_interactions();
     }
 
-    /// Computes the current query window `(offset, limit)` for the active scroll offset.
+    /// Computes the discrete `(offset, limit)` slice for `current_page`.
     pub fn current_query_window(&self) -> (u64, u64) {
-        let stride = tokens::THREAD_ROW_STRIDE;
-        let visible =
-            (self.viewport_height.max(tokens::MIN_WINDOW_HEIGHT) / stride).ceil() as u64 + 1;
-        let viewport_limit = visible
-            .saturating_add(VIRTUAL_OVERSCAN_ROWS.saturating_mul(2))
-            .max(30);
-        if self.page.total_count == 0 {
-            return (0, viewport_limit);
-        }
-        let win = compute_virtual_window(
-            self.scroll_offset_y,
-            self.viewport_height,
-            self.page.total_count,
-            VIRTUAL_OVERSCAN_ROWS,
-        );
-        (win.offset, win.limit.max(viewport_limit))
+        (
+            self.current_page.saturating_mul(MAILBOX_PAGE_SIZE),
+            MAILBOX_PAGE_SIZE,
+        )
     }
 
-    /// Computes the current query window for the local Drafts stream.
+    /// Computes the discrete `(offset, limit)` slice for the local Drafts stream.
     pub fn current_draft_query_window(&self) -> (u64, u64) {
-        let stride = tokens::THREAD_ROW_STRIDE;
-        let visible =
-            (self.viewport_height.max(tokens::MIN_WINDOW_HEIGHT) / stride).ceil() as u64 + 1;
-        let viewport_limit = visible
-            .saturating_add(VIRTUAL_OVERSCAN_ROWS.saturating_mul(2))
-            .max(30);
-        if self.draft_page.total_count == 0 {
-            return (0, viewport_limit);
-        }
-        let win = compute_virtual_window(
-            self.scroll_offset_y,
-            self.viewport_height,
-            self.draft_page.total_count,
-            VIRTUAL_OVERSCAN_ROWS,
-        );
-        (win.offset, win.limit.max(viewport_limit))
-    }
-
-    /// Returns `true` when the loaded draft slice does not cover the visible viewport.
-    pub fn needs_draft_window_fetch(&self) -> bool {
-        if self.draft_page.total_count == 0 {
-            return false;
-        }
-        let stride = tokens::THREAD_ROW_STRIDE;
-        let first_visible = (self.scroll_offset_y.max(0.0) / stride).floor() as u64;
-        let visible_rows = (self.viewport_height.max(1.0) / stride).ceil() as u64 + 1;
-        let visible_end = first_visible
-            .saturating_add(visible_rows)
-            .min(self.draft_page.total_count);
-        let loaded_start = self.draft_page.offset;
-        let loaded_end = loaded_start.saturating_add(self.draft_page.rows.len() as u64);
-        first_visible < loaded_start || visible_end > loaded_end
-    }
-
-    /// Returns `true` when the loaded slice does not cover the visible viewport at `scroll_offset_y`.
-    pub fn needs_window_fetch(&self) -> bool {
-        if self.page.total_count == 0 {
-            return false;
-        }
-        let stride = tokens::THREAD_ROW_STRIDE;
-        let first_visible = (self.scroll_offset_y.max(0.0) / stride).floor() as u64;
-        let visible_rows = (self.viewport_height.max(1.0) / stride).ceil() as u64 + 1;
-        let visible_end = first_visible
-            .saturating_add(visible_rows)
-            .min(self.page.total_count);
-        let loaded_start = self.page.offset;
-        let loaded_end = loaded_start.saturating_add(self.page.rows.len() as u64);
-        first_visible < loaded_start || visible_end > loaded_end
+        (
+            self.current_page.saturating_mul(MAILBOX_PAGE_SIZE),
+            MAILBOX_PAGE_SIZE,
+        )
     }
 }
 
@@ -394,6 +361,7 @@ impl AppState {
             return Task::none();
         }
         self.mailbox.draft_page_seq = self.mailbox.draft_page_seq.wrapping_add(1);
+        self.mailbox.draft_page_loading = true;
         let seq = self.mailbox.draft_page_seq;
         let (offset, limit) = self.mailbox.current_draft_query_window();
         let query = DraftListQuery {
@@ -417,11 +385,18 @@ impl AppState {
         seq: u64,
         result: Result<DraftListPage, String>,
     ) -> Task<Message> {
-        if self.shutting_down || seq < self.mailbox.draft_page_seq {
+        if self.shutting_down
+            || self.mailbox.folder != StandardFolder::Drafts
+            || seq != self.mailbox.draft_page_seq
+        {
             return Task::none();
         }
+        self.mailbox.draft_page_loading = false;
         match result {
             Ok(page) => {
+                let total_count = page.total_count;
+                let clamped = MailboxListState::clamp_page_for(self.mailbox.current_page, total_count);
+                let page_clamped = clamped != self.mailbox.current_page;
                 self.mailbox.draft_page = page;
                 self.mailbox.draft_page_loaded = true;
                 if let Some(id) = &self.mailbox.focused_draft_row
@@ -434,6 +409,18 @@ impl AppState {
                 {
                     self.mailbox.focused_draft_row = None;
                     self.mailbox.focused_draft_discard = false;
+                }
+                if page_clamped {
+                    self.mailbox.current_page = clamped;
+                    self.mailbox.scroll_offset_y = 0.0;
+                    let scroll_task = operation::scroll_to(
+                        self.mailbox.scrollable_id.clone(),
+                        AbsoluteOffset { x: 0.0, y: 0.0 },
+                    );
+                    if total_count > 0 {
+                        return Task::batch([scroll_task, self.reload_draft_page_task()]);
+                    }
+                    return scroll_task;
                 }
             }
             Err(err) => {
@@ -450,6 +437,7 @@ impl AppState {
             return Task::none();
         }
         self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+        self.mailbox.page_loading = true;
         let seq = self.mailbox.page_seq;
         let (offset, limit) = self.mailbox.current_query_window();
         let query = ThreadListQuery {
@@ -504,14 +492,33 @@ impl AppState {
         seq: u64,
         result: Result<ThreadListPage, String>,
     ) -> Task<Message> {
-        if self.shutting_down || seq < self.mailbox.page_seq {
+        if self.shutting_down
+            || self.mailbox.folder == StandardFolder::Drafts
+            || seq != self.mailbox.page_seq
+        {
             return Task::none();
         }
+        self.mailbox.page_loading = false;
         match result {
             Ok(page) => {
+                let total_count = page.total_count;
+                let clamped = MailboxListState::clamp_page_for(self.mailbox.current_page, total_count);
+                let page_clamped = clamped != self.mailbox.current_page;
                 self.mailbox.page = page;
                 self.mailbox.page_loaded = true;
                 self.mailbox.reconcile_row_interactions();
+                if page_clamped {
+                    self.mailbox.current_page = clamped;
+                    self.mailbox.scroll_offset_y = 0.0;
+                    let scroll_task = operation::scroll_to(
+                        self.mailbox.scrollable_id.clone(),
+                        AbsoluteOffset { x: 0.0, y: 0.0 },
+                    );
+                    if total_count > 0 {
+                        return Task::batch([scroll_task, self.reload_thread_page_task()]);
+                    }
+                    return scroll_task;
+                }
             }
             Err(err) => {
                 tracing::error!(target: "mail_ui::mailbox", "thread_page_load_failed={err}");
@@ -586,6 +593,12 @@ pub(crate) fn map_mailbox_row_key_event(
             } else {
                 Some(Message::MailboxFocusTriageMove(1))
             }
+        }
+        keyboard::Key::Named(keyboard::key::Named::PageUp) if !repeat => {
+            Some(Message::MailboxPrevPage)
+        }
+        keyboard::Key::Named(keyboard::key::Named::PageDown) if !repeat => {
+            Some(Message::MailboxNextPage)
         }
         keyboard::Key::Named(keyboard::key::Named::Escape) if !repeat => {
             Some(Message::MailboxClearRowFocus)

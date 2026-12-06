@@ -18,6 +18,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::widget::{scrollable, text_editor};
 use iced::{Size, Task, Theme, window};
@@ -26,9 +27,9 @@ use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
     AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail, FolderCounts,
-    LocalDraft, MailboxScope, MessageId, OutboxId, ProviderKind, SaveDraftRequest,
-    SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadDetail, ThreadId,
-    ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
+    LocalDraft, MailboxScope, MessageBodyState, MessageId, OutboxId, ProviderKind,
+    SaveDraftRequest, SenderIdentityId, StandardFolder, SyncConnectivity, SyncInterval, SyncStatus,
+    ThreadDetail, ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -40,12 +41,23 @@ use self::composer::{ComposerField, ComposerOrigin, ComposerState, composer_save
 use self::events::{CoreSubKey, core_event_stream};
 use self::mailbox_list::MailboxListState;
 use self::message_view::{
-    AttachmentActionError, BodyFetchError, MessageViewState, QuickReplyOrigin,
+    AttachmentActionError, BodyFetchError, MessageBodyFetchStatus, MessageHtmlState,
+    MessageViewState, QuickReplyOrigin,
 };
 use self::modal::{ConfirmationModal, FocusTarget};
 use self::preferences::{AccountRowStatus, IdentityDraft};
 use self::sign_in::SignInForm;
 use crate::theme::tokens;
+
+/// Maximum interval between two title bar presses that triggers maximize toggle.
+pub(crate) const TITLE_BAR_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
+
+/// Result of pressing the custom frameless title bar drag area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitleBarPressOutcome {
+    Drag,
+    ToggleMaximize,
+}
 
 /// Top-level single-canvas surfaces in M41L.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +87,13 @@ pub struct AppState {
     error_banner: Option<String>,
     snapshot_seq: u64,
     shutting_down: bool,
+    window_id: Option<window::Id>,
     window_width: f32,
+    window_maximized: bool,
+    last_titlebar_press: Option<Instant>,
+    titlebar_close_hovered: bool,
+    manual_sync_pending: bool,
+    loading_tick: u8,
     test_seq: HashMap<AccountId, u64>,
     testing_accounts: HashMap<AccountId, u64>,
     account_statuses: HashMap<AccountId, AccountRowStatus>,
@@ -101,7 +119,17 @@ pub struct AppState {
 /// Messages driving `AppState` transitions.
 #[derive(Debug, Clone)]
 pub enum Message {
+    WindowOpened(window::Id),
+    WindowIdResolved(Option<window::Id>),
     WindowResized(Size),
+    WindowMaximizedState(bool),
+    TitleBarPressed,
+    TitleBarMinimize,
+    TitleBarToggleMaximize,
+    TitleBarClose,
+    TitleBarCloseHovered(bool),
+    WindowDragResize(window::Direction),
+    LoadingAnimationTick,
     CloseRequested(window::Id),
     ShutdownCompleted(window::Id, Result<(), String>),
     CoreControl(CoreEvent),
@@ -164,6 +192,9 @@ pub enum Message {
     SelectMailboxScope(MailboxScope),
     AccountPopoverAddAccount,
     MailboxScrolled(scrollable::Viewport),
+    MailboxPrevPage,
+    MailboxNextPage,
+    MailboxGoToPage(u64),
     LogoScrollToTop,
     ComposeRequested,
     ComposerStaleDiscardFinished,
@@ -301,7 +332,13 @@ impl AppState {
             error_banner: None,
             snapshot_seq: 0,
             shutting_down: false,
+            window_id: None,
             window_width: tokens::DEFAULT_WINDOW_WIDTH,
+            window_maximized: false,
+            last_titlebar_press: None,
+            titlebar_close_hovered: false,
+            manual_sync_pending: false,
+            loading_tick: 0,
             test_seq: HashMap::new(),
             testing_accounts: HashMap::new(),
             account_statuses: HashMap::new(),
@@ -328,7 +365,8 @@ impl AppState {
         } else {
             Task::none()
         };
-        (state, init_task)
+        let window_task = window::oldest().map(Message::WindowIdResolved);
+        (state, Task::batch([init_task, window_task]))
     }
 
     fn reset_sign_in(&mut self, form: SignInForm) {
@@ -343,7 +381,85 @@ impl AppState {
     }
 
     pub fn title(&self) -> String {
-        String::from("m41 mail")
+        String::from("M41L")
+    }
+
+    /// Classifies a title bar press as a window drag or a double-click maximize toggle.
+    pub(crate) fn handle_title_bar_pressed_at(&mut self, now: Instant) -> TitleBarPressOutcome {
+        if self
+            .last_titlebar_press
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= TITLE_BAR_DOUBLE_CLICK_WINDOW)
+        {
+            self.last_titlebar_press = None;
+            TitleBarPressOutcome::ToggleMaximize
+        } else {
+            self.last_titlebar_press = Some(now);
+            TitleBarPressOutcome::Drag
+        }
+    }
+
+    /// Returns `true` while manual sync is pending or any account in the active scope is syncing.
+    pub(crate) fn is_active_scope_syncing(&self) -> bool {
+        if self.manual_sync_pending {
+            return true;
+        }
+        self.sync_statuses.values().any(|status| {
+            let in_scope = match &self.mailbox.scope {
+                MailboxScope::AllMailboxes => true,
+                MailboxScope::Account(id) => &status.account_id == id,
+            };
+            in_scope && status.connectivity == SyncConnectivity::Syncing
+        })
+    }
+
+    /// Returns `true` when Message View is loading a thread, fetching a remote body, or preparing HTML.
+    pub(crate) fn is_message_view_loading(&self) -> bool {
+        if self.message_view.loading {
+            return true;
+        }
+        let Some(detail) = &self.message_view.detail else {
+            return false;
+        };
+        detail.messages.iter().any(|msg| match msg.body_state {
+            MessageBodyState::HeadersOnly => matches!(
+                self.message_view.body_statuses.get(&msg.message_id),
+                Some(MessageBodyFetchStatus::Fetching) | None
+            ),
+            MessageBodyState::Cached => {
+                let has_html = msg.raw_html.as_deref().is_some_and(|h| !h.trim().is_empty());
+                has_html
+                    && !self.message_view.plain_text_mode
+                    && matches!(
+                        self.message_view.html_states.get(&msg.message_id),
+                        Some(MessageHtmlState::Preparing) | None
+                    )
+            }
+        })
+    }
+
+    /// Returns `true` only while an active loading indicator needs animation ticks (0 ticks when idle).
+    pub(crate) fn has_active_loading(&self) -> bool {
+        if self.shutting_down {
+            return false;
+        }
+        match self.surface {
+            ActiveSurface::SignIn => self.sign_in.connecting,
+            ActiveSurface::MailboxList => {
+                self.is_active_scope_syncing() || self.is_mailbox_loading()
+            }
+            ActiveSurface::MessageView => self.is_message_view_loading(),
+            ActiveSurface::Preferences | ActiveSurface::Composer => false,
+        }
+    }
+
+    pub(crate) fn is_mailbox_loading(&self) -> bool {
+        if self.mailbox.folder == StandardFolder::Drafts {
+            !self.mailbox.draft_page_loaded || self.mailbox.draft_page_loading
+        } else {
+            !self.mailbox.page_loaded
+                || self.mailbox.page_loading
+                || self.is_initial_sync_skeleton_active()
+        }
     }
 
     pub fn theme(&self) -> Theme {

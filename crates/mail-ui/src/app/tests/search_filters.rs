@@ -74,8 +74,8 @@ fn search_filters_scope_line_esc_clear_and_reset_empty_state() {
         let mut recipes = subscription::into_recipes(state.subscription());
         assert_eq!(
             recipes.len(),
-            4,
-            "Esc listener must attach for non-empty search on empty rows"
+            6,
+            "Esc listener and loading tick must attach for in-flight non-empty search on empty rows"
         );
         let listener = recipes.pop().expect("keyboard listener recipe");
         let input = stream::iter([subscription::Event::Interaction {
@@ -233,8 +233,11 @@ fn search_and_quick_filters_execute_core_queries_and_update_page() {
     assert_eq!(state.mailbox.page.total_count, 1);
     assert_eq!(state.mailbox.page.rows[0].subject, "Alpha Invoice");
 
-    // 3. Tall viewport query window must not shrink below viewport + overscan after 1-row result.
-    assert!(state.mailbox.current_query_window().1 >= 30);
+    // 3. Discrete pagination window stays fixed at MAILBOX_PAGE_SIZE (25) regardless of viewport height.
+    assert_eq!(
+        state.mailbox.current_query_window(),
+        (0, crate::app::mailbox_list::MAILBOX_PAGE_SIZE)
+    );
 
     // 4. Reset filters -> all 3 threads returned, unread_count = 2.
     let t = state.update(Message::ResetMailboxFilters);

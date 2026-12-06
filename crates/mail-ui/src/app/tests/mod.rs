@@ -247,3 +247,84 @@ fn preferences_sync_and_folder_mapping_state_transitions_and_views_work() {
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn app_title_is_m41l_and_frameless_titlebar_controls_and_close_routing_work() {
+    use std::time::{Duration, Instant};
+
+    use iced::window;
+
+    use crate::app::{AppState, Message, TitleBarPressOutcome};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let (root, _paths, _creds, core) =
+        rt.block_on(boot_test_core("frameless-titlebar", Ok(()), Ok(())));
+    let snap = rt.block_on(core.snapshot()).expect("snap");
+    let (mut state, _) = AppState::new(Arc::clone(&core), snap);
+
+    assert_eq!(state.title(), "M41L");
+
+    // WindowOpened captures window_id; WindowMaximizedState toggles maximized flag cleanly.
+    let win_id = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(win_id));
+    assert_eq!(state.window_id, Some(win_id));
+    let _ = state.view();
+
+    let _ = state.update(Message::WindowMaximizedState(true));
+    assert!(state.window_maximized);
+    let _ = state.view();
+    let resize_while_max = state.update(Message::WindowDragResize(window::Direction::East));
+    assert_eq!(resize_while_max.units(), 0, "drag_resize ignored while maximized");
+
+    let _ = state.update(Message::WindowMaximizedState(false));
+    assert!(!state.window_maximized);
+
+    // Double-click detection within 350ms toggles maximize; slower clicks drag.
+    let t0 = Instant::now();
+    assert_eq!(state.handle_title_bar_pressed_at(t0), TitleBarPressOutcome::Drag);
+    assert_eq!(
+        state.handle_title_bar_pressed_at(t0 + Duration::from_millis(200)),
+        TitleBarPressOutcome::ToggleMaximize
+    );
+    assert_eq!(
+        state.handle_title_bar_pressed_at(t0 + Duration::from_millis(300)),
+        TitleBarPressOutcome::Drag
+    );
+    assert_eq!(
+        state.handle_title_bar_pressed_at(t0 + Duration::from_millis(750)),
+        TitleBarPressOutcome::Drag
+    );
+
+    // Close hover toggles close icon contrast state cleanly.
+    let _ = state.update(Message::TitleBarCloseHovered(true));
+    assert!(state.titlebar_close_hovered);
+    let _ = state.view();
+    let _ = state.update(Message::TitleBarCloseHovered(false));
+    assert!(!state.titlebar_close_hovered);
+
+    // TitleBarClose with window_id == None falls back to window::oldest() task safely.
+    state.window_id = None;
+    let fallback_close = state.update(Message::TitleBarClose);
+    assert!(fallback_close.units() > 0);
+    assert!(!state.shutting_down);
+
+    // TitleBarClose with known window_id MUST route through graceful CloseRequested shutdown path.
+    state.window_id = Some(win_id);
+    let close_task = state.update(Message::TitleBarClose);
+    assert!(state.shutting_down, "TitleBarClose must initiate graceful shutdown");
+    assert!(close_task.units() > 0);
+    let dup_close = state.update(Message::TitleBarClose);
+    assert_eq!(dup_close.units(), 0, "second TitleBarClose while shutting down is ignored");
+
+    // Sign-in edit mode connecting ("Saving...") renders cleanly without panic.
+    state.shutting_down = false;
+    state.surface = crate::app::ActiveSurface::SignIn;
+    state.sign_in.connecting = true;
+    let _ = state.view();
+
+    rt.block_on(async { core.shutdown().await.expect("shutdown") });
+    let _ = std::fs::remove_dir_all(&root);
+}

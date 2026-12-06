@@ -19,6 +19,52 @@ use crate::theme::tokens;
 
 static BOOT_RUNTIME: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
 
+const APP_ICON_ICO: &[u8] = include_bytes!("../assets/m41l.ico");
+
+/// Extracts a PNG frame of `preferred_size` (or the largest available PNG frame) from an ICO buffer.
+fn extract_ico_png_frame(ico: &[u8], preferred_size: u32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 || ico.len() < 6 + count * 16 {
+        return None;
+    }
+
+    let mut fallback: Option<(u32, &[u8])> = None;
+    for idx in 0..count {
+        let entry = &ico[6 + idx * 16..6 + (idx + 1) * 16];
+        let width = if entry[0] == 0 { 256 } else { entry[0] as u32 };
+        let height = if entry[1] == 0 { 256 } else { entry[1] as u32 };
+        let bytes_len = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let end = offset.checked_add(bytes_len)?;
+        let payload = ico.get(offset..end)?;
+        if !payload.starts_with(b"\x89PNG\r\n\x1a\n") {
+            continue;
+        }
+        if width == preferred_size && height == preferred_size {
+            return Some(payload);
+        }
+        if fallback.is_none_or(|(best, _)| width > best) {
+            fallback = Some((width, payload));
+        }
+    }
+    fallback.map(|(_, payload)| payload)
+}
+
+/// Decodes the embedded multi-resolution `m41l.ico` into a runtime Iced window icon.
+fn load_window_icon() -> Option<window::Icon> {
+    let png = extract_ico_png_frame(APP_ICON_ICO, 64)?;
+    let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let (width, height) = rgba.dimensions();
+    window::icon::from_rgba(rgba.into_raw(), width, height).ok()
+}
+
 struct SharedTokioExecutor(Arc<tokio::runtime::Runtime>);
 
 impl iced::Executor for SharedTokioExecutor {
@@ -106,13 +152,24 @@ fn main() -> iced::Result {
         }
     };
 
+    #[cfg(target_os = "windows")]
+    let platform_specific = window::settings::PlatformSpecific {
+        undecorated_shadow: true,
+        corner_preference: window::settings::platform::CornerPreference::Round,
+        ..window::settings::PlatformSpecific::default()
+    };
+    #[cfg(not(target_os = "windows"))]
+    let platform_specific = window::settings::PlatformSpecific::default();
+
     let window_settings = window::Settings {
         size: Size::new(tokens::DEFAULT_WINDOW_WIDTH, tokens::DEFAULT_WINDOW_HEIGHT),
         min_size: Some(Size::new(tokens::MIN_WINDOW_WIDTH, tokens::MIN_WINDOW_HEIGHT)),
         position: window::Position::Centered,
-        decorations: true,
+        decorations: false,
         resizable: true,
         exit_on_close_request: false,
+        icon: load_window_icon(),
+        platform_specific,
         ..window::Settings::default()
     };
 
@@ -146,7 +203,53 @@ mod tests {
 
     use iced::Executor;
 
-    use super::{BOOT_RUNTIME, SharedTokioExecutor};
+    use super::{APP_ICON_ICO, BOOT_RUNTIME, SharedTokioExecutor, extract_ico_png_frame, load_window_icon};
+
+    #[test]
+    fn embedded_ico_is_multi_res_transparent_brand_blue_and_loads_runtime_icon() {
+        for size in [16u32, 24, 32, 48, 64, 256] {
+            let png = extract_ico_png_frame(APP_ICON_ICO, size)
+                .unwrap_or_else(|| panic!("missing {size}x{size} PNG frame in m41l.ico"));
+            let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .expect("decode embedded PNG frame")
+                .into_rgba8();
+            assert_eq!(img.dimensions(), (size, size));
+
+            // Corners must be fully transparent (no white opaque background box).
+            for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                assert_eq!(img.get_pixel(x, y)[3], 0, "corner ({x},{y}) at {size}px must be transparent");
+            }
+
+            // Opaque foreground pixels must match Light Calm brand PRIMARY (#0A67E9) and span ~85-90% height.
+            let mut min_y = size;
+            let mut max_y = 0;
+            let mut opaque_count = 0usize;
+            for (x, y, px) in img.enumerate_pixels() {
+                if px[3] == 255 {
+                    assert_eq!(
+                        (px[0], px[1], px[2]),
+                        (0x0A, 0x67, 0xE9),
+                        "opaque pixel at ({x},{y}) in {size}px frame must be #0A67E9"
+                    );
+                    opaque_count += 1;
+                }
+                if px[3] > 0 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+            assert!(opaque_count > 0, "{size}px frame has no opaque brand pixels");
+            if size >= 64 {
+                let coverage = (max_y - min_y + 1) as f32 / size as f32;
+                assert!(
+                    (0.84..=0.92).contains(&coverage),
+                    "expected ~85-90% vertical coverage at {size}px, got {coverage:.3}"
+                );
+            }
+        }
+
+        assert!(load_window_icon().is_some(), "runtime window icon must decode via from_rgba");
+    }
 
     #[test]
     fn shared_tokio_executor_reuses_boot_runtime_and_runs_tasks() {

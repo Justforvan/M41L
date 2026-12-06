@@ -10,14 +10,16 @@ use mail_core::domain::{
 use super::html_view::{
     view_html_paper_frame, view_load_remote_images_button, view_selectable_plain_body,
 };
-use super::{MessageBodyFetchStatus, MessageHtmlState, QuickReplyFocus, has_received_source};
-use crate::app::composer::ComposerSaveStatus;
-use crate::app::mailbox_list::{
-    RowTriageControl, format_row_timestamp, triage_controls_for_folder,
+use super::{
+    MessageBodyFetchStatus, MessageHtmlState, QuickReplyFocus, format_message_timestamp,
+    has_received_source,
 };
+use crate::app::composer::ComposerSaveStatus;
+use crate::app::mailbox_list::{RowTriageControl, triage_controls_for_folder};
 use crate::app::widgets::{
-    IconButtonStyle, account_monogram, hairline_rule, send_pill, tooltip_icon_button,
-    view_info_banner_with_action,
+    IconButtonStyle, account_monogram, hairline_rule, quiet_scrollbar_style,
+    quiet_vertical_scrollbar, send_pill, tooltip_icon_button, view_info_banner_with_action,
+    view_loading_status,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -57,15 +59,31 @@ impl AppState {
         let body_stream: Element<'_, Message> = if let Some(detail) = &self.message_view.detail {
             self.view_thread_detail(detail, button_size)
         } else if self.message_view.loading {
-            view_thread_loading_skeleton()
+            view_thread_loading_skeleton(self.loading_tick)
         } else {
             view_empty_thread()
         };
 
-        let scroll = scrollable(body_stream)
+        let centered_stream = container(
+            container(body_stream)
+                .width(Fill)
+                .max_width(tokens::HTML_PAPER_MAX_WIDTH),
+        )
+        .width(Fill)
+        .center_x(Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: tokens::SPACE_3,
+            bottom: tokens::SPACE_8,
+            left: 0.0,
+        });
+
+        let scroll = scrollable(centered_stream)
             .id(self.message_view.scrollable_id.clone())
             .width(Fill)
-            .height(Fill);
+            .height(Fill)
+            .direction(quiet_vertical_scrollbar())
+            .style(|_theme, status| quiet_scrollbar_style(status));
 
         root = root.push(scroll);
         root.into()
@@ -330,16 +348,25 @@ impl AppState {
             );
         }
 
-        let timestamp = text(format_row_timestamp(&msg.received_at))
+        let timestamp = text(format_message_timestamp(&msg.received_at, msg.received_at_ms))
             .size(tokens::LABEL_MD.size)
             .line_height(tokens::LABEL_MD.line_height)
             .font(tokens::LABEL_MD.font)
             .color(tokens::INK_MUTED);
 
-        let header_row = row![avatar, meta_col, timestamp]
-            .spacing(tokens::SPACE_3)
-            .align_y(Alignment::Start)
-            .width(Fill);
+        // Stack full timestamp beneath sender metadata on narrow snap windows to avoid clipping.
+        let header_row = if self.window_width < 760.0 {
+            meta_col = meta_col.push(timestamp);
+            row![avatar, meta_col]
+                .spacing(tokens::SPACE_3)
+                .align_y(Alignment::Start)
+                .width(Fill)
+        } else {
+            row![avatar, meta_col, timestamp]
+                .spacing(tokens::SPACE_3)
+                .align_y(Alignment::Start)
+                .width(Fill)
+        };
 
         let interactions_enabled = !self.shutting_down && self.modal.is_none();
 
@@ -413,7 +440,9 @@ impl AppState {
                             Some(MessageHtmlState::DegradedPlain(fallback)) => {
                                 view_selectable_plain_body(fallback.as_str())
                             }
-                            Some(MessageHtmlState::Preparing) | None => view_body_skeleton_lines(),
+                            Some(MessageHtmlState::Preparing) | None => {
+                                view_body_skeleton_lines("Preparing message...", self.loading_tick)
+                            }
                         }
                     }
                 } else {
@@ -450,7 +479,9 @@ impl AppState {
                     .width(Fill)
                     .into()
                 }
-                Some(MessageBodyFetchStatus::Fetching) | None => view_body_skeleton_lines(),
+                Some(MessageBodyFetchStatus::Fetching) | None => {
+                    view_body_skeleton_lines("Loading message body...", self.loading_tick)
+                }
             },
         };
 
@@ -794,8 +825,46 @@ fn build_header_triage_button<'a>(
     }
 }
 
-/// Quiet static skeleton placeholder lines (zero visible loading text).
-fn view_body_skeleton_lines<'a>() -> Element<'a, Message> {
+/// Contextual loading status paired with calm skeleton placeholder lines.
+fn view_body_skeleton_lines<'a>(label: &'a str, tick: u8) -> Element<'a, Message> {
+    container(
+        column![
+            view_loading_status(label, tick),
+            view_body_skeleton_lines_only(),
+        ]
+        .spacing(tokens::SPACE_3)
+        .width(Fill),
+    )
+    .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
+    .width(Fill)
+    .into()
+}
+
+fn view_thread_loading_skeleton<'a>(tick: u8) -> Element<'a, Message> {
+    let title_bar = container(space())
+        .width(Fill)
+        .max_width(360.0)
+        .height(26.0)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(tokens::SURFACE_WELL)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_XS.into(),
+            },
+            ..container::Style::default()
+        });
+    column![
+        view_loading_status("Loading message...", tick),
+        title_bar,
+        view_body_skeleton_lines_only(),
+    ]
+    .spacing(tokens::SPACE_4)
+    .width(Fill)
+    .into()
+}
+
+fn view_body_skeleton_lines_only<'a>() -> Element<'a, Message> {
     let widths = [560.0_f32, 620.0, 480.0, 340.0];
     let mut lines = column![].spacing(tokens::SPACE_3).width(Fill);
     for w in widths {
@@ -817,25 +886,6 @@ fn view_body_skeleton_lines<'a>() -> Element<'a, Message> {
     }
     container(lines)
         .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
-        .width(Fill)
-        .into()
-}
-
-fn view_thread_loading_skeleton<'a>() -> Element<'a, Message> {
-    let title_bar = container(space())
-        .width(360.0)
-        .height(26.0)
-        .style(|_theme| container::Style {
-            background: Some(Background::Color(tokens::SURFACE_WELL)),
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: tokens::RADIUS_XS.into(),
-            },
-            ..container::Style::default()
-        });
-    column![title_bar, view_body_skeleton_lines()]
-        .spacing(tokens::SPACE_6)
         .width(Fill)
         .into()
 }

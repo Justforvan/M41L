@@ -2,9 +2,9 @@
 
 use iced::overlay::menu;
 use iced::widget::{
-    button, column, container, pick_list, row, rule, scrollable, text, text_input, tooltip,
+    button, column, container, pick_list, row, rule, scrollable, space, text, text_input, tooltip,
 };
-use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Shadow};
 use mail_core::domain::{OutboxItem, OutboxState, TlsMode};
 
 use super::Message;
@@ -553,6 +553,28 @@ pub(super) fn icon_tooltip_style() -> container::Style {
 }
 
 pub(super) fn preset_button_style(selected: bool, status: button::Status) -> button::Style {
+    if status == button::Status::Disabled {
+        return button::Style {
+            background: Some(Background::Color(if selected {
+                tokens::PRIMARY_SOFT
+            } else {
+                tokens::SURFACE_WELL
+            })),
+            text_color: tokens::INK_MUTED,
+            border: Border {
+                color: if selected {
+                    tokens::BORDER_CONTROL
+                } else {
+                    tokens::BORDER_HAIRLINE
+                },
+                width: tokens::HAIRLINE_WIDTH,
+                radius: tokens::RADIUS_SM.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        };
+    }
+
     let background = if selected {
         Some(Background::Color(tokens::PRIMARY_SOFT))
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
@@ -581,23 +603,40 @@ pub(super) fn preset_button_style(selected: bool, status: button::Status) -> but
 }
 
 pub(super) fn primary_pill_style(status: button::Status) -> button::Style {
-    let background = match status {
-        button::Status::Hovered | button::Status::Pressed | button::Status::Disabled => {
-            tokens::PRIMARY_STRONG
-        }
-        button::Status::Active => tokens::PRIMARY,
-    };
-
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: tokens::ON_PRIMARY,
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: tokens::RADIUS_FULL.into(),
+    match status {
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(tokens::SURFACE_WELL)),
+            text_color: tokens::INK_MUTED,
+            border: Border {
+                color: tokens::BORDER_CONTROL,
+                width: tokens::HAIRLINE_WIDTH,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
         },
-        shadow: Shadow::default(),
-        snap: true,
+        button::Status::Hovered | button::Status::Pressed => button::Style {
+            background: Some(Background::Color(tokens::PRIMARY_STRONG)),
+            text_color: tokens::ON_PRIMARY,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        },
+        button::Status::Active => button::Style {
+            background: Some(Background::Color(tokens::PRIMARY)),
+            text_color: tokens::ON_PRIMARY,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        },
     }
 }
 
@@ -872,13 +911,84 @@ pub(super) fn pick_list_menu_style() -> menu::Style {
         border: Border {
             color: tokens::BORDER_HAIRLINE,
             width: tokens::HAIRLINE_WIDTH,
-            radius: tokens::RADIUS_POPOVER.into(),
+            radius: tokens::RADIUS_SM.into(),
         },
         text_color: tokens::INK_PRIMARY,
         selected_text_color: tokens::PRIMARY_STRONG,
         selected_background: Background::Color(tokens::PRIMARY_SOFT),
         shadow: tokens::LAYER_3_SHADOW,
     }
+}
+
+/// Shared embedded vertical scrollbar reserving a dedicated lane so content never overlaps.
+pub(super) fn quiet_vertical_scrollbar() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(6.0)
+            .scroller_width(4.0)
+            .margin(0.0)
+            .spacing(4.0),
+    )
+}
+
+/// Thin `2px` indeterminate progress bar driven by `loading_tick` (only ticks while loading).
+pub(super) fn view_loading_bar<'a>(tick: u8) -> Element<'a, Message> {
+    let step = (tick % 24) as u16;
+    let pos = if step <= 12 { step } else { 24 - step };
+    let lead = pos;
+    let bar = 4u16;
+    let trail = 12u16.saturating_sub(pos);
+
+    let mut track = row![].width(Fill).height(2.0);
+    if lead > 0 {
+        track = track.push(space().width(Length::FillPortion(lead)).height(2.0));
+    }
+    track = track.push(
+        container(space())
+            .width(Length::FillPortion(bar))
+            .height(2.0)
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(tokens::PRIMARY)),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: tokens::RADIUS_FULL.into(),
+                },
+                ..container::Style::default()
+            }),
+    );
+    if trail > 0 {
+        track = track.push(space().width(Length::FillPortion(trail)).height(2.0));
+    }
+
+    container(track)
+        .width(Fill)
+        .height(2.0)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(tokens::SURFACE_WELL)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Calm loading indicator combining a thin `2px` progress bar with contextual status text.
+pub(super) fn view_loading_status<'a>(label: &'a str, tick: u8) -> Element<'a, Message> {
+    column![
+        view_loading_bar(tick),
+        text(label)
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::LABEL_MD.font)
+            .color(tokens::INK_SECONDARY),
+    ]
+    .spacing(tokens::SPACE_2)
+    .width(Fill)
+    .into()
 }
 
 pub(super) fn quiet_scrollbar_style(status: scrollable::Status) -> scrollable::Style {

@@ -15,7 +15,7 @@ use super::{AccountPickerOption, AccountRowStatus};
 use crate::app::widgets::{
     IconButtonStyle, default_identity_badge, field_label, hairline_rule, inline_status_strip,
     input_style, pick_list_menu_style, pick_list_style, preset_button_style,
-    secondary_button_style, tooltip_icon_button,
+    quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style, tooltip_icon_button,
 };
 use crate::app::{AppState, FocusTarget, Message};
 use crate::theme::{icons, tokens};
@@ -240,11 +240,13 @@ impl AppState {
                 top: tokens::CANVAS_GUTTER_TOP,
                 bottom: tokens::SPACE_12,
                 left: gutter_x,
-                right: gutter_x,
+                right: gutter_x + tokens::SPACE_3,
             }),
         )
         .width(Fill)
         .height(Fill)
+        .direction(quiet_vertical_scrollbar())
+        .style(|_theme, status| quiet_scrollbar_style(status))
         .into()
     }
 

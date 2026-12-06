@@ -6,7 +6,9 @@ use iced::widget::{button, column, container, mouse_area, opaque, row, scrollabl
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Shadow, window};
 use mail_core::domain::{AccountSummary, MailboxScope, StandardFolder};
 
-use super::super::widgets::{account_monogram, hairline_rule};
+use super::super::widgets::{
+    account_monogram, hairline_rule, quiet_scrollbar_style, quiet_vertical_scrollbar,
+};
 use super::super::{AppState, Message};
 use super::folder_icon;
 use crate::theme::{icons, tokens};
@@ -289,9 +291,14 @@ impl AppState {
                 .on_press(Message::AccountPopoverAddAccount),
         );
 
-        let bounded = container(scrollable(col).height(Length::Shrink))
-            .width(Fill)
-            .max_height(max_height);
+        let bounded = container(
+            scrollable(col)
+                .height(Length::Shrink)
+                .direction(quiet_vertical_scrollbar())
+                .style(|_theme, status| quiet_scrollbar_style(status)),
+        )
+        .width(Fill)
+        .max_height(max_height);
 
         popover_shell(bounded.into(), width)
     }

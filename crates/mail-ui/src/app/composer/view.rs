@@ -12,7 +12,8 @@ use mail_render::attachments::format_attachment_size;
 use super::{ComposerField, ComposerFocus, ComposerSaveStatus, ComposerState};
 use crate::app::widgets::{
     IconButtonStyle, field_label, hairline_rule, input_style, pick_list_menu_style,
-    pick_list_style, quiet_scrollbar_style, send_pill, tooltip_icon_button,
+    pick_list_style, quiet_scrollbar_style, quiet_vertical_scrollbar, send_pill,
+    tooltip_icon_button,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -152,8 +153,8 @@ impl AppState {
             .padding(Padding {
                 top: 10.0,
                 bottom: 10.0,
-                left: 0.0,
-                right: 0.0,
+                left: tokens::SPACE_3,
+                right: tokens::SPACE_3,
             })
             .style(|_theme, status| composer_line_input_style(status));
         let subject_row = row![
@@ -178,8 +179,8 @@ impl AppState {
             .padding(Padding {
                 top: tokens::SPACE_3,
                 bottom: tokens::SPACE_3,
-                left: 0.0,
-                right: 0.0,
+                left: tokens::SPACE_3,
+                right: tokens::SPACE_3,
             })
             .min_height(240.0)
             .style(composer_body_style);
@@ -207,9 +208,16 @@ impl AppState {
             );
         }
 
-        let middle_scroll = scrollable(middle)
+        let middle_padded = container(middle).width(Fill).padding(Padding {
+            top: 0.0,
+            bottom: tokens::SPACE_2,
+            left: 0.0,
+            right: tokens::SPACE_3,
+        });
+        let middle_scroll = scrollable(middle_padded)
             .width(Fill)
             .height(Fill)
+            .direction(quiet_vertical_scrollbar())
             .style(|_theme, status| quiet_scrollbar_style(status));
         root = root.push(middle_scroll);
         root = root.push(self.view_composer_bottom_bar(composer, button_size, focus));
@@ -255,42 +263,31 @@ impl AppState {
                 .find(|choice| &choice.identity_id == id)
                 .cloned()
         });
+        let focused = composer.focus == Some(ComposerFocus::From);
         let picker = pick_list(choices, selected, |choice: IdentityChoice| {
             Message::ComposerIdentitySelected(choice.identity_id)
         })
         .placeholder("From")
         .width(Fill)
         .padding(Padding {
-            top: 6.0,
-            bottom: 6.0,
-            left: 0.0,
-            right: 0.0,
+            top: 10.0,
+            bottom: 10.0,
+            left: tokens::SPACE_3,
+            right: tokens::SPACE_3,
         })
         .text_size(tokens::BODY_LG.size)
         .font(tokens::BODY_LG.font)
-        .style(|_theme, status| pick_list_style(status))
+        .style(move |_theme, status| {
+            let mut style = pick_list_style(status);
+            if focused {
+                style.border.color = tokens::PRIMARY;
+                style.border.width = tokens::FOCUS_RING_WIDTH;
+            }
+            style
+        })
         .menu_style(|_theme| pick_list_menu_style());
-        let focused = composer.focus == Some(ComposerFocus::From);
-        let picker_frame = container(picker)
-            .width(Fill)
-            .style(move |_theme| container::Style {
-                border: Border {
-                    color: if focused {
-                        tokens::PRIMARY
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: if focused {
-                        tokens::FOCUS_RING_WIDTH
-                    } else {
-                        0.0
-                    },
-                    radius: tokens::RADIUS_SM.into(),
-                },
-                ..container::Style::default()
-            });
 
-        row![composer_field_label("From"), picker_frame]
+        row![composer_field_label("From"), picker]
             .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)
             .width(Fill)
@@ -314,8 +311,8 @@ impl AppState {
             .padding(Padding {
                 top: 10.0,
                 bottom: 10.0,
-                left: 0.0,
-                right: 0.0,
+                left: tokens::SPACE_3,
+                right: tokens::SPACE_3,
             })
             .style(|_theme, status| composer_line_input_style(status));
 

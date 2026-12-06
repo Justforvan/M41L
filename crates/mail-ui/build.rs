@@ -5,8 +5,8 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/m41l.ico");
-        res.set("ProductName", "m41 mail");
-        res.set("FileDescription", "m41 mail");
+        res.set("ProductName", "M41L");
+        res.set("FileDescription", "M41L");
         res.set("InternalName", "m41-mail.exe");
         res.set("OriginalFilename", "m41-mail.exe");
         res.set("LegalCopyright", "GPL-3.0-only");

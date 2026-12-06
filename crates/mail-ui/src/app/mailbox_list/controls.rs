@@ -130,11 +130,16 @@ impl AppState {
             return Task::none();
         }
         self.mailbox.folder = folder;
+        self.mailbox.current_page = 0;
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.page = ThreadListPage::default();
         self.mailbox.draft_page = mail_core::domain::DraftListPage::default();
         self.mailbox.page_loaded = false;
+        self.mailbox.page_loading = false;
         self.mailbox.draft_page_loaded = false;
+        self.mailbox.draft_page_loading = false;
+        self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+        self.mailbox.draft_page_seq = self.mailbox.draft_page_seq.wrapping_add(1);
         self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(
             self.mailbox.scrollable_id.clone(),
@@ -162,15 +167,25 @@ impl AppState {
             }
             other => other,
         };
-        if self.mailbox.scope == scope && self.mailbox.page_loaded {
+        let already_loaded = if self.mailbox.folder == StandardFolder::Drafts {
+            self.mailbox.draft_page_loaded
+        } else {
+            self.mailbox.page_loaded
+        };
+        if self.mailbox.scope == scope && already_loaded {
             return Task::none();
         }
         self.mailbox.scope = scope;
+        self.mailbox.current_page = 0;
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.page = ThreadListPage::default();
         self.mailbox.draft_page = mail_core::domain::DraftListPage::default();
         self.mailbox.page_loaded = false;
+        self.mailbox.page_loading = false;
         self.mailbox.draft_page_loaded = false;
+        self.mailbox.draft_page_loading = false;
+        self.mailbox.page_seq = self.mailbox.page_seq.wrapping_add(1);
+        self.mailbox.draft_page_seq = self.mailbox.draft_page_seq.wrapping_add(1);
         self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(
             self.mailbox.scrollable_id.clone(),
@@ -185,22 +200,60 @@ impl AppState {
         if h.is_finite() && h > 0.0 {
             self.mailbox.viewport_height = h;
         }
-        if self.mailbox.folder == StandardFolder::Drafts {
-            if self.mailbox.needs_draft_window_fetch() {
-                self.reload_draft_page_task()
-            } else {
-                Task::none()
-            }
-        } else if self.mailbox.needs_window_fetch() {
-            self.reload_thread_page_task()
-        } else {
-            Task::none()
+        Task::none()
+    }
+
+    pub(in crate::app) fn handle_mailbox_prev_page(&mut self) -> Task<Message> {
+        if self.mailbox.current_page == 0 {
+            return Task::none();
         }
+        self.handle_mailbox_go_to_page(self.mailbox.current_page - 1)
+    }
+
+    pub(in crate::app) fn handle_mailbox_next_page(&mut self) -> Task<Message> {
+        let total_pages = self.mailbox.active_total_pages();
+        if self.mailbox.current_page.saturating_add(1) >= total_pages {
+            return Task::none();
+        }
+        self.handle_mailbox_go_to_page(self.mailbox.current_page + 1)
+    }
+
+    pub(in crate::app) fn handle_mailbox_go_to_page(&mut self, target_page: u64) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        let total_pages = self.mailbox.active_total_pages();
+        if total_pages == 0 {
+            return Task::none();
+        }
+        let clamped = target_page.min(total_pages - 1);
+        if clamped == self.mailbox.current_page {
+            return Task::none();
+        }
+        self.mailbox.floating_menu = None;
+        self.mailbox.current_page = clamped;
+        self.mailbox.scroll_offset_y = 0.0;
+        self.mailbox.clear_row_interactions();
+        let scroll_task = operation::scroll_to(
+            self.mailbox.scrollable_id.clone(),
+            AbsoluteOffset { x: 0.0, y: 0.0 },
+        );
+        let load_task = if self.mailbox.folder == StandardFolder::Drafts {
+            self.reload_draft_page_task()
+        } else {
+            self.reload_thread_page_task()
+        };
+        Task::batch([scroll_task, load_task])
     }
 
     pub(in crate::app) fn handle_logo_scroll_to_top(&mut self) -> Task<Message> {
         self.mailbox.floating_menu = None;
+        let was_past_first = self.mailbox.current_page > 0;
+        self.mailbox.current_page = 0;
         self.mailbox.scroll_offset_y = 0.0;
+        if was_past_first {
+            self.mailbox.clear_row_interactions();
+        }
         let scroll_task = operation::scroll_to(
             self.mailbox.scrollable_id.clone(),
             AbsoluteOffset { x: 0.0, y: 0.0 },
@@ -210,7 +263,7 @@ impl AppState {
         } else {
             self.mailbox.page.offset
         };
-        if loaded_offset > 0 {
+        if was_past_first || loaded_offset > 0 {
             let reload = if self.mailbox.folder == StandardFolder::Drafts {
                 self.reload_draft_page_task()
             } else {
@@ -310,6 +363,7 @@ impl AppState {
         {
             self.mailbox.page_loaded = false;
         }
+        self.mailbox.current_page = 0;
         self.mailbox.scroll_offset_y = 0.0;
         self.mailbox.clear_row_interactions();
         let scroll_task = operation::scroll_to(

@@ -1,47 +1,75 @@
 //! `Message` dispatch table for `AppState`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use iced::{Task, window};
 
-use mail_core::domain::StandardFolder;
-
-use super::{ActiveSurface, AppState, Message, flush_editors_and_shutdown, format_user_error};
+use super::{
+    ActiveSurface, AppState, Message, TitleBarPressOutcome, flush_editors_and_shutdown,
+    format_user_error,
+};
 
 impl AppState {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::WindowResized(size) => {
-                self.window_width = size.width;
-                if size.height.is_finite() && size.height > 0.0 {
-                    self.mailbox.viewport_height = size.height;
-                }
-                if self.surface == ActiveSurface::MailboxList {
-                    if self.mailbox.folder == StandardFolder::Drafts
-                        && self.mailbox.needs_draft_window_fetch()
-                    {
-                        return self.reload_draft_page_task();
-                    }
-                    if self.mailbox.folder != StandardFolder::Drafts
-                        && self.mailbox.needs_window_fetch()
-                    {
-                        return self.reload_thread_page_task();
-                    }
+            Message::WindowOpened(id) => {
+                self.window_id = Some(id);
+                window::is_maximized(id).map(Message::WindowMaximizedState)
+            }
+            Message::WindowIdResolved(id) => {
+                if self.window_id.is_none()
+                    && let Some(id) = id
+                {
+                    self.window_id = Some(id);
+                    return window::is_maximized(id).map(Message::WindowMaximizedState);
                 }
                 Task::none()
             }
-            Message::CloseRequested(window_id) => {
-                if self.shutting_down {
+            Message::WindowResized(size) => {
+                self.window_width = size.width;
+                if size.height.is_finite() && size.height > 0.0 {
+                    self.mailbox.viewport_height =
+                        (size.height - crate::theme::tokens::TITLE_BAR_HEIGHT).max(1.0);
+                }
+                if let Some(id) = self.window_id {
+                    window::is_maximized(id).map(Message::WindowMaximizedState)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WindowMaximizedState(maximized) => {
+                self.window_maximized = maximized;
+                Task::none()
+            }
+            Message::TitleBarPressed => match self.handle_title_bar_pressed_at(Instant::now()) {
+                TitleBarPressOutcome::Drag => self.with_window_id(window::drag),
+                TitleBarPressOutcome::ToggleMaximize => self.handle_title_bar_toggle_maximize(),
+            },
+            Message::TitleBarMinimize => self.with_window_id(|id| window::minimize(id, true)),
+            Message::TitleBarToggleMaximize => self.handle_title_bar_toggle_maximize(),
+            Message::TitleBarClose => {
+                if let Some(id) = self.window_id {
+                    self.handle_close_requested(id)
+                } else {
+                    self.with_window_id(|id| Task::done(Message::CloseRequested(id)))
+                }
+            }
+            Message::TitleBarCloseHovered(hovered) => {
+                self.titlebar_close_hovered = hovered;
+                Task::none()
+            }
+            Message::WindowDragResize(direction) => {
+                if self.window_maximized {
                     return Task::none();
                 }
-                self.shutting_down = true;
-                let (composer_plan, quick_reply_plan) = self.editor_close_plans();
-                let core = Arc::clone(&self.core);
-                Task::perform(
-                    flush_editors_and_shutdown(core, composer_plan, quick_reply_plan),
-                    move |res| Message::ShutdownCompleted(window_id, res),
-                )
+                self.with_window_id(move |id| window::drag_resize(id, direction))
             }
+            Message::LoadingAnimationTick => {
+                self.loading_tick = self.loading_tick.wrapping_add(1);
+                Task::none()
+            }
+            Message::CloseRequested(window_id) => self.handle_close_requested(window_id),
             Message::ShutdownCompleted(window_id, result) => {
                 if let Err(err) = result {
                     tracing::error!(target: "mail_ui::shutdown", "graceful_shutdown_failed={err}");
@@ -83,7 +111,9 @@ impl AppState {
                 Task::none()
             }
             Message::ToggleServers => {
-                self.sign_in.servers_expanded = !self.sign_in.servers_expanded;
+                if !self.sign_in.connecting {
+                    self.sign_in.servers_expanded = !self.sign_in.servers_expanded;
+                }
                 Task::none()
             }
             Message::ImapHostChanged(val) => {
@@ -246,9 +276,10 @@ impl AppState {
                 Task::none()
             }
             Message::ManualSyncRequested => {
-                if self.shutting_down || self.modal.is_some() {
+                if self.shutting_down || self.modal.is_some() || self.is_active_scope_syncing() {
                     return Task::none();
                 }
+                self.manual_sync_pending = true;
                 let core = Arc::clone(&self.core);
                 Task::perform(
                     async move {
@@ -260,6 +291,7 @@ impl AppState {
                 )
             }
             Message::ManualSyncCompleted(res) => {
+                self.manual_sync_pending = false;
                 if let Err(err) = res {
                     self.error_banner = Some(err);
                 }
@@ -293,6 +325,9 @@ impl AppState {
             Message::SelectMailboxScope(scope) => self.handle_select_mailbox_scope(scope),
             Message::AccountPopoverAddAccount => self.handle_open_add_account_from_mailbox(),
             Message::MailboxScrolled(viewport) => self.handle_mailbox_scrolled(viewport),
+            Message::MailboxPrevPage => self.handle_mailbox_prev_page(),
+            Message::MailboxNextPage => self.handle_mailbox_next_page(),
+            Message::MailboxGoToPage(page) => self.handle_mailbox_go_to_page(page),
             Message::LogoScrollToTop => self.handle_logo_scroll_to_top(),
             Message::ComposeRequested => self.handle_compose_requested(),
             Message::ComposerStaleDiscardFinished => Task::none(),
@@ -498,5 +533,36 @@ impl AppState {
                 self.handle_attachment_saved(seq, attachment_id, result)
             }
         }
+    }
+
+    fn handle_close_requested(&mut self, window_id: window::Id) -> Task<Message> {
+        if self.shutting_down {
+            return Task::none();
+        }
+        self.shutting_down = true;
+        let (composer_plan, quick_reply_plan) = self.editor_close_plans();
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            flush_editors_and_shutdown(core, composer_plan, quick_reply_plan),
+            move |res| Message::ShutdownCompleted(window_id, res),
+        )
+    }
+
+    fn with_window_id<F>(&self, op: F) -> Task<Message>
+    where
+        F: Fn(window::Id) -> Task<Message> + Send + 'static,
+    {
+        if let Some(id) = self.window_id {
+            op(id)
+        } else {
+            window::oldest().then(move |id| id.map_or_else(Task::none, &op))
+        }
+    }
+
+    fn handle_title_bar_toggle_maximize(&mut self) -> Task<Message> {
+        self.with_window_id(|id| {
+            window::toggle_maximize(id)
+                .chain(window::is_maximized(id).map(Message::WindowMaximizedState))
+        })
     }
 }

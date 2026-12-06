@@ -2176,7 +2176,7 @@ async fn quick_reply_keyboard_subscription_maps_tab_to_dock_focus() {
     let win = window::Id::unique();
     let messages = {
         let mut recipes = subscription::into_recipes(state.subscription());
-        assert_eq!(recipes.len(), 4, "dock listener must attach");
+        assert_eq!(recipes.len(), 5, "dock listener must attach");
         let listener = recipes.pop().expect("keyboard listener recipe");
         let input = stream::iter([subscription::Event::Interaction {
             window: win,
@@ -2968,6 +2968,134 @@ async fn stale_quick_reply_discard_completion_skips_the_leave() {
     assert!(state.message_view.quick_reply.pending_leave.is_none());
     assert!(state.message_view.quick_reply.draft.is_none());
     assert_eq!(state.surface, ActiveSurface::MailboxList);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn format_message_timestamp_handles_positive_negative_zero_half_hour_and_invalid_fallbacks() {
+    use crate::app::message_view::format_message_timestamp_in_tz;
+
+    let tz_plus8 = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+    let tz_plus530 = jiff::tz::TimeZone::fixed(
+        jiff::tz::Offset::from_seconds(5 * 3600 + 30 * 60).expect("valid +5:30 offset"),
+    );
+    let tz_utc = jiff::tz::TimeZone::UTC;
+    let tz_minus5 = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+    let tz_minus330 = jiff::tz::TimeZone::fixed(
+        jiff::tz::Offset::from_seconds(-(3 * 3600 + 30 * 60)).expect("valid -3:30 offset"),
+    );
+
+    assert_eq!(
+        format_message_timestamp_in_tz("2026-12-03T04:12:00Z", 0, &tz_plus8),
+        "Thursday, 3 December 2026 (12:12 UTC+8)"
+    );
+    assert_eq!(
+        format_message_timestamp_in_tz("2026-12-03T04:12:00Z", 0, &tz_plus530),
+        "Thursday, 3 December 2026 (09:42 UTC+5:30)"
+    );
+    assert_eq!(
+        format_message_timestamp_in_tz("2026-12-03T04:12:00Z", 0, &tz_utc),
+        "Thursday, 3 December 2026 (04:12 UTC+0)"
+    );
+    assert_eq!(
+        format_message_timestamp_in_tz("2026-12-03T04:12:00Z", 0, &tz_minus5),
+        "Wednesday, 2 December 2026 (23:12 UTC-5)"
+    );
+    assert_eq!(
+        format_message_timestamp_in_tz("2026-12-03T04:12:00Z", 0, &tz_minus330),
+        "Thursday, 3 December 2026 (00:42 UTC-3:30)"
+    );
+
+    let ts_ms = "2026-12-03T04:12:00Z"
+        .parse::<jiff::Timestamp>()
+        .expect("ts")
+        .as_millisecond();
+    assert_eq!(
+        format_message_timestamp_in_tz("", ts_ms, &tz_plus8),
+        "Thursday, 3 December 2026 (12:12 UTC+8)"
+    );
+    assert_eq!(
+        format_message_timestamp_in_tz("not-a-date", ts_ms, &tz_plus8),
+        "Thursday, 3 December 2026 (12:12 UTC+8)"
+    );
+
+    assert_eq!(
+        format_message_timestamp_in_tz("  invalid-timestamp  ", 0, &tz_plus8),
+        "invalid-timestamp"
+    );
+}
+
+#[tokio::test]
+async fn message_view_renders_centered_responsive_layouts_and_loading_states() {
+    let (root, _paths, core, mut state) = state_with_account("ui-msg-view-responsive").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let thread_id = ThreadId::new_v7();
+    let msg_id = MessageId::new_v7();
+
+    state.surface = ActiveSurface::MessageView;
+    state.message_view.loading = true;
+    assert!(state.has_active_loading());
+    for w in [640.0, 720.0, 1040.0, 1440.0, 1920.0] {
+        let _ = state.update(Message::WindowResized(Size::new(w, 900.0)));
+        let _ = state.view();
+    }
+
+    state.message_view.loading = false;
+    state.message_view.detail = Some(sample_detail(
+        &account_id,
+        &thread_id,
+        &msg_id,
+        MessageBodyState::HeadersOnly,
+        false,
+    ));
+    state
+        .message_view
+        .body_statuses
+        .insert(msg_id.clone(), MessageBodyFetchStatus::Fetching);
+    assert!(state.has_active_loading());
+    let _ = state.view();
+
+    state
+        .message_view
+        .body_statuses
+        .insert(msg_id.clone(), MessageBodyFetchStatus::Offline);
+    assert!(!state.has_active_loading());
+
+    state.message_view.detail = Some(sample_detail(
+        &account_id,
+        &thread_id,
+        &msg_id,
+        MessageBodyState::Cached,
+        false,
+    ));
+    assert!(!state.has_active_loading());
+    for w in [640.0, 720.0, 1040.0, 1440.0, 1920.0] {
+        let _ = state.update(Message::WindowResized(Size::new(w, 900.0)));
+        let _ = state.view();
+    }
+
+    // Cached HTML message in Preparing state activates loading ticks, clearing in plain-text mode.
+    let mut html_detail = sample_detail(
+        &account_id,
+        &thread_id,
+        &msg_id,
+        MessageBodyState::Cached,
+        false,
+    );
+    html_detail.messages[0].raw_html = Some(String::from("<p>Hello</p>"));
+    state.message_view.detail = Some(html_detail);
+    state
+        .message_view
+        .html_states
+        .insert(msg_id.clone(), crate::app::message_view::MessageHtmlState::Preparing);
+    assert!(state.has_active_loading());
+    let _ = state.view();
+
+    state.message_view.plain_text_mode = true;
+    assert!(!state.has_active_loading());
+    let _ = state.view();
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

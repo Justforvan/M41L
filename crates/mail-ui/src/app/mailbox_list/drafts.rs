@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use iced::Task;
+use iced::widget::operation;
+use iced::widget::scrollable::AbsoluteOffset;
 use mail_core::domain::{DraftId, DraftKind};
 
 use crate::app::{AppState, Message, format_user_error};
@@ -74,6 +76,7 @@ impl AppState {
         match result {
             Ok(()) => {
                 self.error_banner = None;
+                let mut clamped_page = false;
                 if let Some(pos) = self
                     .mailbox
                     .draft_page
@@ -84,6 +87,15 @@ impl AppState {
                     self.mailbox.draft_page.rows.remove(pos);
                     self.mailbox.draft_page.total_count =
                         self.mailbox.draft_page.total_count.saturating_sub(1);
+                    let clamped = super::MailboxListState::clamp_page_for(
+                        self.mailbox.current_page,
+                        self.mailbox.draft_page.total_count,
+                    );
+                    if clamped != self.mailbox.current_page {
+                        self.mailbox.current_page = clamped;
+                        self.mailbox.scroll_offset_y = 0.0;
+                        clamped_page = true;
+                    }
                 }
                 self.mailbox.folder_counts.drafts =
                     self.mailbox.folder_counts.drafts.saturating_sub(1);
@@ -91,10 +103,17 @@ impl AppState {
                     self.mailbox.focused_draft_row = None;
                     self.mailbox.focused_draft_discard = false;
                 }
-                Task::batch([
+                let mut tasks = vec![
                     self.reload_draft_page_task(),
                     self.reload_mailbox_counts_task(),
-                ])
+                ];
+                if clamped_page {
+                    tasks.push(operation::scroll_to(
+                        self.mailbox.scrollable_id.clone(),
+                        AbsoluteOffset { x: 0.0, y: 0.0 },
+                    ));
+                }
+                Task::batch(tasks)
             }
             Err(err) => {
                 self.error_banner = Some(err);
