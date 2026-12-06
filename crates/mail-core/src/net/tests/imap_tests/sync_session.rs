@@ -398,6 +398,8 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
                 format!("{tag} OK [COPYUID 7 10 31] COPY\r\n")
             } else if upper.starts_with("UID EXPUNGE 10") {
                 format!("* 1 EXPUNGE\r\n{tag} OK EXPUNGE\r\n")
+            } else if upper.starts_with("APPEND \"REJECTAPPEND\"") {
+                format!("{tag} NO [CANNOT] append refused\r\n")
             } else if upper.starts_with("APPEND ") {
                 if let Some(open) = trimmed.rfind('{')
                     && let Some(close) = trimmed.rfind('}')
@@ -481,6 +483,16 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
         )
         .await;
     assert!(append_ok.is_ok(), "APPEND success must map to Ok");
+    let append_rejected = session
+        .append_message(
+            "RejectAppend",
+            b"From: a@example.test\r\nTo: b@example.test\r\nSubject: x\r\n\r\nBody\r\n",
+        )
+        .await;
+    assert!(matches!(
+        append_rejected,
+        Err(CoreError::ConnectionFailed { reason: "imap_command_rejected", .. })
+    ));
     let missing = session.select_mailbox_rw("Missing").await;
     assert!(matches!(
         missing,

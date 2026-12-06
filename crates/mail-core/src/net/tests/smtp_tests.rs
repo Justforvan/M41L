@@ -658,6 +658,91 @@ async fn drive_mock_smtp_send<S>(
     }
 }
 
+async fn send_with_smtp_password(
+    backend: &LettreSmtpBackend,
+    account_id: &AccountId,
+    port: u16,
+    password: &str,
+) {
+    backend
+        .send_raw(SmtpSendRequest {
+            account_id: account_id.clone(),
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new(password.to_owned()),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: x\r\n\r\nx\r\n".to_vec(),
+        })
+        .await
+        .expect("send raw");
+}
+
+#[tokio::test]
+async fn smtp_drop_account_rebuilds_the_pooled_transport_with_new_credentials() {
+    let acceptor = test_tls_acceptor();
+    let backend = LettreSmtpBackend::with_test_root_cert(
+        Duration::from_secs(5),
+        TEST_SELF_SIGNED_CERT_DER.to_vec(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let acc = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let mut handlers = Vec::new();
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let tls = acc.accept(tcp).await.expect("tls accept");
+            let captured = Arc::clone(&captured_srv);
+            handlers.push(tokio::spawn(async move {
+                drive_mock_smtp_send(
+                    tls,
+                    captured,
+                    true,
+                    "235 Authentication successful\r\n",
+                    "250 2.1.5 Ok\r\n",
+                )
+                .await;
+            }));
+        }
+        for handler in handlers {
+            let _ = handler.await;
+        }
+    });
+
+    let account_id = AccountId::new_v7();
+    send_with_smtp_password(&backend, &account_id, port, "old-pass").await;
+    backend.drop_account(&account_id);
+    send_with_smtp_password(&backend, &account_id, port, "new-pass").await;
+    drop(backend);
+    srv.abort();
+    let _ = srv.await;
+
+    let lines = captured.lock().await;
+    let auths: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.starts_with("AUTH PLAIN "))
+        .collect();
+    assert_eq!(
+        auths.len(),
+        2,
+        "drop_account must force a fresh authenticated connection: {lines:?}"
+    );
+    assert_eq!(
+        auths[0],
+        "AUTH PLAIN AGFsaWNlQGV4YW1wbGUudGVzdABvbGQtcGFzcw=="
+    );
+    assert_eq!(
+        auths[1],
+        "AUTH PLAIN AGFsaWNlQGV4YW1wbGUudGVzdABuZXctcGFzcw=="
+    );
+}
+
 #[tokio::test]
 async fn smtp_send_raw_uses_the_explicit_envelope_and_maps_550_to_a_permanent_failure() {
     let acceptor = test_tls_acceptor();
@@ -704,6 +789,17 @@ async fn smtp_send_raw_uses_the_explicit_envelope_and_maps_550_to_a_permanent_fa
         .expect("send raw");
     let _ = srv.await;
 
+    {
+        let lines = captured.lock().await;
+        let auth = lines
+            .iter()
+            .find(|line| line.starts_with("AUTH PLAIN "))
+            .expect("AUTH PLAIN line");
+        assert_eq!(
+            auth, "AUTH PLAIN AGFsaWNlQGV4YW1wbGUudGVzdABzZWNyZXQtcGFzcw==",
+            "the pool must authenticate with the request credentials"
+        );
+    }
     let wire = captured.lock().await.join("\r\n").to_ascii_uppercase();
     assert!(wire.contains("MAIL FROM:<BOUNCE@EXAMPLE.TEST>"), "{wire}");
     assert!(wire.contains("RCPT TO:<TO@EXAMPLE.TEST>"), "{wire}");

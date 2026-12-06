@@ -603,6 +603,12 @@ async fn complete_local_sent(
         }
     };
 
+    if !inserted {
+        let paths = ctx.paths.clone();
+        let acct = ctx.account_id.clone();
+        let mid = message_id.clone();
+        let _ = tokio::task::spawn_blocking(move || paths.purge_message_blobs(&acct, &mid)).await;
+    }
     if !inserted || auto_saves_sent {
         let paths = ctx.paths.clone();
         let acct = ctx.account_id.clone();

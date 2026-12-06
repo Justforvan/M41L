@@ -833,6 +833,12 @@ async fn sync_sent_before_local_completion_does_not_duplicate() {
     )
     .await;
     let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let attachment_source = ctx.root.join("sent-race-attachment.txt");
+    std::fs::write(&attachment_source, b"race-attachment").expect("write attachment");
+    ctx.core
+        .add_draft_attachment_from_path(&draft_id, attachment_source)
+        .await
+        .expect("add attachment");
     let item = ctx
         .core
         .send_draft(ctx.send_request(draft_id))
@@ -923,6 +929,19 @@ async fn sync_sent_before_local_completion_does_not_duplicate() {
             .outbox_blob_dir(&ctx.account_id, &item.outbox_id),
     )
     .await;
+    let blob_root = ctx.paths.blobs_dir().join(ctx.account_id.as_str());
+    let leftovers: Vec<_> = std::fs::read_dir(&blob_root)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "no orphan message attachment blobs after the synced Sent copy wins: {leftovers:?}"
+    );
 
     ctx.finish().await;
 }

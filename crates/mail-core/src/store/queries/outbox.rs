@@ -571,7 +571,8 @@ impl SqliteStore {
                 && let Some(dest_uidvalidity) = dest_uidvalidity
             {
                 conn.execute(
-                    "UPDATE messages SET remote_folder_name = ?1, uidvalidity = ?2, uid = ?3, \
+                    "UPDATE messages SET remote_folder_name = ?1, uidvalidity = ?2, \
+                            uid = CASE WHEN ?3 IS NULL AND uidvalidity = ?2 THEN uid ELSE ?3 END, \
                             standard_folder = 'sent', updated_at_ms = ?4 \
                      WHERE message_id = ?5",
                     params![

@@ -360,6 +360,70 @@ async fn pending_append_skips_append_when_the_sent_copy_already_exists() {
 }
 
 #[tokio::test]
+async fn append_completion_keeps_an_existing_uid_when_the_search_cannot_pick_one() {
+    let mut state = mock_state(Vec::new(), false);
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "append-keep-uid",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+
+    {
+        let conn = harness.db();
+        seed_local_sent_row(&conn, &harness.acct_id, "Local sent body");
+        conn.execute(
+            "UPDATE messages SET remote_folder_name = 'Sent', uidvalidity = ?1, uid = 1 \
+             WHERE message_id = ?2",
+            rusqlite::params![SENT_UV, LOCAL_MESSAGE_ID],
+        )
+        .expect("bind local sent coordinates");
+    }
+    {
+        let mut state = harness.imap.state.lock().unwrap();
+        state
+            .folders
+            .get_mut("Sent")
+            .unwrap()
+            .messages
+            .push(mock_msg(1, Some(LOCAL_RFC_ID), "Local sent subject", false));
+    }
+
+    let outbox_id = OutboxId::new_v7();
+    let eml = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Local sent subject\r\nMessage-ID: <local-sent@example.com>\r\n\r\nBody\r\n";
+    seed_pending_append(&harness, &outbox_id, Some(LOCAL_MESSAGE_ID), eml);
+
+    let _ = harness.sync_once().await;
+
+    let log = harness.ops_log();
+    assert!(
+        !log.iter().any(|entry| entry == "APPEND Sent"),
+        "the already-synced copy must not be appended again: {log:?}"
+    );
+    let conn = harness.db();
+    assert_eq!(pending_count(&conn), 0, "the append op completes");
+    let uid: Option<u32> = conn
+        .query_row(
+            "SELECT uid FROM messages WHERE message_id = ?1",
+            rusqlite::params![LOCAL_MESSAGE_ID],
+            |row| row.get(0),
+        )
+        .expect("read local sent uid");
+    assert_eq!(
+        uid,
+        Some(1),
+        "completion must not clear an already-bound uid"
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn append_lookup_failure_defers_without_appending_a_duplicate() {
     let mut state = mock_state(Vec::new(), false);
     state.folders.insert(
