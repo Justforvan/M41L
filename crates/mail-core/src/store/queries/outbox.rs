@@ -266,6 +266,27 @@ impl SqliteStore {
         .await
     }
 
+    /// Maps an account's still-`sending` rows to `uncertain` after its worker was stopped and
+    /// account removal failed, so the rows stay visible and actionable instead of stranded.
+    pub(crate) async fn recover_stranded_sending_outbox(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<usize, CoreError> {
+        let acct = account_id.clone();
+        let now = Timestamp::now();
+        self.write_immediate("recover_stranded_sending_outbox", move |conn| {
+            let changed = conn.execute(
+                "UPDATE outbox_items SET state = 'uncertain', error_code = NULL, \
+                        error_class = 'outbox_interrupted_during_send', updated_at = ?1, \
+                        updated_at_ms = ?2 \
+                 WHERE account_id = ?3 AND state = 'sending'",
+                params![now.to_string(), now.as_millisecond(), acct.as_str()],
+            )?;
+            Ok(changed)
+        })
+        .await
+    }
+
     /// Deletes a `sending`/`uncertain` row when a local Sent copy with the same Message-ID exists.
     pub async fn reconcile_outbox_if_sent(
         &self,

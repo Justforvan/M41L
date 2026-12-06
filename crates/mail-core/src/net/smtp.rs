@@ -362,7 +362,8 @@ fn map_send_failure(err: &lettre::transport::smtp::Error) -> SmtpFailure {
         };
     }
     // A connect-level failure happens before any SMTP command, so the message was never accepted.
-    if is_pre_data_connect_failure(err) {
+    // lettre also wraps TLS handshake failures as `Kind::Connection`; keep those out of this class.
+    if !is_tls_error_chain(err) && is_pre_data_connect_failure(err) {
         return SmtpFailure {
             code: None,
             class: "smtp_network",

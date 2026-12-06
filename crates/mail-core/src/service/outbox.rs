@@ -171,6 +171,26 @@ impl OutboxSupervisor {
     /// Clears the removal stop marker and resubmits Pending rows when Step 2 fails and the
     /// account continues to exist.
     pub async fn resume_account(&self, account_id: &AccountId) {
+        // Recover before clearing the stop marker so a concurrently dispatched send cannot be swept.
+        let recovered = {
+            let guard = self.store.lock().await;
+            match guard.as_ref() {
+                Some(store) => store.recover_stranded_sending_outbox(account_id).await,
+                None => return,
+            }
+        };
+        match recovered {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = self.refresh_tx.send(RefreshSignal::SnapshotChanged);
+            }
+            Err(err) => tracing::warn!(
+                target: "mail_core::outbox",
+                account_id = %account_id,
+                error = %err,
+                "outbox_resume_recovery_failed"
+            ),
+        }
         self.stopped_accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
