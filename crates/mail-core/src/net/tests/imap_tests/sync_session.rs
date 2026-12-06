@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use super::{test_tls_acceptor, test_trusted_client_config};
@@ -398,6 +398,30 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
                 format!("{tag} OK [COPYUID 7 10 31] COPY\r\n")
             } else if upper.starts_with("UID EXPUNGE 10") {
                 format!("* 1 EXPUNGE\r\n{tag} OK EXPUNGE\r\n")
+            } else if upper.starts_with("APPEND ") {
+                if let Some(open) = trimmed.rfind('{')
+                    && let Some(close) = trimmed.rfind('}')
+                    && let Ok(len) = trimmed[open + 1..close].parse::<usize>()
+                {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"+ ready for literal\r\n")
+                        .await;
+                    let _ = reader.get_mut().flush().await;
+                    let mut literal = vec![0u8; len + 2];
+                    match reader.read_exact(&mut literal).await {
+                        Ok(_) => {
+                            received_srv.lock().unwrap().push(format!(
+                                "APPEND-LITERAL:{}",
+                                String::from_utf8_lossy(&literal[..len])
+                            ));
+                            format!("{tag} OK APPEND completed\r\n")
+                        }
+                        Err(_) => break,
+                    }
+                } else {
+                    format!("{tag} NO [CANNOT] append refused\r\n")
+                }
             } else if upper == "LOGOUT" {
                 let _ = reader
                     .get_mut()
@@ -450,6 +474,13 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
         rejected,
         Err(CoreError::ConnectionFailed { reason: "imap_command_rejected", .. })
     ));
+    let append_ok = session
+        .append_message(
+            "Sent",
+            b"From: a@example.test\r\nTo: b@example.test\r\nSubject: x\r\n\r\nBody\r\n",
+        )
+        .await;
+    assert!(append_ok.is_ok(), "APPEND success must map to Ok");
     let missing = session.select_mailbox_rw("Missing").await;
     assert!(matches!(
         missing,
@@ -484,6 +515,16 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
     }
     assert!(!log.iter().any(|l| l.eq_ignore_ascii_case("EXPUNGE")), "never a plain EXPUNGE");
     assert!(!log.iter().any(|l| l.contains("bad")), "invalid Message-ID never sent");
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("APPEND \"Sent\" (\\Seen) {") && l.ends_with('}')),
+        "APPEND must target the Sent mailbox with the Seen flag: {log:?}"
+    );
+    assert!(
+        log.iter().any(|l| l
+            == "APPEND-LITERAL:From: a@example.test\r\nTo: b@example.test\r\nSubject: x\r\n\r\nBody\r\n"),
+        "APPEND must send the exact EML bytes: {log:?}"
+    );
 }
 
 #[tokio::test]

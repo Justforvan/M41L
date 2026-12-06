@@ -219,6 +219,30 @@ impl SqliteStore {
             .await
     }
 
+    /// Lists the ids of an account's outbox rows that are still `pending`, oldest first.
+    pub async fn list_pending_outbox_ids(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<OutboxId>, CoreError> {
+        let acct = account_id.clone();
+        self.read_pool
+            .read("list_pending_outbox_ids", move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT outbox_id FROM outbox_items \
+                     WHERE account_id = ?1 AND state = 'pending' \
+                     ORDER BY created_at_ms ASC, outbox_id ASC",
+                )?;
+                stmt.query_map(params![acct.as_str()], |row| row.get::<_, String>(0))?
+                    .map(|raw| {
+                        raw.and_then(|raw| {
+                            OutboxId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)
+                        })
+                    })
+                    .collect()
+            })
+            .await
+    }
+
     /// Inserts a Pending outbox row and deletes its draft in one `BEGIN IMMEDIATE` transaction.
     pub async fn insert_outbox_and_delete_draft(
         &self,
@@ -350,8 +374,9 @@ impl SqliteStore {
     }
 
     /// Inserts the local Sent message, deletes the outbox row, and optionally enqueues one
-    /// durable `append_to_sent` op in one transaction.
-    pub async fn complete_outbox_send(&self, done: CompleteOutboxSend) -> Result<(), CoreError> {
+    /// durable `append_to_sent` op in one transaction. Returns `false` when a synced Sent copy
+    /// already exists and the local row is not inserted.
+    pub async fn complete_outbox_send(&self, done: CompleteOutboxSend) -> Result<bool, CoreError> {
         self.write_immediate_core("complete_outbox_send", move |conn| {
             let state: Option<String> = conn
                 .query_row(
@@ -369,6 +394,27 @@ impl SqliteStore {
                     op: "complete_outbox_send",
                     reason: "outbox_not_sending",
                 });
+            }
+
+            // Sync can ingest the provider-saved Sent copy before this completion commits.
+            let existing_remote_sent: Option<String> = conn
+                .query_row(
+                    "SELECT message_id FROM messages \
+                     WHERE account_id = ?1 AND standard_folder = 'sent' \
+                       AND rfc_message_id = ?2 AND uid IS NOT NULL \
+                     ORDER BY message_id ASC LIMIT 1",
+                    params![done.account_id.as_str(), done.rfc_message_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+            if existing_remote_sent.is_some() {
+                conn.execute(
+                    "DELETE FROM outbox_items WHERE outbox_id = ?1",
+                    params![done.outbox_id.as_str()],
+                )
+                .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+                return Ok(false);
             }
 
             let now = Timestamp::now();
@@ -489,7 +535,7 @@ impl SqliteStore {
                 .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
             }
 
-            Ok(())
+            Ok(true)
         })
         .await
     }

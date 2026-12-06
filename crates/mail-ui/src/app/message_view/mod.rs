@@ -1316,6 +1316,7 @@ impl AppState {
         if state.preparing
             || state.promoting
             || state.expand_pending
+            || state.pending_leave.is_some()
             || state.sending
             || state.save_status == ComposerSaveStatus::Saving
             || state.draft.is_none()

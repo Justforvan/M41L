@@ -600,7 +600,7 @@ impl CoreHandle {
             if let Err(db_err) = delete_res {
                 drop(fence_guard);
                 sync_supervisor.ensure_worker(acct_id.clone()).await;
-                outbox_supervisor.resume_account(&acct_id);
+                outbox_supervisor.resume_account(&acct_id).await;
                 removal_hook.resume_account(&acct_id).await;
                 return Err(db_err);
             }

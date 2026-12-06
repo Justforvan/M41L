@@ -156,12 +156,33 @@ impl OutboxSupervisor {
         self.smtp.drop_account(account_id);
     }
 
-    /// Clears the removal stop marker when Step 2 fails and the account continues to exist.
-    pub fn resume_account(&self, account_id: &AccountId) {
+    /// Clears the removal stop marker and resubmits Pending rows when Step 2 fails and the
+    /// account continues to exist.
+    pub async fn resume_account(&self, account_id: &AccountId) {
         self.stopped_accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(account_id);
+        let pending = {
+            let guard = self.store.lock().await;
+            match guard.as_ref() {
+                Some(store) => store.list_pending_outbox_ids(account_id).await,
+                None => return,
+            }
+        };
+        match pending {
+            Ok(pending) => {
+                for outbox_id in pending {
+                    self.submit(account_id.clone(), outbox_id).await;
+                }
+            }
+            Err(err) => tracing::warn!(
+                target: "mail_core::outbox",
+                account_id = %account_id,
+                error = %err,
+                "outbox_resume_pending_load_failed"
+            ),
+        }
     }
 
     /// Drops the pooled transport after connection edits without restarting an idle worker.
@@ -272,23 +293,70 @@ async fn process_outbox_item(
                 reason: "core_shut_down",
             });
         };
-        store.load_account_summary(&ctx.account_id).await?
+        store.load_account_summary(&ctx.account_id).await
     };
-    let Some(account) = account else {
-        fail_item(ctx, outbox_id, None, "account_missing", OutboxState::Failed).await;
-        return Ok(());
+    let account = match account {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            fail_item(ctx, outbox_id, None, "account_missing", OutboxState::Failed).await;
+            return Ok(());
+        }
+        Err(err) => {
+            fail_item(ctx, outbox_id, None, "account_load", OutboxState::Failed).await;
+            tracing::warn!(
+                target: "mail_core::outbox",
+                account_id = %ctx.account_id,
+                outbox_id = %outbox_id,
+                error = %err,
+                "outbox_account_load_failed"
+            );
+            return Ok(());
+        }
     };
 
     let eml = {
         let paths = ctx.paths.clone();
         let acct = ctx.account_id.clone();
         let id = outbox_id.clone();
-        tokio::task::spawn_blocking(move || paths.read_outbox_eml_verified(&acct, &id))
-            .await
-            .map_err(|_| CoreError::Runtime {
-                op: "outbox_send",
-                reason: "eml_read_task_panicked",
-            })??
+        tokio::task::spawn_blocking(move || paths.read_outbox_eml_verified(&acct, &id)).await
+    };
+    let eml = match eml {
+        Ok(Ok(eml)) => eml,
+        Ok(Err(err)) => {
+            fail_item(
+                ctx,
+                outbox_id,
+                None,
+                "outbox_local_read",
+                OutboxState::Failed,
+            )
+            .await;
+            tracing::warn!(
+                target: "mail_core::outbox",
+                account_id = %ctx.account_id,
+                outbox_id = %outbox_id,
+                error = %err,
+                "outbox_local_read_failed"
+            );
+            return Ok(());
+        }
+        Err(_) => {
+            fail_item(
+                ctx,
+                outbox_id,
+                None,
+                "outbox_local_read",
+                OutboxState::Failed,
+            )
+            .await;
+            tracing::warn!(
+                target: "mail_core::outbox",
+                account_id = %ctx.account_id,
+                outbox_id = %outbox_id,
+                "outbox_local_read_task_panicked"
+            );
+            return Ok(());
+        }
     };
     let Some(eml) = eml else {
         fail_item(
@@ -523,21 +591,25 @@ async fn complete_local_sent(
         };
         store.complete_outbox_send(done).await
     };
-    if let Err(err) = complete_result {
-        let paths = ctx.paths.clone();
-        let acct = ctx.account_id.clone();
-        let mid = message_id.clone();
-        let _ = tokio::task::spawn_blocking(move || paths.purge_message_blobs(&acct, &mid)).await;
-        return Err(err);
-    }
+    let inserted = match complete_result {
+        Ok(inserted) => inserted,
+        Err(err) => {
+            let paths = ctx.paths.clone();
+            let acct = ctx.account_id.clone();
+            let mid = message_id.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || paths.purge_message_blobs(&acct, &mid)).await;
+            return Err(err);
+        }
+    };
 
-    if auto_saves_sent {
+    if !inserted || auto_saves_sent {
         let paths = ctx.paths.clone();
         let acct = ctx.account_id.clone();
         let oid = item.outbox_id.clone();
         let _ = tokio::task::spawn_blocking(move || paths.purge_outbox_blobs(&acct, &oid)).await;
     }
-    Ok(!auto_saves_sent)
+    Ok(inserted && !auto_saves_sent)
 }
 
 impl CoreHandle {
@@ -758,19 +830,17 @@ fn resolve_sender_identity<'a>(
     account: &'a AccountSummary,
     requested: Option<&SenderIdentityId>,
 ) -> Result<&'a SenderIdentity, CoreError> {
-    requested
-        .and_then(|id| {
-            account
-                .sender_identities
-                .iter()
-                .find(|identity| &identity.identity_id == id)
-        })
-        .or_else(|| {
-            account
-                .sender_identities
-                .iter()
-                .find(|identity| identity.is_default)
-        })
+    if let Some(id) = requested {
+        return account
+            .sender_identities
+            .iter()
+            .find(|identity| &identity.identity_id == id)
+            .ok_or(CoreError::Validation("Sender identity not found"));
+    }
+    account
+        .sender_identities
+        .iter()
+        .find(|identity| identity.is_default)
         .or_else(|| account.sender_identities.first())
         .ok_or(CoreError::Validation("Sender identity not found"))
 }

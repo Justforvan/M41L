@@ -601,12 +601,19 @@ async fn imap_and_smtp_verification_enforce_timeout_on_stalled_server() {
     smtp_srv.abort();
 }
 
-async fn drive_mock_smtp_send<S>(stream: S, captured: Arc<Mutex<Vec<String>>>, reject_rcpt: bool)
-where
+async fn drive_mock_smtp_send<S>(
+    stream: S,
+    captured: Arc<Mutex<Vec<String>>>,
+    send_greeting: bool,
+    auth_response: &'static str,
+    rcpt_response: &'static str,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut reader = BufReader::new(stream);
-    let _ = reader.get_mut().write_all(b"220 localhost ESMTP\r\n").await;
+    if send_greeting {
+        let _ = reader.get_mut().write_all(b"220 localhost ESMTP\r\n").await;
+    }
     let mut line = String::new();
     let mut in_data = false;
     while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
@@ -628,19 +635,11 @@ where
                 .write_all(b"250-localhost\r\n250 AUTH PLAIN LOGIN\r\n")
                 .await;
         } else if upper.starts_with("AUTH ") {
-            let _ = reader
-                .get_mut()
-                .write_all(b"235 Authentication successful\r\n")
-                .await;
+            let _ = reader.get_mut().write_all(auth_response.as_bytes()).await;
         } else if upper.starts_with("MAIL FROM") {
             let _ = reader.get_mut().write_all(b"250 2.1.0 Ok\r\n").await;
         } else if upper.starts_with("RCPT TO") {
-            let response = if reject_rcpt {
-                b"550 5.1.1 No such user\r\n".as_slice()
-            } else {
-                b"250 2.1.5 Ok\r\n".as_slice()
-            };
-            let _ = reader.get_mut().write_all(response).await;
+            let _ = reader.get_mut().write_all(rcpt_response.as_bytes()).await;
         } else if upper.starts_with("DATA") {
             let _ = reader
                 .get_mut()
@@ -675,7 +674,14 @@ async fn smtp_send_raw_uses_the_explicit_envelope_and_maps_550_to_a_permanent_fa
     let srv = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.expect("accept");
         let tls = acc.accept(tcp).await.expect("tls accept");
-        drive_mock_smtp_send(tls, captured_srv, false).await;
+        drive_mock_smtp_send(
+            tls,
+            captured_srv,
+            true,
+            "235 Authentication successful\r\n",
+            "250 2.1.5 Ok\r\n",
+        )
+        .await;
     });
 
     let eml = b"From: Me <me@example.test>\r\nTo: to@example.test\r\nSubject: Sent subject\r\nMessage-ID: <sent@example.test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody\r\n".to_vec();
@@ -715,7 +721,14 @@ async fn smtp_send_raw_uses_the_explicit_envelope_and_maps_550_to_a_permanent_fa
     let srv = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.expect("accept");
         let tls = acc.accept(tcp).await.expect("tls accept");
-        drive_mock_smtp_send(tls, Arc::new(Mutex::new(Vec::new())), true).await;
+        drive_mock_smtp_send(
+            tls,
+            Arc::new(Mutex::new(Vec::new())),
+            true,
+            "235 Authentication successful\r\n",
+            "550 5.1.1 No such user\r\n",
+        )
+        .await;
     });
     let failure = reject_backend
         .send_raw(SmtpSendRequest {
@@ -734,5 +747,339 @@ async fn smtp_send_raw_uses_the_explicit_envelope_and_maps_550_to_a_permanent_fa
     let _ = srv.await;
     assert_eq!(failure.code, Some(550));
     assert_eq!(failure.class, "smtp_permanent_rejected");
+    assert!(!failure.delivery_unknown);
+}
+
+#[tokio::test]
+async fn smtp_send_raw_over_starttls_upgrades_and_delivers() {
+    let acceptor = test_tls_acceptor();
+    let backend = LettreSmtpBackend::with_test_root_cert(
+        Duration::from_secs(5),
+        TEST_SELF_SIGNED_CERT_DER.to_vec(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let acc = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut reader = BufReader::new(tcp);
+        let _ = reader.get_mut().write_all(b"220 localhost ESMTP\r\n").await;
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let upper = line.trim_end_matches(['\r', '\n']).to_ascii_uppercase();
+            if upper.starts_with("EHLO") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"250-localhost\r\n250 STARTTLS\r\n")
+                    .await;
+            } else if upper.starts_with("STARTTLS") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"220 Ready to start TLS\r\n")
+                    .await;
+                let _ = reader.get_mut().flush().await;
+                let raw = reader.into_inner();
+                let tls = acc.accept(raw).await.expect("tls accept");
+                drive_mock_smtp_send(
+                    tls,
+                    captured_srv,
+                    false,
+                    "235 Authentication successful\r\n",
+                    "250 2.1.5 Ok\r\n",
+                )
+                .await;
+                break;
+            }
+            let _ = reader.get_mut().flush().await;
+            line.clear();
+        }
+    });
+
+    backend
+        .send_raw(SmtpSendRequest {
+            account_id: AccountId::new_v7(),
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::RequiredStartTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new("secret-pass"),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: STARTTLS send\r\n\r\nBody\r\n".to_vec(),
+        })
+        .await
+        .expect("STARTTLS send raw");
+    let _ = srv.await;
+
+    let wire = captured.lock().await.join("\r\n").to_ascii_uppercase();
+    assert!(wire.contains("AUTH "), "{wire}");
+    assert!(wire.contains("MAIL FROM:<BOUNCE@EXAMPLE.TEST>"), "{wire}");
+    assert!(wire.contains("RCPT TO:<TO@EXAMPLE.TEST>"), "{wire}");
+    assert!(wire.contains("SUBJECT: STARTTLS SEND"), "{wire}");
+    assert!(!wire.contains("SECRET-PASS"));
+}
+
+#[tokio::test]
+async fn smtp_send_raw_stalled_server_maps_timeout_with_unknown_delivery() {
+    let acceptor = test_tls_acceptor();
+    let backend = LettreSmtpBackend::with_test_root_cert(
+        Duration::from_secs(5),
+        TEST_SELF_SIGNED_CERT_DER.to_vec(),
+    )
+    .with_test_send_timeout(Duration::from_millis(150));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let acc = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let tls = acc.accept(tcp).await.expect("tls accept");
+        let mut reader = BufReader::new(tls);
+        let _ = reader.get_mut().write_all(b"220 localhost ESMTP\r\n").await;
+        let mut line = String::new();
+        let mut in_data = false;
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+            let upper = trimmed.to_ascii_uppercase();
+            if in_data {
+                if trimmed == "." {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    break;
+                }
+            } else if upper.starts_with("EHLO") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"250-localhost\r\n250 AUTH PLAIN LOGIN\r\n")
+                    .await;
+            } else if upper.starts_with("AUTH ") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"235 Authentication successful\r\n")
+                    .await;
+            } else if upper.starts_with("MAIL FROM") {
+                let _ = reader.get_mut().write_all(b"250 2.1.0 Ok\r\n").await;
+            } else if upper.starts_with("RCPT TO") {
+                let _ = reader.get_mut().write_all(b"250 2.1.5 Ok\r\n").await;
+            } else if upper.starts_with("DATA") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await;
+                in_data = true;
+            }
+            let _ = reader.get_mut().flush().await;
+            line.clear();
+        }
+    });
+
+    let failure = backend
+        .send_raw(SmtpSendRequest {
+            account_id: AccountId::new_v7(),
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new("secret-pass"),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: stalled\r\n\r\nBody\r\n".to_vec(),
+        })
+        .await
+        .expect_err("stalled server must time out");
+    assert_eq!(failure.code, None);
+    assert_eq!(failure.class, "smtp_timeout");
+    assert!(failure.delivery_unknown);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn smtp_send_raw_maps_451_transient_and_535_auth_rejections() {
+    let acceptor = test_tls_acceptor();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let acc = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let tls = acc.accept(tcp).await.expect("tls accept");
+        drive_mock_smtp_send(
+            tls,
+            Arc::new(Mutex::new(Vec::new())),
+            true,
+            "235 Authentication successful\r\n",
+            "451 4.3.0 Try again later\r\n",
+        )
+        .await;
+    });
+    let backend = LettreSmtpBackend::with_test_root_cert(
+        Duration::from_secs(5),
+        TEST_SELF_SIGNED_CERT_DER.to_vec(),
+    );
+    let failure = backend
+        .send_raw(SmtpSendRequest {
+            account_id: AccountId::new_v7(),
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new("secret-pass"),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: x\r\n\r\nx\r\n".to_vec(),
+        })
+        .await
+        .expect_err("451 must fail");
+    let _ = srv.await;
+    assert_eq!(failure.code, Some(451));
+    assert_eq!(failure.class, "smtp_transient_rejected");
+    assert!(!failure.delivery_unknown);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let acc = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let tls = acc.accept(tcp).await.expect("tls accept");
+        drive_mock_smtp_send(
+            tls,
+            Arc::new(Mutex::new(Vec::new())),
+            true,
+            "535 5.7.8 Authentication credentials invalid\r\n",
+            "250 2.1.5 Ok\r\n",
+        )
+        .await;
+    });
+    let backend = LettreSmtpBackend::with_test_root_cert(
+        Duration::from_secs(5),
+        TEST_SELF_SIGNED_CERT_DER.to_vec(),
+    );
+    let failure = backend
+        .send_raw(SmtpSendRequest {
+            account_id: AccountId::new_v7(),
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new("wrong-pass"),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: x\r\n\r\nx\r\n".to_vec(),
+        })
+        .await
+        .expect_err("535 must fail");
+    let _ = srv.await;
+    assert_eq!(failure.code, Some(535));
+    assert_eq!(failure.class, "smtp_auth_rejected");
+    assert!(!failure.delivery_unknown);
+}
+
+#[tokio::test]
+async fn smtp_send_raw_connection_drop_after_data_is_unknown_delivery() {
+    let acceptor = test_tls_acceptor();
+    let backend = LettreSmtpBackend::with_test_root_cert(
+        Duration::from_secs(5),
+        TEST_SELF_SIGNED_CERT_DER.to_vec(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let acc = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let tls = acc.accept(tcp).await.expect("tls accept");
+        let mut reader = BufReader::new(tls);
+        let _ = reader
+            .get_mut()
+            .write_all(b"220 localhost ESMTP\r\n")
+            .await;
+        let mut line = String::new();
+        let mut in_data = false;
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+            let upper = trimmed.to_ascii_uppercase();
+            if in_data {
+                if trimmed == "." {
+                    break;
+                }
+            } else if upper.starts_with("EHLO") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"250-localhost\r\n250 AUTH PLAIN LOGIN\r\n")
+                    .await;
+            } else if upper.starts_with("AUTH ") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"235 Authentication successful\r\n")
+                    .await;
+            } else if upper.starts_with("MAIL FROM") {
+                let _ = reader.get_mut().write_all(b"250 2.1.0 Ok\r\n").await;
+            } else if upper.starts_with("RCPT TO") {
+                let _ = reader.get_mut().write_all(b"250 2.1.5 Ok\r\n").await;
+            } else if upper.starts_with("DATA") {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await;
+                in_data = true;
+            }
+            let _ = reader.get_mut().flush().await;
+            line.clear();
+        }
+    });
+
+    let failure = backend
+        .send_raw(SmtpSendRequest {
+            account_id: AccountId::new_v7(),
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new("secret-pass"),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: dropped\r\n\r\nBody\r\n"
+                .to_vec(),
+        })
+        .await
+        .expect_err("a drop after DATA must fail");
+    let _ = srv.await;
+    assert_eq!(failure.code, None);
+    assert_eq!(failure.class, "smtp_network");
+    assert!(failure.delivery_unknown);
+}
+
+#[tokio::test]
+async fn smtp_send_raw_untrusted_tls_is_not_unknown_delivery() {
+    let acceptor = test_tls_acceptor();
+    let backend = LettreSmtpBackend::with_timeout(Duration::from_secs(5));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let _ = acceptor.accept(tcp).await;
+    });
+
+    let failure = backend
+        .send_raw(SmtpSendRequest {
+            account_id: AccountId::new_v7(),
+            host: String::from("localhost"),
+            port,
+            tls_mode: TlsMode::ImplicitTls,
+            username: String::from("alice@example.test"),
+            password: SecretString::new("secret-pass"),
+            envelope_from: String::from("bounce@example.test"),
+            recipients: vec![String::from("to@example.test")],
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: tls\r\n\r\nBody\r\n"
+                .to_vec(),
+        })
+        .await
+        .expect_err("untrusted TLS must fail");
+    srv.abort();
+    assert_eq!(failure.code, None);
+    assert_eq!(failure.class, "smtp_tls");
     assert!(!failure.delivery_unknown);
 }

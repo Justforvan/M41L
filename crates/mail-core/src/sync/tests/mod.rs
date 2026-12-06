@@ -75,6 +75,8 @@ struct MockImapState {
     reject_next_stores: usize,
     /// Rejects the next N `UID EXPUNGE` commands with `imap_command_rejected`.
     reject_next_expunges: usize,
+    /// Rejects the next N `APPEND` commands with `imap_command_rejected`.
+    reject_next_appends: usize,
     fetch_rfc822_uids: Vec<u32>,
     fetch_header_uids: Vec<u32>,
     /// Per-folder next UID override (defaults to `max(uid) + 1`).
@@ -85,6 +87,8 @@ struct MockImapState {
     ops_log: Vec<String>,
     /// Makes `SEARCH HEADER Message-ID` return nothing (unresolved destination UID).
     hide_header_search: bool,
+    /// Fails `SEARCH HEADER Message-ID` with a connection error.
+    fail_header_search: bool,
 }
 
 impl MockImapState {
@@ -379,6 +383,9 @@ impl ImapSyncSession for MockImapSession {
                 return Ok(Vec::new());
             };
             g.ops_log.push(format!("UID SEARCH HEADER Message-ID {quoted}"));
+            if g.fail_header_search {
+                return Err(mock_rejected());
+            }
             if g.hide_header_search {
                 return Ok(Vec::new());
             }
@@ -409,6 +416,10 @@ impl ImapSyncSession for MockImapSession {
         Box::pin(async move {
             let mut g = self.state.lock().unwrap();
             g.ops_log.push(format!("APPEND {mailbox}"));
+            if g.reject_next_appends > 0 {
+                g.reject_next_appends -= 1;
+                return Err(mock_rejected());
+            }
             if g.folder_key(mailbox).is_none() {
                 return Err(mock_rejected());
             }

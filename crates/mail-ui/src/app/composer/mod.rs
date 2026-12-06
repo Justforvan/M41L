@@ -86,6 +86,7 @@ pub struct ComposerState {
     pub show_bcc: bool,
     pub attachments: Vec<DraftAttachment>,
     pub attachment_seq: u64,
+    pub attachment_ops: usize,
     pub to_touched: bool,
     pub cc_touched: bool,
     pub bcc_touched: bool,
@@ -133,6 +134,7 @@ impl ComposerState {
             show_bcc: false,
             attachments: Vec::new(),
             attachment_seq: 0,
+            attachment_ops: 0,
             to_touched: false,
             cc_touched: false,
             bcc_touched: false,
@@ -688,6 +690,7 @@ impl AppState {
         if composer.preparing
             || composer.sending
             || composer.discarding
+            || composer.attachment_ops > 0
             || composer.save_status == ComposerSaveStatus::Saving
         {
             return Task::none();
@@ -892,7 +895,7 @@ impl AppState {
         if self.shutting_down {
             return Task::none();
         }
-        let Some(composer) = self.composer.as_ref() else {
+        let Some(composer) = self.composer.as_mut() else {
             return Task::none();
         };
         if composer.draft_id != draft_id
@@ -905,6 +908,7 @@ impl AppState {
         let Some(path) = path else {
             return Task::none();
         };
+        composer.attachment_ops += 1;
         let core = Arc::clone(&self.core);
         let id_for_task = draft_id.clone();
         Task::perform(
@@ -933,6 +937,7 @@ impl AppState {
             return Task::none();
         }
         let _ = seq;
+        composer.attachment_ops = composer.attachment_ops.saturating_sub(1);
         match result {
             Ok(attachment) => {
                 if !composer
@@ -975,6 +980,7 @@ impl AppState {
         if composer.preparing || composer.sending {
             return Task::none();
         }
+        composer.attachment_ops += 1;
         let draft_id = composer.draft_id.clone();
         let seq = composer.attachment_seq;
         let core = Arc::clone(&self.core);
@@ -1007,6 +1013,7 @@ impl AppState {
             return Task::none();
         }
         let _ = seq;
+        composer.attachment_ops = composer.attachment_ops.saturating_sub(1);
         match result {
             Ok(()) => {
                 composer
@@ -1151,16 +1158,44 @@ pub(in crate::app) fn composer_save_request(composer: &ComposerState) -> Option<
     })
 }
 
-/// Splits raw recipient text on comma or semicolon, preserving user text for storage.
+/// Splits raw recipient text on comma or semicolon outside double quotes, preserving user text
+/// for storage.
 pub(crate) fn split_recipients(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for part in raw.split([',', ';']) {
+    for part in split_recipient_parts(raw) {
         let trimmed = part.trim();
         if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
             out.push(trimmed.to_owned());
         }
     }
     out
+}
+
+fn split_recipient_parts(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && matches!(ch, ',' | ';') {
+            parts.push(&raw[start..index]);
+            start = index + ch.len_utf8();
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
 }
 
 fn composer_focus_order(composer: &ComposerState) -> Vec<ComposerFocus> {
@@ -1241,5 +1276,23 @@ mod tests {
             vec!["a@example.com", "b@example.com", "c@example.com"]
         );
         assert!(split_recipients("   ").is_empty());
+    }
+
+    #[test]
+    fn split_recipients_keeps_quoted_commas_and_semicolons() {
+        assert_eq!(
+            split_recipients(
+                "\"Doe, John\" <john@example.com>, \"Doe; Jane\" <jane@example.com>; plain@example.com"
+            ),
+            vec![
+                "\"Doe, John\" <john@example.com>",
+                "\"Doe; Jane\" <jane@example.com>",
+                "plain@example.com"
+            ]
+        );
+        assert_eq!(
+            split_recipients("\"Escaped \\\" quote, still one\" <q@example.com>"),
+            vec!["\"Escaped \\\" quote, still one\" <q@example.com>"]
+        );
     }
 }

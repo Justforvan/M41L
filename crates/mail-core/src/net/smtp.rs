@@ -24,12 +24,32 @@ use crate::error::CoreError;
 /// Upper bound for one pooled SMTP delivery (connection, auth, DATA) including attachments.
 pub const SMTP_SEND_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[derive(Clone)]
+struct PooledTransport {
+    host: String,
+    port: u16,
+    tls_mode: TlsMode,
+    username: String,
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+}
+
+impl PooledTransport {
+    fn matches(&self, request: &SmtpSendRequest) -> bool {
+        self.host == request.host
+            && self.port == request.port
+            && self.tls_mode == request.tls_mode
+            && self.username == request.username
+    }
+}
+
 /// Live SMTP verifier and per-account pooled delivery backend (`ring` + `rustls-platform-verifier`).
 pub struct LettreSmtpBackend {
     timeout: Duration,
-    transports: StdMutex<HashMap<AccountId, AsyncSmtpTransport<Tokio1Executor>>>,
+    transports: StdMutex<HashMap<AccountId, PooledTransport>>,
     #[cfg(test)]
     extra_root_cert_der: Option<Vec<u8>>,
+    #[cfg(test)]
+    send_timeout: Duration,
 }
 
 impl Clone for LettreSmtpBackend {
@@ -44,6 +64,8 @@ impl Clone for LettreSmtpBackend {
             transports: StdMutex::new(transports),
             #[cfg(test)]
             extra_root_cert_der: self.extra_root_cert_der.clone(),
+            #[cfg(test)]
+            send_timeout: self.send_timeout,
         }
     }
 }
@@ -63,6 +85,8 @@ impl Default for LettreSmtpBackend {
             transports: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             extra_root_cert_der: None,
+            #[cfg(test)]
+            send_timeout: SMTP_SEND_TIMEOUT,
         }
     }
 }
@@ -75,6 +99,8 @@ impl LettreSmtpBackend {
             transports: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             extra_root_cert_der: None,
+            #[cfg(test)]
+            send_timeout: SMTP_SEND_TIMEOUT,
         }
     }
 
@@ -84,6 +110,24 @@ impl LettreSmtpBackend {
             timeout,
             transports: StdMutex::new(HashMap::new()),
             extra_root_cert_der: Some(cert_der),
+            send_timeout: SMTP_SEND_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_send_timeout(mut self, send_timeout: Duration) -> Self {
+        self.send_timeout = send_timeout;
+        self
+    }
+
+    fn send_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.send_timeout
+        }
+        #[cfg(not(test))]
+        {
+            SMTP_SEND_TIMEOUT
         }
     }
 
@@ -117,8 +161,10 @@ impl LettreSmtpBackend {
                 .transports
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(transport) = guard.get(&request.account_id) {
-                return Ok(transport.clone());
+            if let Some(pooled) = guard.get(&request.account_id)
+                && pooled.matches(request)
+            {
+                return Ok(pooled.transport.clone());
             }
         }
 
@@ -160,7 +206,16 @@ impl LettreSmtpBackend {
             .transports
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(request.account_id.clone(), transport.clone());
+        guard.insert(
+            request.account_id.clone(),
+            PooledTransport {
+                host: request.host.clone(),
+                port: request.port,
+                tls_mode: request.tls_mode,
+                username: request.username.clone(),
+                transport: transport.clone(),
+            },
+        );
         Ok(transport)
     }
 
@@ -256,9 +311,11 @@ impl SmtpBackend for LettreSmtpBackend {
                 .map(|raw| raw.parse::<Address>().map_err(|_| envelope_failure()))
                 .collect::<Result<Vec<_>, _>>()?;
             let envelope = Envelope::new(Some(from), recipients).map_err(|_| envelope_failure())?;
-            let result =
-                tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send_raw(&envelope, &request.eml))
-                    .await;
+            let result = tokio::time::timeout(
+                self.send_timeout(),
+                transport.send_raw(&envelope, &request.eml),
+            )
+            .await;
             match result {
                 Err(_) => Err(SmtpFailure {
                     code: None,

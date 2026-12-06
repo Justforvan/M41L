@@ -366,4 +366,46 @@ fn recipient_lists_split_validate_and_name_the_failing_field() {
         parse_recipient_lists(&[], &[], &[]),
         Err(CoreError::Validation("Invalid To"))
     );
+    let bcc_only = parse_recipient_lists(&[], &[], &[String::from("bcc@example.test")])
+        .expect("Bcc-only recipients are valid");
+    assert!(bcc_only.to.is_empty());
+    assert!(bcc_only.cc.is_empty());
+    assert_eq!(bcc_only.bcc, vec![String::from("bcc@example.test")]);
+}
+
+#[test]
+fn recipient_lists_keep_quoted_separators_and_reject_multiple_angle_addrs() {
+    let parsed = parse_recipient_lists(
+        &[String::from(
+            "\"Doe, John\" <john@example.test>, \"Doe; Jane\" <jane@example.test>; plain@example.test",
+        )],
+        &[],
+        &[],
+    )
+    .expect("quoted separators are not list separators");
+    assert_eq!(
+        parsed.to,
+        vec![
+            String::from("john@example.test"),
+            String::from("jane@example.test"),
+            String::from("plain@example.test")
+        ]
+    );
+
+    assert_eq!(
+        parse_recipient_lists(
+            &[String::from("A <a@example.test> B <b@example.test>")],
+            &[],
+            &[]
+        ),
+        Err(CoreError::Validation("Invalid To"))
+    );
+    assert_eq!(
+        parse_recipient_lists(
+            &[String::from("ok@example.test")],
+            &[String::from("A <a@example.test> B <b@example.test>")],
+            &[]
+        ),
+        Err(CoreError::Validation("Invalid Cc"))
+    );
 }

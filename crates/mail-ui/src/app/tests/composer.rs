@@ -1048,3 +1048,128 @@ async fn composer_send_is_keyboard_reachable_and_busy_blocks_resurrection() {
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn composer_send_is_blocked_while_attachment_ops_are_in_flight() {
+    let (root, _paths, core, mut state) = state_with_account("ui-composer-attachment-busy").await;
+    let draft_id = open_and_create(&mut state).await;
+
+    let source = root.join("attach.txt");
+    std::fs::write(&source, b"attachment-bytes").expect("write attachment");
+    let composer = state.composer.as_mut().expect("composer");
+    let seq = composer.attachment_seq;
+    composer.to_text = String::from("to@example.test");
+
+    let add_task = state.update(Message::ComposerAttachmentPicked(
+        draft_id.clone(),
+        seq,
+        Some(source),
+    ));
+    assert!(add_task.units() > 0, "attachment add must start a task");
+    assert_eq!(
+        state.composer.as_ref().expect("composer").attachment_ops,
+        1
+    );
+    assert_eq!(
+        state.update(Message::ComposerSend).units(),
+        0,
+        "Send stays disabled while an attachment add is in flight"
+    );
+    assert!(!state.composer.as_ref().expect("composer").sending);
+
+    let added = drive_output(add_task).await;
+    let _ = state.update(added);
+    let composer = state.composer.as_ref().expect("composer");
+    assert_eq!(composer.attachment_ops, 0);
+    assert_eq!(composer.attachments.len(), 1);
+    let attachment_id = composer.attachments[0].attachment_id.clone();
+
+    let remove_task = state.update(Message::ComposerRemoveAttachment(attachment_id));
+    assert!(remove_task.units() > 0, "attachment remove must start a task");
+    assert_eq!(
+        state.composer.as_ref().expect("composer").attachment_ops,
+        1
+    );
+    assert_eq!(
+        state.update(Message::ComposerSend).units(),
+        0,
+        "Send stays disabled while an attachment remove is in flight"
+    );
+
+    let removed = drive_output(remove_task).await;
+    let _ = state.update(removed);
+    assert_eq!(
+        state.composer.as_ref().expect("composer").attachment_ops,
+        0
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn composer_send_is_reachable_by_tab_and_activates_with_enter_and_space() {
+    let (root, _paths, core, mut state) = state_with_account("ui-composer-send-focus").await;
+    open_and_create(&mut state).await;
+    {
+        let composer = state.composer.as_mut().expect("composer");
+        composer.to_text = String::from("to@example.test");
+        composer.save_status = ComposerSaveStatus::Dirty;
+    }
+
+    let order = [
+        ComposerFocus::Back,
+        ComposerFocus::From,
+        ComposerFocus::To,
+        ComposerFocus::CcToggle,
+        ComposerFocus::BccToggle,
+        ComposerFocus::Subject,
+        ComposerFocus::Body,
+        ComposerFocus::Attach,
+        ComposerFocus::Discard,
+        ComposerFocus::Send,
+    ];
+    for expected in order {
+        let _ = state.update(press(Key::Named(Named::Tab), Modifiers::default()));
+        assert_eq!(state.composer.as_ref().expect("composer").focus, Some(expected));
+    }
+
+    let _ = state.update(press(Key::Named(Named::Tab), Modifiers::SHIFT));
+    assert_eq!(
+        state.composer.as_ref().expect("composer").focus,
+        Some(ComposerFocus::Discard)
+    );
+    let _ = state.update(press(Key::Named(Named::Tab), Modifiers::default()));
+    assert_eq!(
+        state.composer.as_ref().expect("composer").focus,
+        Some(ComposerFocus::Send)
+    );
+
+    let task = state.update(press(Key::Named(Named::Enter), Modifiers::default()));
+    assert!(task.units() > 0, "Enter on Send must dispatch");
+    assert!(state.composer.as_ref().expect("composer").sending);
+    let result = drive_output(task).await;
+    let _ = state.update(result);
+    assert!(state.composer.is_none());
+
+    open_and_create(&mut state).await;
+    {
+        let composer = state.composer.as_mut().expect("composer");
+        composer.to_text = String::from("to@example.test");
+        composer.save_status = ComposerSaveStatus::Dirty;
+    }
+    let _ = state.update(press(Key::Named(Named::Tab), Modifiers::SHIFT));
+    assert_eq!(
+        state.composer.as_ref().expect("composer").focus,
+        Some(ComposerFocus::Send)
+    );
+    let task = state.update(press(Key::Named(Named::Space), Modifiers::default()));
+    assert!(task.units() > 0, "Space on Send must dispatch");
+    assert!(state.composer.as_ref().expect("composer").sending);
+    let result = drive_output(task).await;
+    let _ = state.update(result);
+    assert!(state.composer.is_none());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -4,7 +4,7 @@
 use std::sync::atomic::Ordering;
 
 use super::WorkerContext;
-use crate::domain::{MessageId, PendingOpType, StandardFolder};
+use crate::domain::{MessageId, OutboxId, PendingOpType, StandardFolder};
 use crate::error::CoreError;
 use crate::net::{ImapSyncSession, RemoteFlag};
 use crate::service::RefreshSignal;
@@ -372,20 +372,62 @@ async fn replay_append_to_sent(
         return Ok(());
     };
 
+    // A previous APPEND may have landed before its completion transaction failed.
+    if op.rfc_message_id.is_some() {
+        match lookup_sent_coordinates(ctx, session, op, &sent_folder, drain).await {
+            SentCoordinates::Found { uidvalidity, uid } => {
+                return finish_append(
+                    ctx,
+                    op,
+                    &sent_folder,
+                    &outbox_id,
+                    (uidvalidity, uid),
+                    drain,
+                    "append_completed_existing",
+                )
+                .await;
+            }
+            SentCoordinates::Missing { .. } => {}
+            SentCoordinates::Unavailable => {
+                log_op(ctx, op, "append_lookup_failed");
+                return Ok(());
+            }
+        }
+    }
+
     let eml = {
         let paths = ctx.paths.clone();
         let acct = ctx.account_id.clone();
         let oid = outbox_id.clone();
-        tokio::task::spawn_blocking(move || paths.read_outbox_eml_verified(&acct, &oid))
-            .await
-            .map_err(|_| CoreError::Runtime {
-                op: "replay_append_read",
-                reason: "eml_read_task_panicked",
-            })??
+        tokio::task::spawn_blocking(move || paths.read_outbox_eml_verified(&acct, &oid)).await
     };
-    let Some(eml) = eml else {
-        log_op(ctx, op, "append_deferred_missing_eml");
-        return Ok(());
+    let eml = match eml {
+        Ok(Ok(Some(eml))) => eml,
+        Ok(Ok(None)) => {
+            log_op(ctx, op, "append_deferred_missing_eml");
+            return Ok(());
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "mail_core::replay",
+                account_id = %ctx.account_id,
+                op_seq = op.op_seq,
+                error = %err,
+                "append_read_error"
+            );
+            log_op(ctx, op, "append_read_error");
+            return Ok(());
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "mail_core::replay",
+                account_id = %ctx.account_id,
+                op_seq = op.op_seq,
+                "append_read_task_panicked"
+            );
+            log_op(ctx, op, "append_read_error");
+            return Ok(());
+        }
     };
 
     match session.append_message(&sent_folder, &eml).await {
@@ -405,52 +447,36 @@ async fn replay_append_to_sent(
 
     // The APPEND was confirmed; coordinate lookup is best-effort so a transient failure here
     // never leaves the op queued for a duplicate second append.
+    let dest = match lookup_sent_coordinates(ctx, session, op, &sent_folder, drain).await {
+        SentCoordinates::Found { uidvalidity, uid }
+        | SentCoordinates::Missing { uidvalidity, uid, .. } => (uidvalidity, uid),
+        SentCoordinates::Unavailable => (None, None),
+    };
+    finish_append(ctx, op, &sent_folder, &outbox_id, dest, drain, "append_completed").await
+}
+
+enum SentCoordinates {
+    Found {
+        uidvalidity: Option<u32>,
+        uid: Option<u32>,
+    },
+    Missing {
+        uidvalidity: Option<u32>,
+        uid: Option<u32>,
+    },
+    Unavailable,
+}
+
+async fn lookup_sent_coordinates(
+    ctx: &WorkerContext,
+    session: &mut dyn ImapSyncSession,
+    op: &PendingOpRecord,
+    sent_folder: &str,
+    drain: &mut Drain,
+) -> SentCoordinates {
     drain.selected = None;
-    let (dest_uidvalidity, dest_uid) = match session.select_mailbox(&sent_folder).await {
-        Ok(selected) => {
-            let uid = match op.rfc_message_id.as_deref() {
-                Some(rfc_id) => match session.uid_search_message_id(rfc_id).await {
-                    Ok(candidates) if !candidates.is_empty() => {
-                        match with_store!(ctx, "replay_append_bound_uids", |store| store
-                            .lookup_existing_messages_by_uid(
-                                &ctx.account_id,
-                                &sent_folder,
-                                selected.uidvalidity,
-                                &candidates,
-                            )) {
-                            Ok(bound) => candidates
-                                .iter()
-                                .rev()
-                                .copied()
-                                .find(|uid| !bound.contains_key(uid)),
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: "mail_core::replay",
-                                    account_id = %ctx.account_id,
-                                    op_seq = op.op_seq,
-                                    error = %err,
-                                    "append_coordinate_lookup_failed"
-                                );
-                                None
-                            }
-                        }
-                    }
-                    Ok(_) => None,
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "mail_core::replay",
-                            account_id = %ctx.account_id,
-                            op_seq = op.op_seq,
-                            error = %err,
-                            "append_uid_search_failed"
-                        );
-                        None
-                    }
-                },
-                None => None,
-            };
-            (Some(selected.uidvalidity), uid)
-        }
+    let selected = match session.select_mailbox(sent_folder).await {
+        Ok(selected) => selected,
         Err(err) => {
             tracing::warn!(
                 target: "mail_core::replay",
@@ -459,23 +485,84 @@ async fn replay_append_to_sent(
                 error = %err,
                 "append_sent_examine_failed"
             );
-            (None, None)
+            return SentCoordinates::Unavailable;
         }
     };
+    let Some(rfc_id) = op.rfc_message_id.as_deref() else {
+        return SentCoordinates::Missing {
+            uidvalidity: Some(selected.uidvalidity),
+            uid: None,
+        };
+    };
+    match session.uid_search_message_id(rfc_id).await {
+        Ok(candidates) if !candidates.is_empty() => {
+            let uid = match with_store!(ctx, "replay_append_bound_uids", |store| store
+                .lookup_existing_messages_by_uid(
+                    &ctx.account_id,
+                    sent_folder,
+                    selected.uidvalidity,
+                    &candidates,
+                )) {
+                Ok(bound) => candidates
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|uid| !bound.contains_key(uid)),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mail_core::replay",
+                        account_id = %ctx.account_id,
+                        op_seq = op.op_seq,
+                        error = %err,
+                        "append_coordinate_lookup_failed"
+                    );
+                    None
+                }
+            };
+            SentCoordinates::Found {
+                uidvalidity: Some(selected.uidvalidity),
+                uid,
+            }
+        }
+        Ok(_) => SentCoordinates::Missing {
+            uidvalidity: Some(selected.uidvalidity),
+            uid: None,
+        },
+        Err(err) => {
+            tracing::warn!(
+                target: "mail_core::replay",
+                account_id = %ctx.account_id,
+                op_seq = op.op_seq,
+                error = %err,
+                "append_uid_search_failed"
+            );
+            SentCoordinates::Unavailable
+        }
+    }
+}
 
+async fn finish_append(
+    ctx: &WorkerContext,
+    op: &PendingOpRecord,
+    sent_folder: &str,
+    outbox_id: &OutboxId,
+    dest: (Option<u32>, Option<u32>),
+    drain: &mut Drain,
+    outcome: &'static str,
+) -> Result<(), CoreError> {
     with_store!(ctx, "replay_append_complete", |store| store
         .complete_append_to_sent(
             &ctx.account_id,
             op.op_seq,
-            sent_folder.clone(),
-            dest_uidvalidity,
-            dest_uid,
+            sent_folder.to_owned(),
+            dest.0,
+            dest.1,
         ))?;
     drain.outcome.local_changed = true;
 
     let paths = ctx.paths.clone();
     let acct = ctx.account_id.clone();
-    let oid = outbox_id;
+    let oid = outbox_id.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Err(err) = paths.purge_outbox_blobs(&acct, &oid) {
             tracing::warn!(
@@ -488,7 +575,7 @@ async fn replay_append_to_sent(
         }
     })
     .await;
-    log_op(ctx, op, "append_completed");
+    log_op(ctx, op, outcome);
     Ok(())
 }
 

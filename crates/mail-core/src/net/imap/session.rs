@@ -58,7 +58,9 @@ impl RustlsImapSession {
         use async_imap::error::Error;
         match res {
             Err(_) => Err(self.map_err(timeout)),
-            Ok(Err(Error::No(_) | Error::Bad(_) | Error::Validate(_))) => Err(self.map_err(rejected)),
+            Ok(Err(Error::No(_) | Error::Bad(_) | Error::Validate(_) | Error::Append)) => {
+                Err(self.map_err(rejected))
+            }
             Ok(Err(_)) => Err(self.map_err(failed)),
             Ok(Ok(value)) => Ok(value),
         }

@@ -185,3 +185,226 @@ async fn pending_append_to_sent_appends_updates_coordinates_and_prunes_blobs() {
 
     harness.finish().await;
 }
+
+fn seed_pending_append(
+    harness: &Harness,
+    outbox_id: &OutboxId,
+    message_id: Option<&str>,
+    eml: &[u8],
+) {
+    let conn = harness.db();
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .expect("busy");
+    conn.execute(
+        "INSERT INTO pending_ops (
+            account_id, message_id, source_remote_folder, expected_uidvalidity, source_uid,
+            rfc_message_id, outbox_id, op_type, payload, created_at_ms
+         ) VALUES (?1, ?2, NULL, NULL, NULL, ?3, ?4, ?5, '', ?6)",
+        rusqlite::params![
+            harness.acct_id.as_str(),
+            message_id,
+            LOCAL_RFC_ID,
+            outbox_id.as_str(),
+            PendingOpType::AppendToSent.as_db_str(),
+            Timestamp::now().as_millisecond()
+        ],
+    )
+    .expect("seed append op");
+    let eml_path = harness.paths.outbox_eml_path(&harness.acct_id, outbox_id);
+    std::fs::create_dir_all(eml_path.parent().unwrap()).expect("outbox dir");
+    std::fs::write(&eml_path, eml).expect("write eml");
+}
+
+#[tokio::test]
+async fn pending_append_without_mapped_sent_folder_defers_without_append_or_prune() {
+    let harness_state = mock_state(Vec::new(), false);
+    let mut harness = Harness::boot(
+        "append-no-sent-folder",
+        harness_state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+
+    let outbox_id = OutboxId::new_v7();
+    let eml = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Local sent subject\r\nMessage-ID: <local-sent@example.com>\r\n\r\nBody\r\n";
+    seed_pending_append(&harness, &outbox_id, None, eml);
+
+    let _ = harness.sync_once().await;
+
+    let log = harness.ops_log();
+    assert!(
+        !log.iter().any(|entry| entry.starts_with("APPEND")),
+        "unmapped Sent must not APPEND: {log:?}"
+    );
+    let conn = harness.db();
+    assert_eq!(pending_count(&conn), 1, "the append op stays queued");
+    assert!(
+        harness
+            .paths
+            .outbox_eml_path(&harness.acct_id, &outbox_id)
+            .exists(),
+        "the stored EML must stay for the next sync"
+    );
+    assert!(
+        harness
+            .paths
+            .outbox_blob_dir(&harness.acct_id, &outbox_id)
+            .exists(),
+        "outbox blobs must not be pruned while deferred"
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn rejected_append_defers_the_op_and_keeps_blobs() {
+    let mut state = mock_state(Vec::new(), false);
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "append-rejected",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+    harness.imap.state.lock().unwrap().reject_next_appends = 1;
+
+    let outbox_id = OutboxId::new_v7();
+    let eml = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Local sent subject\r\nMessage-ID: <local-sent@example.com>\r\n\r\nBody\r\n";
+    seed_pending_append(&harness, &outbox_id, None, eml);
+
+    let _ = harness.sync_once().await;
+
+    let log = harness.ops_log();
+    assert!(
+        log.iter().any(|entry| entry == "APPEND Sent"),
+        "the rejection path must attempt the APPEND: {log:?}"
+    );
+    let conn = harness.db();
+    assert_eq!(pending_count(&conn), 1, "the rejected op stays queued");
+    assert!(
+        harness
+            .paths
+            .outbox_eml_path(&harness.acct_id, &outbox_id)
+            .exists(),
+        "rejection must not prune the stored EML"
+    );
+    assert!(
+        harness
+            .paths
+            .outbox_blob_dir(&harness.acct_id, &outbox_id)
+            .exists(),
+        "rejection must not prune outbox blobs"
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn pending_append_skips_append_when_the_sent_copy_already_exists() {
+    let mut state = mock_state(Vec::new(), false);
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "append-existing-copy",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+
+    {
+        let conn = harness.db();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .expect("busy");
+        seed_local_sent_row(&conn, &harness.acct_id, "Local sent body");
+    }
+    {
+        let mut state = harness.imap.state.lock().unwrap();
+        state
+            .folders
+            .get_mut("Sent")
+            .unwrap()
+            .messages
+            .push(mock_msg(1, Some(LOCAL_RFC_ID), "Local sent subject", false));
+    }
+
+    let outbox_id = OutboxId::new_v7();
+    let eml = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Local sent subject\r\nMessage-ID: <local-sent@example.com>\r\n\r\nBody\r\n";
+    seed_pending_append(&harness, &outbox_id, Some(LOCAL_MESSAGE_ID), eml);
+
+    let _ = harness.sync_once().await;
+
+    let log = harness.ops_log();
+    assert!(
+        !log.iter().any(|entry| entry == "APPEND Sent"),
+        "an existing Sent copy must not be appended again: {log:?}"
+    );
+    let conn = harness.db();
+    assert_eq!(pending_count(&conn), 0, "the append op completes");
+    assert!(
+        !harness
+            .paths
+            .outbox_blob_dir(&harness.acct_id, &outbox_id)
+            .exists(),
+        "the outbox snapshot is pruned after completing the op"
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn append_lookup_failure_defers_without_appending_a_duplicate() {
+    let mut state = mock_state(Vec::new(), false);
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "append-lookup-failed",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+
+    {
+        let mut state = harness.imap.state.lock().unwrap();
+        state
+            .folders
+            .get_mut("Sent")
+            .unwrap()
+            .messages
+            .push(mock_msg(1, Some(LOCAL_RFC_ID), "Local sent subject", false));
+        state.fail_header_search = true;
+    }
+
+    let outbox_id = OutboxId::new_v7();
+    let eml = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Local sent subject\r\nMessage-ID: <local-sent@example.com>\r\n\r\nBody\r\n";
+    seed_pending_append(&harness, &outbox_id, Some(LOCAL_MESSAGE_ID), eml);
+
+    let _ = harness.sync_once().await;
+
+    let log = harness.ops_log();
+    assert!(
+        !log.iter().any(|entry| entry.starts_with("APPEND")),
+        "a failed Sent lookup must not append a possible duplicate: {log:?}"
+    );
+    let conn = harness.db();
+    assert_eq!(pending_count(&conn), 1, "the op stays queued for the next sync");
+    assert!(
+        harness
+            .paths
+            .outbox_eml_path(&harness.acct_id, &outbox_id)
+            .exists(),
+        "the stored EML must stay for the next sync"
+    );
+
+    harness.finish().await;
+}

@@ -558,7 +558,10 @@ impl AppState {
             };
 
         let send = send_pill(
-            enabled && draft.is_some() && quick.save_status != ComposerSaveStatus::Saving,
+            enabled
+                && draft.is_some()
+                && quick.pending_leave.is_none()
+                && quick.save_status != ComposerSaveStatus::Saving,
             quick.sending,
             focus == Some(QuickReplyFocus::Send),
             Message::QuickReplySend,

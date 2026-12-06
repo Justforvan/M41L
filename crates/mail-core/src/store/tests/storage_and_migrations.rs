@@ -277,8 +277,42 @@ async fn v5_to_v6_adds_outbox_items_and_rebuilds_pending_ops() {
 
         insert_test_account(&conn, acct.as_str()).expect("account");
         conn.execute(
-            "INSERT INTO pending_ops (account_id, rfc_message_id, op_type, payload, created_at_ms) \
-             VALUES (?1, 'keep@example.test', 'set_read', 'true', 1000)",
+            "INSERT INTO threads (
+                thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+             ) VALUES (
+                '00000000-0000-7000-8000-000000000322', ?1, '', '', '2026-12-01T00:00:00Z',
+                1000, 0, 0, 1, 1000, 1000
+             )",
+            rusqlite::params![acct.as_str()],
+        )
+        .expect("thread");
+        conn.execute(
+            "INSERT INTO messages (
+                message_id, account_id, thread_id, standard_folder, remote_folder_name,
+                uidvalidity, uid, rfc_message_id, in_reply_to, references_json,
+                from_name, from_address, to_json, cc_json, delivered_to, reply_to,
+                subject, snippet, received_at, received_at_ms, size_bytes,
+                is_unread, is_starred, has_attachments, body_state, bodystructure_json,
+                created_at_ms, updated_at_ms
+             ) VALUES (
+                '00000000-0000-7000-8000-000000000321', ?1,
+                '00000000-0000-7000-8000-000000000322', 'inbox', 'INBOX',
+                100, 1, 'keep@example.test', NULL, '[]',
+                'Alice', 'alice@example.test', '[]', '[]', NULL, NULL,
+                'Subject', '', '2026-12-01T00:00:00Z', 1000, 32,
+                0, 0, 0, 'Cached', NULL, 1000, 1000
+             )",
+            rusqlite::params![acct.as_str()],
+        )
+        .expect("message");
+        conn.execute(
+            "INSERT INTO pending_ops (
+                op_seq, account_id, message_id, rfc_message_id, op_type, payload, created_at_ms
+             ) VALUES (
+                41, ?1, '00000000-0000-7000-8000-000000000321',
+                'keep@example.test', 'set_read', 'true', 1000
+             )",
             rusqlite::params![acct.as_str()],
         )
         .expect("pending op");
@@ -302,18 +336,64 @@ async fn v5_to_v6_adds_outbox_items_and_rebuilds_pending_ops() {
     assert!(outbox_columns.contains(&String::from("rfc_message_id")));
     assert!(pending_columns.contains(&String::from("outbox_id")));
 
-    let preserved: i64 = store
+    let preserved: (i64, Option<String>, Option<String>, String, i64) = store
         .read_pool()
         .read("check_preserved_pending", |conn| {
             conn.query_row(
-                "SELECT COUNT(*) FROM pending_ops WHERE op_type = 'set_read'",
+                "SELECT op_seq, message_id, rfc_message_id, payload, created_at_ms \
+                 FROM pending_ops WHERE op_type = 'set_read'",
                 [],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
         })
         .await
         .expect("preserved op");
-    assert_eq!(preserved, 1);
+    assert_eq!(preserved.0, 41);
+    assert_eq!(
+        preserved.1.as_deref(),
+        Some("00000000-0000-7000-8000-000000000321")
+    );
+    assert_eq!(preserved.2.as_deref(), Some("keep@example.test"));
+    assert_eq!(preserved.3, "true");
+    assert_eq!(preserved.4, 1000);
+
+    let (pending_indexes, outbox_indexes): (Vec<String>, Vec<String>) = store
+        .read_pool()
+        .read("check_v6_indexes", |conn| {
+            Ok((
+                table_indexes(conn, "pending_ops")?,
+                table_indexes(conn, "outbox_items")?,
+            ))
+        })
+        .await
+        .expect("check v6 indexes");
+    for index in [
+        "idx_pending_ops_account_seq",
+        "idx_pending_ops_message",
+        "idx_pending_ops_outbox",
+    ] {
+        assert!(
+            pending_indexes.iter().any(|name| name == index),
+            "missing recreated index {index}: {pending_indexes:?}"
+        );
+    }
+    for index in [
+        "idx_outbox_items_account_state",
+        "idx_outbox_items_account_message_id",
+    ] {
+        assert!(
+            outbox_indexes.iter().any(|name| name == index),
+            "missing outbox index {index}: {outbox_indexes:?}"
+        );
+    }
 
     let acct_str = acct.as_str().to_owned();
     store
@@ -347,6 +427,12 @@ async fn v5_to_v6_adds_outbox_items_and_rebuilds_pending_ops() {
 
 fn table_columns(conn: &SyncConnection, table: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+    stmt.query_map([], |row| row.get::<_, String>(1))?
+        .collect()
+}
+
+fn table_indexes(conn: &SyncConnection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA index_list({table});"))?;
     stmt.query_map([], |row| row.get::<_, String>(1))?
         .collect()
 }

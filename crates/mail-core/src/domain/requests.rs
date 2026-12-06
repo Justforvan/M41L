@@ -120,20 +120,8 @@ pub struct ValidatedRecipients {
     pub bcc: Vec<String>,
 }
 
-impl ValidatedRecipients {
-    /// Returns every envelope recipient (`To` then `Cc` then `Bcc`) in stable order.
-    pub fn envelope_recipients(&self) -> Vec<String> {
-        self.to
-            .iter()
-            .chain(self.cc.iter())
-            .chain(self.bcc.iter())
-            .cloned()
-            .collect()
-    }
-}
-
-/// Splits every raw entry on comma or semicolon, validates each address, and returns the terse
-/// `Invalid To`/`Invalid Cc`/`Invalid Bcc` class for the first failing field.
+/// Splits every raw entry on comma or semicolon outside double quotes, validates each address, and
+/// returns the terse `Invalid To`/`Invalid Cc`/`Invalid Bcc` class for the first failing field.
 pub fn parse_recipient_lists(
     to: &[String],
     cc: &[String],
@@ -155,10 +143,13 @@ fn parse_recipient_field(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw in values {
-        for part in raw.split([',', ';']) {
+        for part in split_recipient_parts(raw) {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if trimmed.matches('<').count() > 1 || trimmed.matches('>').count() > 1 {
+                return Err(CoreError::Validation(invalid));
             }
             let candidate = recipient_address_token(trimmed);
             validate_email_address(candidate).map_err(|_| CoreError::Validation(invalid))?;
@@ -168,6 +159,34 @@ fn parse_recipient_field(
         }
     }
     Ok(out)
+}
+
+/// Comma and semicolon separate recipients only outside a quoted display name.
+fn split_recipient_parts(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && matches!(ch, ',' | ';') {
+            parts.push(&raw[start..index]);
+            start = index + ch.len_utf8();
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
 }
 
 /// Accepts bare addresses and `Display Name <address>` forms, returning the bare address.

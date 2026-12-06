@@ -471,6 +471,7 @@ impl AppState {
         let send = send_pill(
             !composer.preparing
                 && enabled
+                && composer.attachment_ops == 0
                 && composer.save_status != ComposerSaveStatus::Saving,
             composer.sending,
             focus == Some(ComposerFocus::Send),

@@ -777,8 +777,10 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
         .await
         .expect("ingest descendants and decoy");
 
-    // A live local draft is attached to one absorbed thread before the late parent arrives.
+    // A live local draft and a pending outbox item are attached to one absorbed thread before
+    // the late parent arrives.
     let draft_id = crate::domain::DraftId::new_v7();
+    let outbox_id = crate::domain::OutboxId::new_v7();
     {
         let conn = SyncConnection::open(paths.db_path()).expect("open db for draft");
         let desc_tid: String = conn
@@ -796,6 +798,21 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
             rusqlite::params![draft_id.as_str(), acct_id.as_str(), desc_tid],
         )
         .expect("insert draft");
+        conn.execute(
+            "INSERT INTO outbox_items (
+                outbox_id, account_id, thread_id, sender_identity_id, from_display_name,
+                from_email, rfc_message_id, subject, to_addrs, cc_addrs, bcc_addrs, state,
+                error_code, error_class, eml_blob_path, attachments_json, created_at,
+                created_at_ms, updated_at, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, NULL, 'Refs', 'refs@example.com', 'pending@example.com',
+                'Pending', '[\"to@example.com\"]', '[]', '[]', 'pending', NULL, NULL,
+                'outbox_blobs/refs/pending/sent.eml', '[]', '2026-12-01T00:00:00Z', 1000,
+                '2026-12-01T00:00:00Z', 1000
+             )",
+            rusqlite::params![outbox_id.as_str(), acct_id.as_str(), desc_tid],
+        )
+        .expect("insert outbox row");
     }
 
     // Ingest late-arriving root: must merge desc1 + desc2 via references_json, NOT decoy.
@@ -866,6 +883,18 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
         assert_eq!(
             draft_thread, merged_tids[0],
             "local draft must be reparented onto the surviving thread"
+        );
+
+        let outbox_thread: String = conn
+            .query_row(
+                "SELECT thread_id FROM outbox_items WHERE outbox_id = ?1",
+                rusqlite::params![outbox_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("outbox row survives merge");
+        assert_eq!(
+            outbox_thread, merged_tids[0],
+            "pending outbox item must be reparented onto the surviving thread"
         );
     }
 
