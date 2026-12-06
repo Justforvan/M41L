@@ -1,8 +1,10 @@
 use std::time::Duration;
 
 use iced::widget::text_editor;
+use mail_core::credentials::SecretString;
 use mail_core::domain::{
-    AccountId, AccountRemovalInspection, MessageId, StandardFolder, ThreadId,
+    AccountId, AccountRemovalInspection, AddAccountRequest, MessageId, ProviderKind, StandardFolder,
+    ThreadId, TlsMode,
 };
 use mail_core::service::CoreEvent;
 
@@ -11,8 +13,24 @@ use super::message_view::open_thread_with_quick_reply;
 use super::{boot_test_core, drive_all_tasks, drive_output, drive_task_actions};
 use crate::app::composer::ComposerField;
 use crate::app::modal::ConfirmationModal;
-use crate::app::{ActiveSurface, Message};
+use crate::app::{ActiveSurface, AppState, Message};
 use crate::platform::ipc::{LaunchIntent, dispatch_frame, encode_frame};
+
+async fn drive_until_settled(state: &mut AppState, mut task: iced::Task<Message>) {
+    for _ in 0..8 {
+        if task.units() == 0 {
+            return;
+        }
+        let messages = drive_all_tasks(task).await;
+        task = iced::Task::none();
+        for msg in messages {
+            let next = state.update(msg);
+            if next.units() > 0 {
+                task = next;
+            }
+        }
+    }
+}
 
 fn seed_thread_message(
     paths: &mail_core::storage_paths::AppPaths,
@@ -182,6 +200,63 @@ async fn deep_link_ignores_deleted_threads_and_only_focuses() {
 }
 
 #[tokio::test]
+async fn deep_link_resolves_junk_and_trash_only_threads_to_their_folder() {
+    let (root, paths, core, mut state) = state_with_account("ui-deep-link-disposal").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let junk_thread = ThreadId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &junk_thread,
+        &MessageId::new_v7(),
+        "junk",
+        "Junk only",
+    );
+    let trash_thread = ThreadId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &trash_thread,
+        &MessageId::new_v7(),
+        "trash",
+        "Trash only",
+    );
+
+    let task = state.update(Message::CoreControl(CoreEvent::OpenThread(
+        junk_thread.clone(),
+    )));
+    drive_until_settled(&mut state, task).await;
+    assert_eq!(state.message_view.folder, StandardFolder::Junk);
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&junk_thread));
+    assert!(
+        state
+            .message_view
+            .detail
+            .as_ref()
+            .is_some_and(|detail| !detail.messages.is_empty()),
+        "a junk-only deep link must load its messages"
+    );
+
+    let task = state.update(Message::CoreControl(CoreEvent::OpenThread(
+        trash_thread.clone(),
+    )));
+    drive_until_settled(&mut state, task).await;
+    assert_eq!(state.message_view.folder, StandardFolder::Trash);
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&trash_thread));
+    assert!(
+        state
+            .message_view
+            .detail
+            .as_ref()
+            .is_some_and(|detail| !detail.messages.is_empty()),
+        "a trash-only deep link must load its messages"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn deep_link_saves_a_dirty_composer_before_opening_the_thread() {
     let (root, paths, core, mut state) = state_with_account("ui-deep-link-composer").await;
     let account_id = state.active_account().expect("account").account_id.clone();
@@ -206,11 +281,19 @@ async fn deep_link_saves_a_dirty_composer_before_opening_the_thread() {
     ));
     assert!(state.composer.as_ref().expect("composer").dirty);
 
-    let save_task = state.handle_deep_link_open(account_id.clone(), thread_id.clone());
+    let save_task = state.handle_deep_link_open(
+        account_id.clone(),
+        thread_id.clone(),
+        StandardFolder::Inbox,
+    );
     assert!(state.composer.is_some(), "composer stays while saving");
     assert_eq!(
         state.deep_link_open,
-        Some((account_id.clone(), thread_id.clone()))
+        Some((
+            account_id.clone(),
+            thread_id.clone(),
+            StandardFolder::Inbox
+        ))
     );
     let saved = drive_output(save_task).await;
     let _ = state.update(saved);
@@ -231,6 +314,63 @@ async fn deep_link_saves_a_dirty_composer_before_opening_the_thread() {
         )
         .expect("saved draft");
     assert_eq!(subject, "Saved by deep link");
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn deep_link_saves_a_dirty_composer_behind_an_open_modal() {
+    let (root, paths, core, mut state) = state_with_account("ui-deep-link-modal-composer").await;
+    let account_id = state.active_account().expect("account").account_id.clone();
+    let target_thread = ThreadId::new_v7();
+    seed_thread_message(
+        &paths,
+        &account_id,
+        &target_thread,
+        &MessageId::new_v7(),
+        "inbox",
+        "Modal target",
+    );
+
+    let create_task = state.update(Message::ComposeRequested);
+    let created = drive_output(create_task).await;
+    let _ = state.update(created);
+    let draft_id = state.composer.as_ref().expect("composer").draft_id.clone();
+    let _ = state.update(Message::ComposerFieldChanged(
+        ComposerField::Subject,
+        String::from("Saved behind modal"),
+    ));
+    assert!(state.composer.as_ref().expect("composer").dirty);
+    state.modal = Some(ConfirmationModal::for_remove_account(
+        AccountRemovalInspection {
+            account_id: account_id.clone(),
+            display_name: String::from("Personal"),
+            unsent_drafts_count: 1,
+            pending_outbox_count: 0,
+        },
+    ));
+
+    let task = state.update(Message::CoreControl(CoreEvent::OpenThread(
+        target_thread.clone(),
+    )));
+    drive_until_settled(&mut state, task).await;
+
+    assert!(state.modal.is_some(), "an open modal must stay untouched");
+    assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert_eq!(
+        state.message_view.thread_id.as_ref(),
+        Some(&target_thread)
+    );
+    let conn = rusqlite::Connection::open(paths.db_path()).expect("open db");
+    let subject: String = conn
+        .query_row(
+            "SELECT subject FROM local_drafts WHERE draft_id = ?1",
+            rusqlite::params![draft_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("dirty draft persisted");
+    assert_eq!(subject, "Saved behind modal");
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -272,7 +412,11 @@ async fn deep_link_saves_a_dirty_quick_reply_before_switching_threads() {
         .draft_id
         .clone();
 
-    let save_task = state.handle_deep_link_open(account_id.clone(), target_thread.clone());
+    let save_task = state.handle_deep_link_open(
+        account_id.clone(),
+        target_thread.clone(),
+        StandardFolder::Inbox,
+    );
     assert!(save_task.units() > 0, "dirty quick reply must save first");
     assert_eq!(
         state.message_view.thread_id.as_ref(),
@@ -353,8 +497,10 @@ async fn open_thread_foregrounds_the_window_alongside_its_lookup() {
     ));
     assert!(messages.iter().any(|message| matches!(
         message,
-        Message::DeepLinkThreadResolved(_, resolved, Ok(Some(account)))
-            if resolved == &thread_id && account == &account_id
+        Message::DeepLinkThreadResolved(_, resolved, Ok(Some((account, folder))))
+            if resolved == &thread_id
+                && account == &account_id
+                && folder == &StandardFolder::Inbox
     )));
 
     core.shutdown().await.expect("shutdown");
@@ -412,9 +558,60 @@ async fn deep_link_opens_an_inbox_thread_while_the_mailbox_shows_junk() {
     );
     state.mailbox.folder = StandardFolder::Junk;
 
-    let _ = state.handle_deep_link_open(account_id.clone(), thread_id.clone());
+    let _ = state.handle_deep_link_open(
+        account_id.clone(),
+        thread_id.clone(),
+        StandardFolder::Inbox,
+    );
 
     assert_eq!(state.surface, ActiveSurface::MessageView);
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&thread_id));
+    assert_eq!(state.message_view.folder, StandardFolder::Inbox);
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn deep_link_resolves_a_thread_owned_by_a_non_active_account() {
+    let (root, paths, core, mut state) = state_with_account("ui-deep-link-second-account").await;
+    let second = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::Custom,
+            display_name: String::from("Second"),
+            from_email: String::from("second@example.com"),
+            imap_host: String::from("imap.second.test"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("second@example.com"),
+            imap_password: SecretString::new("second-imap"),
+            smtp_host: String::from("smtp.second.test"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("second@example.com"),
+            smtp_password: SecretString::new("second-smtp"),
+        })
+        .await
+        .expect("add second account");
+    let thread_id = ThreadId::new_v7();
+    seed_thread_message(
+        &paths,
+        &second.account_id,
+        &thread_id,
+        &MessageId::new_v7(),
+        "inbox",
+        "Second account",
+    );
+
+    let task = state.update(Message::CoreControl(CoreEvent::OpenThread(
+        thread_id.clone(),
+    )));
+    drive_until_settled(&mut state, task).await;
+
+    assert_eq!(
+        state.message_view.account_id.as_ref(),
+        Some(&second.account_id)
+    );
     assert_eq!(state.message_view.thread_id.as_ref(), Some(&thread_id));
     assert_eq!(state.message_view.folder, StandardFolder::Inbox);
 
@@ -449,7 +646,11 @@ async fn deep_link_flushes_a_dirty_quick_reply_on_the_same_thread() {
         .draft_id
         .clone();
 
-    let save_task = state.handle_deep_link_open(account_id.clone(), thread_id.clone());
+    let save_task = state.handle_deep_link_open(
+        account_id.clone(),
+        thread_id.clone(),
+        StandardFolder::Inbox,
+    );
     assert!(save_task.units() > 0, "dirty quick reply must flush first");
     assert_eq!(state.message_view.thread_id.as_ref(), Some(&thread_id));
     let saved = drive_output(save_task).await;
@@ -491,7 +692,11 @@ async fn deep_link_discards_a_clean_new_composer_and_opens_the_thread() {
     let _ = state.update(created);
     let draft_id = state.composer.as_ref().expect("composer").draft_id.clone();
 
-    let discard_task = state.handle_deep_link_open(account_id.clone(), thread_id.clone());
+    let discard_task = state.handle_deep_link_open(
+        account_id.clone(),
+        thread_id.clone(),
+        StandardFolder::Inbox,
+    );
     let discarded = drive_output(discard_task).await;
     let _ = state.update(discarded);
 
@@ -537,7 +742,11 @@ async fn deep_link_save_failure_keeps_the_composer_and_clears_the_pending_target
     ));
     let save_seq = state.composer.as_ref().expect("composer").save_seq;
 
-    let _ = state.handle_deep_link_open(account_id.clone(), thread_id.clone());
+    let _ = state.handle_deep_link_open(
+        account_id.clone(),
+        thread_id.clone(),
+        StandardFolder::Inbox,
+    );
     let _ = state.update(Message::ComposerSaved(
         draft_id.clone(),
         save_seq,
@@ -580,7 +789,7 @@ async fn stale_deep_link_resolution_never_overrides_the_newer_click() {
     let task = state.update(Message::DeepLinkThreadResolved(
         0,
         stale_thread,
-        Ok(Some(account_id)),
+        Ok(Some((account_id, StandardFolder::Inbox))),
     ));
     let _ = drive_all_tasks(task).await;
     assert_eq!(state.surface, ActiveSurface::MailboxList);

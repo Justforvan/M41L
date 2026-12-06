@@ -40,6 +40,8 @@ use super::single_instance::sid_hash_hex;
 pub const MAX_FRAME_BYTES: usize = 512;
 /// Read deadline before the server drops a silent client.
 const READ_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Client retry window must outlast one server read deadline or a click can be lost.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const PIPE_PREFIX: &str = r"\\.\pipe\dev.m41.mail.ipc.";
 
 /// Deep link requested by a toast activation or a second process launch.
@@ -173,7 +175,7 @@ pub fn current_session_id() -> Result<u32, PipeError> {
 pub fn forward_launch_intent(intent: &LaunchIntent) -> Result<(), PipeError> {
     let name = current_pipe_name()?;
     let wide = wide_null(&name);
-    let deadline = Instant::now() + READ_TIMEOUT;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
     let handle = loop {
         // SAFETY: `wide` is null-terminated for the duration of the call.
         match unsafe {
@@ -510,9 +512,14 @@ fn convert_sddl(sddl: &str) -> Result<PSECURITY_DESCRIPTOR, u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameError, LaunchIntent, MAX_FRAME_BYTES, encode_frame, launch_intent_from_args,
-        parse_frame, pipe_name_for_sid,
+        CONNECT_TIMEOUT, FrameError, LaunchIntent, MAX_FRAME_BYTES, READ_TIMEOUT, encode_frame,
+        launch_intent_from_args, parse_frame, pipe_name_for_sid,
     };
+
+    #[test]
+    fn connect_retry_window_outlasts_one_server_read() {
+        assert!(CONNECT_TIMEOUT > READ_TIMEOUT);
+    }
 
     #[test]
     fn pipe_name_is_deterministic_and_scoped_by_sid_and_session() {

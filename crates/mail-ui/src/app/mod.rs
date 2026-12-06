@@ -111,7 +111,7 @@ pub struct AppState {
     message_view: MessageViewState,
     composer: Option<ComposerState>,
     /// Thread waiting for a dirty composer save before a toast/second-instance deep link opens it.
-    deep_link_open: Option<(AccountId, ThreadId)>,
+    deep_link_open: Option<(AccountId, ThreadId, StandardFolder)>,
     /// Monotonic sequence so a slower, older thread lookup never overrides a newer deep link.
     deep_link_seq: u64,
     last_mailto_effect: Option<MailtoTarget>,
@@ -269,7 +269,11 @@ pub enum Message {
     },
     BackFromMessageView,
     ThreadDetailLoaded(u64, Result<Option<ThreadDetail>, String>),
-    DeepLinkThreadResolved(u64, ThreadId, Result<Option<AccountId>, String>),
+    DeepLinkThreadResolved(
+        u64,
+        ThreadId,
+        Result<Option<(AccountId, StandardFolder)>, String>,
+    ),
     QuickReplyBodyAction(text_editor::Action),
     QuickReplyAutoSaveDue(DraftId, u64),
     QuickReplyDraftCreated(u64, DraftId, Result<LocalDraft, String>),

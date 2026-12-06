@@ -39,11 +39,15 @@ const SHORTCUT_FILE_NAME: &str = "M41L.lnk";
 const MAX_TOAST_TEXT_CHARS: usize = 120;
 
 /// Sanitizes sender/subject text: whitespace collapses to single spaces, XML-invalid control
-/// characters are removed, and the result is capped at 120 characters.
+/// characters and zero-width/BiDi formatting are removed, and the result is capped at 120
+/// characters.
 pub fn sanitize_toast_text(input: &str) -> String {
     let mut out = String::new();
     let mut pending_space = false;
     for ch in input.chars() {
+        if is_bidi_or_format(ch) {
+            continue;
+        }
         if ch.is_control() {
             if matches!(ch, '\t' | '\n' | '\r') {
                 pending_space = !out.is_empty();
@@ -73,6 +77,14 @@ pub fn sanitize_toast_text(input: &str) -> String {
 fn is_xml_1_0_char(ch: char) -> bool {
     matches!(ch,
         '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+/// Zero-width and BiDi override characters that could reorder or spoof toast text.
+fn is_bidi_or_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
 }
 
 /// Toast activation argument: exactly `thread_id=<uuid>`.
@@ -406,6 +418,22 @@ mod tests {
 
         assert_eq!(sanitize_toast_text("  a \n b  "), "a b");
         assert_eq!(sanitize_toast_text(""), "");
+    }
+
+    #[test]
+    fn sanitize_strips_bidi_and_zero_width_formatting_before_truncating() {
+        let raw = format!(
+            "a\u{200E}b\u{200F}c\u{202C}d\u{2066}e\u{200B}f\u{FEFF}{}",
+            "y".repeat(200)
+        );
+        let clean = sanitize_toast_text(&raw);
+        assert!(clean.starts_with("abcdefyy"));
+        for format_ch in [
+            '\u{200E}', '\u{200F}', '\u{202C}', '\u{2066}', '\u{200B}', '\u{FEFF}',
+        ] {
+            assert!(!clean.contains(format_ch));
+        }
+        assert_eq!(clean.chars().count(), MAX_TOAST_TEXT_CHARS);
     }
 
     #[test]

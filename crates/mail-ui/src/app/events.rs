@@ -102,7 +102,7 @@ impl AppState {
         if self
             .deep_link_open
             .as_ref()
-            .is_some_and(|(id, _)| id == account_id)
+            .is_some_and(|(id, _, _)| id == account_id)
         {
             self.deep_link_open = None;
         }

@@ -569,23 +569,42 @@ impl CoreHandle {
         self.notifier.install(notifier);
     }
 
-    /// Resolves a thread's owning account in SQLite (deleted threads return `None`).
-    pub async fn thread_account(
+    /// Resolves a thread's owning account and the folder its visible messages live in
+    /// (deleted threads return `None`; all-disposal threads resolve to Junk/Trash).
+    pub async fn thread_location(
         &self,
         thread_id: &ThreadId,
-    ) -> Result<Option<AccountId>, CoreError> {
+    ) -> Result<Option<(AccountId, StandardFolder)>, CoreError> {
         let thread_id = thread_id.clone();
         self.read_pool
-            .read("thread_account", move |conn| {
-                let raw: Option<String> = conn
+            .read("thread_location", move |conn| {
+                let row: Option<(String, i64, i64)> = conn
                     .query_row(
-                        "SELECT account_id FROM threads WHERE thread_id = ?1",
+                        "SELECT t.account_id, \
+                                COALESCE(SUM(CASE WHEN m.standard_folder IN ('trash','junk') \
+                                     THEN 0 ELSE 1 END), 0), \
+                                COALESCE(SUM(CASE WHEN m.standard_folder = 'junk' \
+                                     THEN 1 ELSE 0 END), 0) \
+                         FROM threads t LEFT JOIN messages m ON m.thread_id = t.thread_id \
+                         WHERE t.thread_id = ?1 \
+                         GROUP BY t.account_id",
                         rusqlite::params![thread_id.as_str()],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?;
-                raw.map(|raw| AccountId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery))
-                    .transpose()
+                row.map(|(raw, visible, junk)| {
+                    let account_id =
+                        AccountId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    let folder = if visible > 0 {
+                        StandardFolder::Inbox
+                    } else if junk > 0 {
+                        StandardFolder::Junk
+                    } else {
+                        StandardFolder::Trash
+                    };
+                    Ok((account_id, folder))
+                })
+                .transpose()
             })
             .await
     }

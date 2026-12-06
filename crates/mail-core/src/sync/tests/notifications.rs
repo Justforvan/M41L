@@ -137,7 +137,7 @@ impl Fixture {
         state.folders.get_mut(folder).expect("folder").uidvalidity = uidvalidity;
     }
 
-    async fn sync(&mut self) {
+    async fn sync(&mut self) -> SyncConnectivity {
         self.core
             .manual_sync(Some(self.acct_id.clone()))
             .await
@@ -152,13 +152,13 @@ impl Fixture {
                     if status.connectivity == SyncConnectivity::Syncing {
                         saw_syncing = true;
                     } else if saw_syncing {
-                        return;
+                        return status.connectivity;
                     }
                 }
             }
         })
         .await
-        .expect("sync cycle");
+        .expect("sync cycle")
     }
 
     fn thread_for(&self, rfc: &str) -> ThreadId {
@@ -299,17 +299,65 @@ async fn global_mute_and_uidvalidity_reset_stay_silent() {
     fixture.sync().await;
     assert!(fixture.recorder.take().is_empty());
 
-    fixture
+    let settings = fixture
         .core
         .set_global_notifications_enabled(true)
         .await
         .expect("global unmute");
+    assert!(settings.global_notifications_enabled);
+    fixture.push_message("INBOX", 3, Some("global-unmuted@example.com"), "Global unmuted");
+    fixture.sync().await;
+    let toasts = fixture.recorder.take();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].subject, "Global unmuted");
+
     fixture.bump_uidvalidity("INBOX", 101);
-    fixture.push_message("INBOX", 3, Some("resync@example.com"), "During resync");
+    fixture.push_message("INBOX", 4, Some("resync@example.com"), "During resync");
     fixture.sync().await;
     assert!(
         fixture.recorder.take().is_empty(),
         "a UIDVALIDITY reset fetch never notifies"
+    );
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn notification_state_read_failure_suppresses_toasts_without_aborting_sync() {
+    let mut fixture = Fixture::boot("notify-state-read-failure", folders_with_inbox_and_junk()).await;
+    assert!(fixture.recorder.take().is_empty());
+
+    {
+        let conn = SyncConnection::open(fixture.paths.db_path()).expect("db");
+        conn.execute("DROP TABLE app_settings", []).expect("drop");
+    }
+
+    fixture.push_named_message(
+        "INBOX",
+        2,
+        "still-ingested@example.com",
+        "Still ingested",
+        "Alice",
+    );
+    let status = fixture.sync().await;
+    assert!(
+        fixture.recorder.take().is_empty(),
+        "a failed notification read must fail closed"
+    );
+    let conn = SyncConnection::open(fixture.paths.db_path()).expect("db");
+    let ingested: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE rfc_message_id = ?1",
+            rusqlite::params!["still-ingested@example.com"],
+            |row| row.get(0),
+        )
+        .expect("count messages");
+    drop(conn);
+    assert_eq!(ingested, 1, "ingestion must still commit");
+    assert_eq!(
+        status,
+        SyncConnectivity::ManualPaused,
+        "the cycle must not end in an error"
     );
 
     fixture.finish().await;
@@ -324,6 +372,26 @@ async fn notification_state_defaults_to_suppressed_for_unknown_accounts() {
         .await
         .expect("state");
     assert_eq!(state, NotificationSettings::SUPPRESSED);
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn seen_rfc_message_ids_errors_when_messages_table_is_unavailable() {
+    let (root, paths) = temp_paths("notify-seen-read-failure");
+    let db_path = paths.db_path();
+    let store = crate::store::SqliteStore::open(paths).await.expect("store");
+    {
+        let conn = SyncConnection::open(&db_path).expect("db");
+        conn.execute("ALTER TABLE messages RENAME TO messages_gone", [])
+            .expect("rename messages");
+    }
+    assert!(
+        store
+            .seen_rfc_message_ids(&AccountId::new_v7(), &[String::from("<x@example.com>")])
+            .await
+            .is_err()
+    );
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
