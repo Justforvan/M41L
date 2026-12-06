@@ -135,6 +135,8 @@ pub(crate) fn view_load_remote_images_button<'a>(
     message_id: MessageId,
     loading: bool,
     enabled: bool,
+    focused: bool,
+    window_width: f32,
 ) -> Element<'a, Message> {
     let label = if loading {
         "Loading images"
@@ -157,13 +159,14 @@ pub(crate) fn view_load_remote_images_button<'a>(
     .align_y(Alignment::Center);
 
     button(content)
+        .height(tokens::tap_height(window_width))
         .padding(Padding {
             top: tokens::SPACE_1,
             bottom: tokens::SPACE_1,
             left: tokens::SPACE_3,
             right: tokens::SPACE_3,
         })
-        .style(|_theme, status| {
+        .style(move |_theme, status| {
             let bg = match status {
                 button::Status::Hovered | button::Status::Pressed => tokens::SURFACE_WELL,
                 button::Status::Active | button::Status::Disabled => tokens::CANVAS,
@@ -172,8 +175,16 @@ pub(crate) fn view_load_remote_images_button<'a>(
                 background: Some(Background::Color(bg)),
                 text_color: tokens::INK_SECONDARY,
                 border: Border {
-                    color: tokens::BORDER_HAIRLINE,
-                    width: tokens::HAIRLINE_WIDTH,
+                    color: if focused {
+                        tokens::PRIMARY
+                    } else {
+                        tokens::BORDER_HAIRLINE
+                    },
+                    width: if focused {
+                        tokens::FOCUS_RING_WIDTH
+                    } else {
+                        tokens::HAIRLINE_WIDTH
+                    },
                     radius: tokens::RADIUS_SM.into(),
                 },
                 ..button::Style::default()
@@ -185,7 +196,11 @@ pub(crate) fn view_load_remote_images_button<'a>(
 
 /// Renders a Tier 1 [`SemanticDocument`] inside the flat `920px` `SURFACE_PURE` paper frame
 /// (`1px BORDER_HAIRLINE`, `RADIUS_MD`, zero drop shadow, zero nested scrollable).
-pub(crate) fn view_html_paper_frame<'a>(prepared: &'a PreparedHtmlSession) -> Element<'a, Message> {
+pub(crate) fn view_html_paper_frame<'a>(
+    prepared: &'a PreparedHtmlSession,
+    window_width: f32,
+) -> Element<'a, Message> {
+    let max_image_width = tokens::html_image_max_width(window_width);
     let blocks = &prepared.session.document().blocks;
     let body: Element<'a, Message> = if blocks.is_empty() {
         iced_selection::text(prepared.session.plain_fallback())
@@ -196,7 +211,7 @@ pub(crate) fn view_html_paper_frame<'a>(prepared: &'a PreparedHtmlSession) -> El
             .style(selectable_text_style(tokens::INK_PRIMARY))
             .into()
     } else {
-        view_blocks(blocks, prepared, 0)
+        view_blocks(blocks, prepared, 0, max_image_width)
     };
 
     container(body)
@@ -219,10 +234,11 @@ fn view_blocks<'a>(
     blocks: &'a [SemanticBlock],
     prepared: &'a PreparedHtmlSession,
     depth: usize,
+    max_image_width: f32,
 ) -> Element<'a, Message> {
     let mut col = column![].spacing(tokens::SPACE_3).width(Fill);
     for block in blocks {
-        if let Some(el) = view_block(block, prepared, depth) {
+        if let Some(el) = view_block(block, prepared, depth, max_image_width) {
             col = col.push(el);
         }
     }
@@ -233,6 +249,7 @@ fn view_block<'a>(
     block: &'a SemanticBlock,
     prepared: &'a PreparedHtmlSession,
     depth: usize,
+    max_image_width: f32,
 ) -> Option<Element<'a, Message>> {
     // Guard against pathological recursion even after parser caps.
     if depth > 64 {
@@ -256,7 +273,7 @@ fn view_block<'a>(
             false,
         )),
         SemanticBlock::Blockquote { blocks } => {
-            let inner = view_blocks(blocks, prepared, depth + 1);
+            let inner = view_blocks(blocks, prepared, depth + 1, max_image_width);
             let bar = container(iced::widget::space())
                 .width(3.0)
                 .height(Fill)
@@ -291,7 +308,10 @@ fn view_block<'a>(
                     .line_height(tokens::BODY_LG.line_height)
                     .font(tokens::BODY_LG.font)
                     .color(tokens::INK_SECONDARY);
-                let item_row = row![marker_el, view_blocks(item_blocks, prepared, depth + 1)]
+                let item_row = row![
+                    marker_el,
+                    view_blocks(item_blocks, prepared, depth + 1, max_image_width)
+                ]
                     .spacing(tokens::SPACE_2)
                     .align_y(Alignment::Start)
                     .width(Fill);
@@ -363,16 +383,24 @@ fn view_block<'a>(
             if let Some(cid_key) = cid.as_deref()
                 && let Some(handle) = prepared.cid_handles.get(cid_key)
             {
-                let max_img_w = tokens::HTML_PAPER_MAX_WIDTH - tokens::SPACE_12;
                 let img = image(handle.clone()).width(Length::Shrink);
-                return Some(container(img).max_width(max_img_w).into());
+                return Some(
+                    container(img)
+                        .max_width(max_image_width)
+                        .clip(true)
+                        .into(),
+                );
             }
             if let Some(url) = remote_url.as_deref()
                 && let Some(handle) = prepared.remote_handles.get(url)
             {
-                let max_img_w = tokens::HTML_PAPER_MAX_WIDTH - tokens::SPACE_12;
                 let img = image(handle.clone()).width(Length::Shrink);
-                return Some(container(img).max_width(max_img_w).into());
+                return Some(
+                    container(img)
+                        .max_width(max_image_width)
+                        .clip(true)
+                        .into(),
+                );
             }
             if !alt.is_empty() {
                 return Some(

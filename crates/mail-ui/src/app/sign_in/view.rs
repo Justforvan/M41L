@@ -3,12 +3,17 @@
 use iced::widget::{
     Svg, button, column, container, row, scrollable, space, svg, text, text_input, tooltip,
 };
-use iced::{Alignment, Element, Fill, Padding};
+use iced::{Alignment, Element, Fill, Length, Padding};
 use mail_core::credentials::SecretString;
 use mail_core::presets::{ALL_PROVIDERS, preset_for};
 
+use crate::app::focus::{
+    SIGN_IN_EMAIL_ID, SIGN_IN_FROM_ID, SIGN_IN_IMAP_HOST_ID, SIGN_IN_IMAP_PORT_ID,
+    SIGN_IN_IMAP_USER_ID, SIGN_IN_NAME_ID, SIGN_IN_PASSWORD_ID, SIGN_IN_SMTP_HOST_ID,
+    SIGN_IN_SMTP_PORT_ID, SIGN_IN_SMTP_USER_ID, SignInFocus, SurfaceFocus,
+};
 use crate::app::widgets::{
-    IconButtonStyle, disclosure_button_style, field_label, hairline_rule, input_style,
+    IconButtonStyle, disclosure_button_style, field_label, focus_ring, hairline_rule, input_style,
     preset_button_style, primary_pill_style, quiet_scrollbar_style, quiet_vertical_scrollbar,
     secondary_button_style, tls_mode_row, tooltip_icon_button, view_loading_status,
 };
@@ -16,6 +21,10 @@ use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
 
 impl AppState {
+    fn sign_in_focused(&self, target: &SignInFocus) -> bool {
+        self.surface_focus.as_ref() == Some(&SurfaceFocus::SignIn(target.clone()))
+    }
+
     pub(in crate::app) fn view_sign_in(&self) -> Element<'_, Message> {
         let has_accounts = !self.snapshot.accounts.is_empty();
         let is_edit = self.sign_in.is_edit();
@@ -35,7 +44,10 @@ impl AppState {
                 icons::ICON_SIZE,
                 icon_btn_size,
                 "Back",
-                IconButtonStyle::Normal { active: false },
+                IconButtonStyle::Normal {
+                    active: false,
+                    focused: self.sign_in_focused(&SignInFocus::Back),
+                },
                 (!self.sign_in.connecting).then_some(Message::CancelSignIn),
                 tooltip::Position::Bottom,
             );
@@ -55,6 +67,7 @@ impl AppState {
         for kind in ALL_PROVIDERS {
             let preset = preset_for(kind);
             let selected = self.sign_in.provider == kind;
+            let focused = self.sign_in_focused(&SignInFocus::Preset(kind));
             let btn = button(
                 container(
                     text(preset.label)
@@ -66,13 +79,14 @@ impl AppState {
                 .center_x(Fill),
             )
             .width(Fill)
+            .height(tokens::tap_height(self.window_width))
             .padding(Padding {
                 top: tokens::SPACE_2,
                 bottom: tokens::SPACE_2,
                 left: tokens::SPACE_2,
                 right: tokens::SPACE_2,
             })
-            .style(move |_theme, status| preset_button_style(selected, status))
+            .style(move |_theme, status| preset_button_style(selected, focused, status))
             .on_press_maybe((!self.sign_in.connecting).then_some(Message::SelectPreset(kind)));
             preset_row = preset_row.push(btn);
         }
@@ -113,6 +127,8 @@ impl AppState {
                 "name@icloud.com",
                 false,
                 false,
+                SIGN_IN_EMAIL_ID,
+                self.sign_in_focused(&SignInFocus::Email),
                 Message::EmailChanged,
             ))
             .push(self.labeled_input(
@@ -121,6 +137,8 @@ impl AppState {
                 password_placeholder,
                 true,
                 false,
+                SIGN_IN_PASSWORD_ID,
+                self.sign_in_focused(&SignInFocus::Password),
                 |raw| Message::PasswordChanged(SecretString::new(raw)),
             ))
             .push(self.labeled_input(
@@ -129,6 +147,8 @@ impl AppState {
                 "",
                 false,
                 false,
+                SIGN_IN_NAME_ID,
+                self.sign_in_focused(&SignInFocus::DisplayName),
                 Message::DisplayNameChanged,
             ));
 
@@ -139,6 +159,8 @@ impl AppState {
                 "hello@domain.example",
                 false,
                 false,
+                SIGN_IN_FROM_ID,
+                self.sign_in_focused(&SignInFocus::FromEmail),
                 Message::FromEmailChanged,
             ));
         }
@@ -161,13 +183,21 @@ impl AppState {
             .width(Fill),
         )
         .width(Fill)
+        .height(tokens::tap_height(self.window_width))
         .padding(Padding {
             top: tokens::SPACE_2,
             bottom: tokens::SPACE_2,
             left: tokens::SPACE_1,
             right: tokens::SPACE_1,
         })
-        .style(|_theme, status| disclosure_button_style(status))
+        .style(move |_theme, status| {
+            let mut style = disclosure_button_style(status);
+            if self.sign_in_focused(&SignInFocus::ServersToggle) {
+                style.border.color = tokens::PRIMARY;
+                style.border.width = tokens::FOCUS_RING_WIDTH;
+            }
+            style
+        })
         .on_press_maybe((!self.sign_in.connecting).then_some(Message::ToggleServers));
 
         stack = stack.push(hairline_rule()).push(servers_toggle);
@@ -177,10 +207,7 @@ impl AppState {
         }
 
         if self.sign_in.connecting {
-            stack = stack.push(view_loading_status(
-                "Verifying IMAP & SMTP connection...",
-                self.loading_tick,
-            ));
+            stack = stack.push(view_loading_status("Verifying IMAP & SMTP connection..."));
         }
 
         let primary_label = match (is_edit, self.sign_in.connecting) {
@@ -208,7 +235,14 @@ impl AppState {
             left: tokens::SPACE_6,
             right: tokens::SPACE_6,
         })
-        .style(|_theme, status| primary_pill_style(status))
+        .style(move |_theme, status| {
+            let mut style = primary_pill_style(status);
+            if self.sign_in_focused(&SignInFocus::Connect) {
+                style.border.color = tokens::PRIMARY;
+                style.border.width = tokens::FOCUS_RING_WIDTH;
+            }
+            style
+        })
         .on_press_maybe((!self.sign_in.connecting).then_some(Message::ConnectSubmitted));
 
         if has_accounts {
@@ -229,7 +263,14 @@ impl AppState {
                 left: tokens::SPACE_6,
                 right: tokens::SPACE_6,
             })
-            .style(|_theme, status| secondary_button_style(status))
+            .style(move |_theme, status| {
+                let mut style = secondary_button_style(status);
+                if self.sign_in_focused(&SignInFocus::Cancel) {
+                    style.border.color = tokens::PRIMARY;
+                    style.border.width = tokens::FOCUS_RING_WIDTH;
+                }
+                style
+            })
             .on_press_maybe((!self.sign_in.connecting).then_some(Message::CancelSignIn));
 
             stack = stack.push(
@@ -265,11 +306,14 @@ impl AppState {
         let imap_row = row![
             column![
                 field_label("Host"),
-                self.styled_text_input(
+                self.labeled_text_input(
                     &self.sign_in.imap_host,
                     "imap.example.com",
                     false,
                     true,
+                    SIGN_IN_IMAP_HOST_ID,
+                    self.sign_in_focused(&SignInFocus::ImapHost),
+                    Length::Fill,
                     Message::ImapHostChanged,
                 ),
             ]
@@ -277,14 +321,16 @@ impl AppState {
             .width(Fill),
             column![
                 field_label("Port"),
-                self.styled_text_input(
+                self.labeled_text_input(
                     &self.sign_in.imap_port,
                     "993",
                     false,
                     true,
+                    SIGN_IN_IMAP_PORT_ID,
+                    self.sign_in_focused(&SignInFocus::ImapPort),
+                    Length::Fixed(tokens::PORT_INPUT_WIDTH),
                     Message::ImapPortChanged,
-                )
-                .width(tokens::PORT_INPUT_WIDTH),
+                ),
             ]
             .spacing(tokens::SPACE_1),
         ]
@@ -294,17 +340,25 @@ impl AppState {
         let imap_tls = tls_mode_row(
             self.sign_in.imap_tls_mode,
             self.sign_in.connecting,
+            self.window_width,
+            self.surface_focus.as_ref().and_then(|focus| match focus {
+                SurfaceFocus::SignIn(SignInFocus::ImapTls(mode)) => Some(*mode),
+                _ => None,
+            }),
             Message::ImapTlsModeSelected,
         );
 
         let smtp_row = row![
             column![
                 field_label("Host"),
-                self.styled_text_input(
+                self.labeled_text_input(
                     &self.sign_in.smtp_host,
                     "smtp.example.com",
                     false,
                     true,
+                    SIGN_IN_SMTP_HOST_ID,
+                    self.sign_in_focused(&SignInFocus::SmtpHost),
+                    Length::Fill,
                     Message::SmtpHostChanged,
                 ),
             ]
@@ -312,14 +366,16 @@ impl AppState {
             .width(Fill),
             column![
                 field_label("Port"),
-                self.styled_text_input(
+                self.labeled_text_input(
                     &self.sign_in.smtp_port,
                     "587",
                     false,
                     true,
+                    SIGN_IN_SMTP_PORT_ID,
+                    self.sign_in_focused(&SignInFocus::SmtpPort),
+                    Length::Fixed(tokens::PORT_INPUT_WIDTH),
                     Message::SmtpPortChanged,
-                )
-                .width(tokens::PORT_INPUT_WIDTH),
+                ),
             ]
             .spacing(tokens::SPACE_1),
         ]
@@ -329,6 +385,11 @@ impl AppState {
         let smtp_tls = tls_mode_row(
             self.sign_in.smtp_tls_mode,
             self.sign_in.connecting,
+            self.window_width,
+            self.surface_focus.as_ref().and_then(|focus| match focus {
+                SurfaceFocus::SignIn(SignInFocus::SmtpTls(mode)) => Some(*mode),
+                _ => None,
+            }),
             Message::SmtpTlsModeSelected,
         );
 
@@ -346,6 +407,8 @@ impl AppState {
                 "",
                 false,
                 false,
+                SIGN_IN_IMAP_USER_ID,
+                self.sign_in_focused(&SignInFocus::ImapUsername),
                 Message::ImapUsernameChanged,
             ),
             hairline_rule(),
@@ -362,6 +425,8 @@ impl AppState {
                 "",
                 false,
                 false,
+                SIGN_IN_SMTP_USER_ID,
+                self.sign_in_focused(&SignInFocus::SmtpUsername),
                 Message::SmtpUsernameChanged,
             ),
         ]
@@ -377,15 +442,43 @@ impl AppState {
         placeholder: &str,
         secure: bool,
         mono: bool,
+        id: &'static str,
+        focused: bool,
         on_input: impl Fn(String) -> Message + 'a,
     ) -> Element<'a, Message> {
         column![
             field_label(label),
-            self.styled_text_input(value, placeholder, secure, mono, on_input),
+            self.labeled_text_input(
+                value,
+                placeholder,
+                secure,
+                mono,
+                id,
+                focused,
+                Length::Fill,
+                on_input
+            ),
         ]
         .spacing(tokens::SPACE_1)
         .width(Fill)
         .into()
+    }
+
+    fn labeled_text_input<'a>(
+        &self,
+        value: &str,
+        placeholder: &str,
+        secure: bool,
+        mono: bool,
+        id: &'static str,
+        focused: bool,
+        width: Length,
+        on_input: impl Fn(String) -> Message + 'a,
+    ) -> Element<'a, Message> {
+        focus_ring(
+            self.styled_text_input(value, placeholder, secure, mono, id, width, on_input),
+            focused,
+        )
     }
 
     fn styled_text_input<'a>(
@@ -394,15 +487,24 @@ impl AppState {
         placeholder: &str,
         secure: bool,
         mono: bool,
+        id: &'static str,
+        width: Length,
         on_input: impl Fn(String) -> Message + 'a,
     ) -> text_input::TextInput<'a, Message> {
         let scale = if mono { tokens::MONO_SM } else { tokens::BODY_MD };
+        let vertical = tokens::tap_padding(
+            self.window_width,
+            tokens::SPACE_2,
+            scale.line_height.0,
+        );
         let input = text_input(placeholder, value)
+            .id(iced::widget::Id::new(id))
             .font(scale.font)
             .size(scale.size)
+            .width(width)
             .padding(Padding {
-                top: tokens::SPACE_2,
-                bottom: tokens::SPACE_2,
+                top: vertical,
+                bottom: vertical,
                 left: tokens::SPACE_3,
                 right: tokens::SPACE_3,
             })
@@ -412,9 +514,7 @@ impl AppState {
         if self.sign_in.connecting {
             input
         } else {
-            input
-                .on_input(on_input)
-                .on_submit(Message::ConnectSubmitted)
+            input.on_input(on_input)
         }
     }
 }

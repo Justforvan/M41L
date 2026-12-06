@@ -30,7 +30,7 @@ impl AppState {
                 self.window_width = size.width;
                 if size.height.is_finite() && size.height > 0.0 {
                     self.mailbox.viewport_height =
-                        (size.height - crate::theme::tokens::TITLE_BAR_HEIGHT).max(1.0);
+                        (size.height - crate::theme::tokens::title_bar_height(size.width)).max(1.0);
                 }
                 if let Some(id) = self.window_id {
                     window::is_maximized(id).map(Message::WindowMaximizedState)
@@ -64,10 +64,6 @@ impl AppState {
                     return Task::none();
                 }
                 self.with_window_id(move |id| window::drag_resize(id, direction))
-            }
-            Message::LoadingAnimationTick => {
-                self.loading_tick = self.loading_tick.wrapping_add(1);
-                Task::none()
             }
             Message::CloseRequested(window_id) => self.handle_close_requested(window_id),
             Message::ShutdownCompleted(window_id, result) => {
@@ -275,6 +271,10 @@ impl AppState {
                 self.restored_focus = None;
                 Task::none()
             }
+            Message::SurfaceFocusMove(delta) => self.handle_surface_focus_move(delta),
+            Message::SurfaceActivateFocus => self.activate_surface_stop(),
+            Message::SurfaceClearFocus => self.handle_surface_clear_focus(),
+            Message::SurfaceEscape => self.handle_surface_escape(),
             Message::ManualSyncRequested => {
                 if self.shutting_down || self.modal.is_some() || self.is_active_scope_syncing() {
                     return Task::none();

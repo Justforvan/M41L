@@ -36,6 +36,22 @@ fn mailbox_press(key: Key) -> Message {
         .expect("mailbox key event must map")
 }
 
+fn surface_press(key: Key) -> Message {
+    let event = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::default(),
+        text: None,
+        repeat: false,
+    });
+    crate::app::focus::map_surface_key_event(event, event::Status::Ignored, window::Id::unique())
+        .expect("surface key event must map")
+}
+
 fn press(key: Key, modifiers: Modifiers) -> Message {
     let event = Event::Keyboard(keyboard::Event::KeyPressed {
         key: key.clone(),
@@ -692,7 +708,7 @@ async fn draft_row_keyboard_focus_toggle_and_activation_work() {
         state.mailbox.focused_draft_row.as_ref(),
         Some(&draft_id)
     );
-    let _ = state.update(mailbox_press(Key::Named(Named::Space)));
+    let _ = state.update(surface_press(Key::Named(Named::Space)));
     assert_eq!(state.surface, ActiveSurface::Composer);
 
     let _ = state.update(Message::ComposerBack);
@@ -701,7 +717,7 @@ async fn draft_row_keyboard_focus_toggle_and_activation_work() {
     let _ = state.update(mailbox_press(Key::Named(Named::ArrowDown)));
     let _ = state.update(mailbox_press(Key::Named(Named::ArrowRight)));
     assert!(state.mailbox.focused_draft_discard);
-    let discard_task = state.update(mailbox_press(Key::Named(Named::Enter)));
+    let discard_task = state.update(surface_press(Key::Named(Named::Enter)));
     let discarded = drive_output(discard_task).await;
     let _ = state.update(discarded);
     assert!(state.mailbox.draft_page.rows.is_empty());

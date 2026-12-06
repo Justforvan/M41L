@@ -3,6 +3,7 @@
 mod composer;
 mod deep_link;
 mod events;
+mod focus;
 mod mailbox_list;
 mod message_view;
 mod modal;
@@ -28,7 +29,7 @@ use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSettings,
     AppSnapshot, AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail,
-    FolderCounts, LocalDraft, MailboxScope, MessageBodyState, MessageId, OutboxId, ProviderKind,
+    FolderCounts, LocalDraft, MailboxScope, MessageId, OutboxId, ProviderKind,
     SaveDraftRequest, SenderIdentityId, StandardFolder, SyncConnectivity, SyncInterval, SyncStatus,
     ThreadDetail, ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
@@ -40,11 +41,9 @@ use mail_render::links::MailtoTarget;
 use self::composer::{ComposerField, ComposerOrigin, ComposerState, composer_save_request};
 #[cfg(test)]
 use self::events::{CoreSubKey, core_event_stream};
+use self::focus::SurfaceFocus;
 use self::mailbox_list::MailboxListState;
-use self::message_view::{
-    AttachmentActionError, BodyFetchError, MessageBodyFetchStatus, MessageHtmlState,
-    MessageViewState, QuickReplyOrigin,
-};
+use self::message_view::{AttachmentActionError, BodyFetchError, MessageViewState, QuickReplyOrigin};
 use self::modal::{ConfirmationModal, FocusTarget};
 use self::preferences::{AccountRowStatus, IdentityDraft};
 use self::sign_in::SignInForm;
@@ -94,7 +93,6 @@ pub struct AppState {
     last_titlebar_press: Option<Instant>,
     titlebar_close_hovered: bool,
     manual_sync_pending: bool,
-    loading_tick: u8,
     test_seq: HashMap<AccountId, u64>,
     testing_accounts: HashMap<AccountId, u64>,
     account_statuses: HashMap<AccountId, AccountRowStatus>,
@@ -107,6 +105,8 @@ pub struct AppState {
     inspecting_removal: Option<(AccountId, u64)>,
     removal_inspect_seq: u64,
     restored_focus: Option<FocusTarget>,
+    /// Keyboard stop for the active surface, rebuilt from state on every key event.
+    surface_focus: Option<SurfaceFocus>,
     mailbox: MailboxListState,
     message_view: MessageViewState,
     composer: Option<ComposerState>,
@@ -134,7 +134,6 @@ pub enum Message {
     TitleBarClose,
     TitleBarCloseHovered(bool),
     WindowDragResize(window::Direction),
-    LoadingAnimationTick,
     CloseRequested(window::Id),
     ShutdownCompleted(window::Id, Result<(), String>),
     CoreControl(CoreEvent),
@@ -181,6 +180,10 @@ pub enum Message {
     RemoveAccountCompleted(AccountId, Result<(), String>),
     ActivateRestoredFocus,
     ClearRestoredFocus,
+    SurfaceFocusMove(isize),
+    SurfaceActivateFocus,
+    SurfaceClearFocus,
+    SurfaceEscape,
     ManualSyncRequested,
     ManualSyncCompleted(Result<(), String>),
     SelectFoldersAccount(AccountId),
@@ -352,7 +355,6 @@ impl AppState {
             last_titlebar_press: None,
             titlebar_close_hovered: false,
             manual_sync_pending: false,
-            loading_tick: 0,
             test_seq: HashMap::new(),
             testing_accounts: HashMap::new(),
             account_statuses: HashMap::new(),
@@ -365,6 +367,7 @@ impl AppState {
             inspecting_removal: None,
             removal_inspect_seq: 0,
             restored_focus: None,
+            surface_focus: None,
             mailbox: MailboxListState::new(),
             message_view: MessageViewState::new(),
             composer: None,
@@ -429,6 +432,7 @@ impl AppState {
     }
 
     /// Returns `true` when Message View is loading a thread, fetching a remote body, or preparing HTML.
+    #[cfg(test)]
     pub(crate) fn is_message_view_loading(&self) -> bool {
         if self.message_view.loading {
             return true;
@@ -437,23 +441,24 @@ impl AppState {
             return false;
         };
         detail.messages.iter().any(|msg| match msg.body_state {
-            MessageBodyState::HeadersOnly => matches!(
+            mail_core::domain::MessageBodyState::HeadersOnly => matches!(
                 self.message_view.body_statuses.get(&msg.message_id),
-                Some(MessageBodyFetchStatus::Fetching) | None
+                Some(message_view::MessageBodyFetchStatus::Fetching) | None
             ),
-            MessageBodyState::Cached => {
+            mail_core::domain::MessageBodyState::Cached => {
                 let has_html = msg.raw_html.as_deref().is_some_and(|h| !h.trim().is_empty());
                 has_html
                     && !self.message_view.plain_text_mode
                     && matches!(
                         self.message_view.html_states.get(&msg.message_id),
-                        Some(MessageHtmlState::Preparing) | None
+                        Some(message_view::MessageHtmlState::Preparing) | None
                     )
             }
         })
     }
 
-    /// Returns `true` only while an active loading indicator needs animation ticks (0 ticks when idle).
+    /// Returns `true` only while an active loading indicator is visible (`0` animations when idle).
+    #[cfg(test)]
     pub(crate) fn has_active_loading(&self) -> bool {
         if self.shutting_down {
             return false;
@@ -468,6 +473,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_mailbox_loading(&self) -> bool {
         if self.mailbox.folder == StandardFolder::Drafts {
             !self.mailbox.draft_page_loaded || self.mailbox.draft_page_loading

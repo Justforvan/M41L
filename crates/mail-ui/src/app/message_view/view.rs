@@ -15,6 +15,7 @@ use super::{
     has_received_source,
 };
 use crate::app::composer::ComposerSaveStatus;
+use crate::app::focus::{MessageViewFocus, SurfaceFocus};
 use crate::app::mailbox_list::{RowTriageControl, triage_controls_for_folder};
 use crate::app::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, quiet_scrollbar_style,
@@ -59,7 +60,7 @@ impl AppState {
         let body_stream: Element<'_, Message> = if let Some(detail) = &self.message_view.detail {
             self.view_thread_detail(detail, button_size)
         } else if self.message_view.loading {
-            view_thread_loading_skeleton(self.loading_tick)
+            view_thread_loading_skeleton()
         } else {
             view_empty_thread()
         };
@@ -98,7 +99,10 @@ impl AppState {
             icons::ICON_SIZE,
             button_size,
             "Back",
-            IconButtonStyle::Normal { active: false },
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.is_surface_focus(&SurfaceFocus::MessageView(MessageViewFocus::Back)),
+            },
             interactions_enabled.then_some(Message::BackFromMessageView),
             tooltip::Position::Bottom,
         );
@@ -132,7 +136,12 @@ impl AppState {
             icons::ICON_SIZE,
             button_size,
             "Reply",
-            IconButtonStyle::Normal { active: false },
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.is_surface_focus(&SurfaceFocus::MessageView(
+                    MessageViewFocus::Reply,
+                )),
+            },
             (interactions_enabled && has_reply_source).then_some(Message::ReplyFromMessageView),
             tooltip::Position::Bottom,
         ));
@@ -141,7 +150,12 @@ impl AppState {
             icons::ICON_SIZE,
             button_size,
             "Reply All",
-            IconButtonStyle::Normal { active: false },
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.is_surface_focus(&SurfaceFocus::MessageView(
+                    MessageViewFocus::ReplyAll,
+                )),
+            },
             (interactions_enabled && has_reply_source).then_some(Message::ReplyAllFromMessageView),
             tooltip::Position::Bottom,
         ));
@@ -150,17 +164,26 @@ impl AppState {
             icons::ICON_SIZE,
             button_size,
             "Forward",
-            IconButtonStyle::Normal { active: false },
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.is_surface_focus(&SurfaceFocus::MessageView(
+                    MessageViewFocus::Forward,
+                )),
+            },
             (interactions_enabled && has_messages).then_some(Message::ForwardFromMessageView),
             tooltip::Position::Bottom,
         ));
         for &ctrl in controls {
+            let focused = self.is_surface_focus(&SurfaceFocus::MessageView(
+                MessageViewFocus::Triage(ctrl),
+            ));
             actions = actions.push(build_header_triage_button(
                 ctrl,
                 self.message_view.folder,
                 is_unread,
                 is_starred,
                 can_triage,
+                focused,
                 button_size,
             ));
         }
@@ -178,6 +201,9 @@ impl AppState {
                 plain_label,
                 IconButtonStyle::Normal {
                     active: self.message_view.plain_text_mode,
+                    focused: self.is_surface_focus(&SurfaceFocus::MessageView(
+                        MessageViewFocus::PlainText,
+                    )),
                 },
                 interactions_enabled.then_some(Message::TogglePlainTextMode),
                 tooltip::Position::Bottom,
@@ -187,7 +213,12 @@ impl AppState {
                 icons::ICON_SIZE,
                 button_size,
                 "Open Original in Browser",
-                IconButtonStyle::Normal { active: false },
+                IconButtonStyle::Normal {
+                    active: false,
+                    focused: self.is_surface_focus(&SurfaceFocus::MessageView(
+                        MessageViewFocus::OpenBrowser,
+                    )),
+                },
                 interactions_enabled.then_some(Message::OpenInBrowser),
                 tooltip::Position::Bottom,
             ));
@@ -410,6 +441,10 @@ impl AppState {
                                         msg.message_id.clone(),
                                         is_loading,
                                         interactions_enabled,
+                                        self.is_surface_focus(&SurfaceFocus::MessageView(
+                                            MessageViewFocus::LoadImages(msg.message_id.clone())
+                                        )),
+                                        self.window_width,
                                     )]
                                     .spacing(tokens::SPACE_3)
                                     .align_y(Alignment::Center);
@@ -428,20 +463,20 @@ impl AppState {
                                     }
                                     column![
                                         controls_row,
-                                        view_html_paper_frame(prepared),
+                                        view_html_paper_frame(prepared, self.window_width),
                                     ]
                                     .spacing(tokens::SPACE_2)
                                     .width(Fill)
                                     .into()
                                 } else {
-                                    view_html_paper_frame(prepared)
+                                    view_html_paper_frame(prepared, self.window_width)
                                 }
                             }
                             Some(MessageHtmlState::DegradedPlain(fallback)) => {
                                 view_selectable_plain_body(fallback.as_str())
                             }
                             Some(MessageHtmlState::Preparing) | None => {
-                                view_body_skeleton_lines("Preparing message...", self.loading_tick)
+                                view_body_skeleton_lines("Preparing message...")
                             }
                         }
                     }
@@ -480,7 +515,7 @@ impl AppState {
                     .into()
                 }
                 Some(MessageBodyFetchStatus::Fetching) | None => {
-                    view_body_skeleton_lines("Loading message body...", self.loading_tick)
+                    view_body_skeleton_lines("Loading message body...")
                 }
             },
         };
@@ -720,6 +755,7 @@ fn build_header_triage_button<'a>(
     is_unread: bool,
     is_starred: bool,
     enabled: bool,
+    focused: bool,
     button_size: f32,
 ) -> Element<'a, Message> {
     match control {
@@ -736,7 +772,7 @@ fn build_header_triage_button<'a>(
                 label,
                 IconButtonStyle::Triage {
                     active: false,
-                    focused: false,
+                    focused,
                     warning_tint: false,
                 },
                 enabled.then_some(Message::ReadingViewTriageRequested(
@@ -754,7 +790,7 @@ fn build_header_triage_button<'a>(
                 label,
                 IconButtonStyle::Triage {
                     active: is_starred,
-                    focused: false,
+                    focused,
                     warning_tint: true,
                 },
                 enabled.then_some(Message::ReadingViewTriageRequested(
@@ -770,7 +806,7 @@ fn build_header_triage_button<'a>(
             "Archive",
             IconButtonStyle::Triage {
                 active: false,
-                focused: false,
+                focused,
                 warning_tint: false,
             },
             enabled.then_some(Message::ReadingViewTriageRequested(
@@ -785,7 +821,7 @@ fn build_header_triage_button<'a>(
             "Not junk",
             IconButtonStyle::Triage {
                 active: false,
-                focused: false,
+                focused,
                 warning_tint: false,
             },
             enabled.then_some(Message::ReadingViewTriageRequested(
@@ -798,7 +834,7 @@ fn build_header_triage_button<'a>(
             let (label, style, action) = if is_trash {
                 (
                     "Delete permanently",
-                    IconButtonStyle::Danger { focused: false },
+                    IconButtonStyle::Danger { focused },
                     ThreadTriageAction::ExpungeFromTrash,
                 )
             } else {
@@ -806,7 +842,7 @@ fn build_header_triage_button<'a>(
                     "Move to Trash",
                     IconButtonStyle::Triage {
                         active: false,
-                        focused: false,
+                        focused,
                         warning_tint: false,
                     },
                     ThreadTriageAction::MoveToTrash,
@@ -826,10 +862,10 @@ fn build_header_triage_button<'a>(
 }
 
 /// Contextual loading status paired with calm skeleton placeholder lines.
-fn view_body_skeleton_lines<'a>(label: &'a str, tick: u8) -> Element<'a, Message> {
+fn view_body_skeleton_lines<'a>(label: &'a str) -> Element<'a, Message> {
     container(
         column![
-            view_loading_status(label, tick),
+            view_loading_status(label),
             view_body_skeleton_lines_only(),
         ]
         .spacing(tokens::SPACE_3)
@@ -840,7 +876,7 @@ fn view_body_skeleton_lines<'a>(label: &'a str, tick: u8) -> Element<'a, Message
     .into()
 }
 
-fn view_thread_loading_skeleton<'a>(tick: u8) -> Element<'a, Message> {
+fn view_thread_loading_skeleton<'a>() -> Element<'a, Message> {
     let title_bar = container(space())
         .width(Fill)
         .max_width(360.0)
@@ -855,7 +891,7 @@ fn view_thread_loading_skeleton<'a>(tick: u8) -> Element<'a, Message> {
             ..container::Style::default()
         });
     column![
-        view_loading_status("Loading message...", tick),
+        view_loading_status("Loading message..."),
         title_bar,
         view_body_skeleton_lines_only(),
     ]

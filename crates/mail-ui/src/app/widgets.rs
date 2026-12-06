@@ -13,7 +13,7 @@ use crate::theme::{icons, tokens};
 /// Visual style variant for a tooltip-wrapped icon button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IconButtonStyle {
-    Normal { active: bool },
+    Normal { active: bool, focused: bool },
     Triage {
         active: bool,
         focused: bool,
@@ -36,8 +36,8 @@ pub(super) fn tooltip_icon_button<'a>(
         tokens::INK_MUTED
     } else {
         match style {
-            IconButtonStyle::Normal { active: true } => tokens::PRIMARY_STRONG,
-            IconButtonStyle::Normal { active: false } => tokens::INK_PRIMARY,
+            IconButtonStyle::Normal { active: true, .. } => tokens::PRIMARY_STRONG,
+            IconButtonStyle::Normal { active: false, .. } => tokens::INK_PRIMARY,
             IconButtonStyle::Triage {
                 active: true,
                 warning_tint: true,
@@ -59,7 +59,9 @@ pub(super) fn tooltip_icon_button<'a>(
     .width(button_size)
     .height(button_size)
     .style(move |_theme, status| match style {
-        IconButtonStyle::Normal { active } => icon_button_style(active, status),
+        IconButtonStyle::Normal { active, focused } => {
+            icon_button_style(active, focused, status)
+        }
         IconButtonStyle::Triage {
             active, focused, ..
         } => triage_icon_button_style(active, focused, status),
@@ -69,6 +71,36 @@ pub(super) fn tooltip_icon_button<'a>(
 
     tooltip(btn, tooltip_label(label), position)
         .style(|_theme| icon_tooltip_style())
+        .into()
+}
+
+/// Shared keyboard focus ring style: `2px PRIMARY` at a `2px` padding offset when focused.
+pub(super) fn focus_ring_style(focused: bool) -> container::Style {
+    container::Style {
+        background: None,
+        border: Border {
+            color: if focused {
+                tokens::PRIMARY
+            } else {
+                Color::TRANSPARENT
+            },
+            width: tokens::FOCUS_RING_WIDTH,
+            radius: tokens::RADIUS_SM.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Wraps any control in the shared keyboard focus ring (`2px PRIMARY` at a `2px` offset).
+///
+/// Padding is always reserved so becoming focused never shifts the layout.
+pub(super) fn focus_ring<'a>(
+    content: impl Into<Element<'a, Message>>,
+    focused: bool,
+) -> Element<'a, Message> {
+    container(content)
+        .padding(tokens::FOCUS_RING_OFFSET)
+        .style(move |_theme| focus_ring_style(focused))
         .into()
 }
 
@@ -114,11 +146,7 @@ pub(super) fn send_pill<'a>(
         };
         if focused {
             style.border = Border {
-                color: if enabled {
-                    tokens::INK_PRIMARY
-                } else {
-                    tokens::INK_MUTED
-                },
+                color: tokens::PRIMARY,
                 width: tokens::FOCUS_RING_WIDTH,
                 radius: tokens::RADIUS_FULL.into(),
             };
@@ -230,7 +258,10 @@ pub(super) fn view_info_banner_with_action<'a>(
         icons::ICON_SIZE_SM,
         button_size,
         action_tooltip,
-        IconButtonStyle::Normal { active: true },
+        IconButtonStyle::Normal {
+            active: true,
+            focused: false,
+        },
         Some(on_action),
         tooltip::Position::Top,
     );
@@ -413,6 +444,8 @@ pub(super) fn field_label<'a>(label: &'static str) -> Element<'a, Message> {
 pub(super) fn tls_mode_row<'a>(
     current: TlsMode,
     disabled: bool,
+    window_width: f32,
+    focused_mode: Option<TlsMode>,
     on_select: impl Fn(TlsMode) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let options = [
@@ -433,13 +466,16 @@ pub(super) fn tls_mode_row<'a>(
             .center_x(Fill),
         )
         .width(Fill)
+        .height(tokens::tap_height(window_width))
         .padding(Padding {
             top: tokens::SPACE_2,
             bottom: tokens::SPACE_2,
             left: tokens::SPACE_2,
             right: tokens::SPACE_2,
         })
-        .style(move |_theme, status| preset_button_style(active, status))
+        .style(move |_theme, status| {
+            preset_button_style(active, focused_mode == Some(mode), status)
+        })
         .on_press_maybe((!disabled).then(|| on_select(mode)));
         r = r.push(btn);
     }
@@ -521,7 +557,10 @@ pub(super) fn default_identity_badge<'a>() -> Element<'a, Message> {
 }
 
 /// 44x24 full-radius mute switch: `BORDER_CONTROL` off, `PRIMARY` on, `SURFACE_PURE` thumb.
-pub(super) fn toggle_switch<'a>(on: bool, on_press: Option<Message>) -> Element<'a, Message> {
+pub(super) fn toggle_switch<'a>(
+    on: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
     let thumb = container(space())
         .width(Length::Fixed(18.0))
         .height(Length::Fixed(18.0))
@@ -619,7 +658,11 @@ pub(super) fn icon_tooltip_style() -> container::Style {
     }
 }
 
-pub(super) fn preset_button_style(selected: bool, status: button::Status) -> button::Style {
+pub(super) fn preset_button_style(
+    selected: bool,
+    focused: bool,
+    status: button::Status,
+) -> button::Style {
     if status == button::Status::Disabled {
         return button::Style {
             background: Some(Background::Color(if selected {
@@ -650,7 +693,9 @@ pub(super) fn preset_button_style(selected: bool, status: button::Status) -> but
         Some(Background::Color(tokens::CANVAS))
     };
 
-    let (border_color, border_width, text_color) = if selected {
+    let (border_color, border_width, text_color) = if focused {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH, tokens::INK_PRIMARY)
+    } else if selected {
         (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH, tokens::PRIMARY_STRONG)
     } else {
         (tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH, tokens::INK_PRIMARY)
@@ -739,7 +784,7 @@ pub(super) fn secondary_button_style(status: button::Status) -> button::Style {
     }
 }
 
-pub(super) fn icon_button_style(active: bool, status: button::Status) -> button::Style {
+pub(super) fn icon_button_style(active: bool, focused: bool, status: button::Status) -> button::Style {
     let (background, border_color, border_width, text_color) = if active {
         (
             Some(Background::Color(tokens::PRIMARY_SOFT)),
@@ -758,6 +803,11 @@ pub(super) fn icon_button_style(active: bool, status: button::Status) -> button:
             button::Status::Active => (None, Color::TRANSPARENT, 0.0, tokens::INK_PRIMARY),
             button::Status::Disabled => (None, Color::TRANSPARENT, 0.0, tokens::INK_MUTED),
         }
+    };
+    let (border_color, border_width) = if focused && status != button::Status::Disabled {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+    } else {
+        (border_color, border_width)
     };
 
     button::Style {
@@ -885,7 +935,7 @@ pub(super) fn modal_primary_pill_style(
 ) -> button::Style {
     let mut style = primary_pill_style(status);
     if focused && status != button::Status::Disabled {
-        style.border.color = tokens::INK_PRIMARY;
+        style.border.color = tokens::PRIMARY;
         style.border.width = tokens::FOCUS_RING_WIDTH;
     }
     style
@@ -998,41 +1048,13 @@ pub(super) fn quiet_vertical_scrollbar() -> scrollable::Direction {
     )
 }
 
-/// Thin `2px` indeterminate progress bar driven by `loading_tick` (only ticks while loading).
-pub(super) fn view_loading_bar<'a>(tick: u8) -> Element<'a, Message> {
-    let step = (tick % 24) as u16;
-    let pos = if step <= 12 { step } else { 24 - step };
-    let lead = pos;
-    let bar = 4u16;
-    let trail = 12u16.saturating_sub(pos);
-
-    let mut track = row![].width(Fill).height(2.0);
-    if lead > 0 {
-        track = track.push(space().width(Length::FillPortion(lead)).height(2.0));
-    }
-    track = track.push(
-        container(space())
-            .width(Length::FillPortion(bar))
-            .height(2.0)
-            .style(|_theme| container::Style {
-                background: Some(Background::Color(tokens::PRIMARY)),
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: tokens::RADIUS_FULL.into(),
-                },
-                ..container::Style::default()
-            }),
-    );
-    if trail > 0 {
-        track = track.push(space().width(Length::FillPortion(trail)).height(2.0));
-    }
-
-    container(track)
+/// Static full-width `2px PRIMARY` loading bar (MOTION 1: no loop, no tick subscription).
+pub(super) fn view_loading_bar<'a>() -> Element<'a, Message> {
+    container(space())
         .width(Fill)
-        .height(2.0)
+        .height(tokens::LOADING_BAR_HEIGHT)
         .style(|_theme| container::Style {
-            background: Some(Background::Color(tokens::SURFACE_WELL)),
+            background: Some(Background::Color(tokens::PRIMARY)),
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -1043,10 +1065,10 @@ pub(super) fn view_loading_bar<'a>(tick: u8) -> Element<'a, Message> {
         .into()
 }
 
-/// Calm loading indicator combining a thin `2px` progress bar with contextual status text.
-pub(super) fn view_loading_status<'a>(label: &'a str, tick: u8) -> Element<'a, Message> {
+/// Calm loading indicator combining a static `2px` progress bar with contextual status text.
+pub(super) fn view_loading_status<'a>(label: &'a str) -> Element<'a, Message> {
     column![
-        view_loading_bar(tick),
+        view_loading_bar(),
         text(label)
             .size(tokens::LABEL_MD.size)
             .line_height(tokens::LABEL_MD.line_height)

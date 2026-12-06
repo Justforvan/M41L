@@ -1108,9 +1108,8 @@ fn loading_and_sync_state_transitions_stop_cleanly_at_idle() {
     assert!(!state.sign_in.connecting);
     assert!(!state.has_active_loading());
 
-    state.loading_tick = u8::MAX;
-    let _ = state.update(Message::LoadingAnimationTick);
-    assert_eq!(state.loading_tick, 0);
+    // Motion: the loading indicator is static; rendering it never needs an animation tick.
+    let _ = state.view();
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(&root);

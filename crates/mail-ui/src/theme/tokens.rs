@@ -4,7 +4,7 @@
 
 use iced::font::{Family, Weight};
 use iced::theme::Palette;
-use iced::{Color, Font, Pixels, Shadow, Theme, Vector, color};
+use iced::{Color, Font, Length, Pixels, Shadow, Theme, Vector, color};
 
 /// Embedded `Plus Jakarta Sans` Regular (`400`) font bytes (`SIL OFL-1.1`).
 pub const FONT_PLUS_JAKARTA_REGULAR: &[u8] =
@@ -182,6 +182,8 @@ pub const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
 
 pub const HAIRLINE_WIDTH: f32 = 1.0;
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
+pub const FOCUS_RING_OFFSET: f32 = 2.0;
+pub const LOADING_BAR_HEIGHT: f32 = 2.0;
 pub const MIN_TAP_TARGET: f32 = 44.0;
 pub const INPUT_HEIGHT: f32 = 42.0;
 pub const ICON_BUTTON_SIZE: f32 = 38.0;
@@ -195,6 +197,18 @@ pub const POPOVER_FOLDER_WIDTH: f32 = 248.0;
 pub const POPOVER_ACCOUNT_WIDTH: f32 = 300.0;
 pub const PORT_INPUT_WIDTH: f32 = 88.0;
 pub const NARROW_SNAP_BREAKPOINT: f32 = 720.0;
+/// Row triage keeps the widened `3:2` lane through this width so four 38px buttons fit.
+pub const NARROW_TRIAGE_MAX: f32 = 764.0;
+
+/// Responsive tiers: Compact `<= 899`, Standard `900..=1399`, Wide `>= 1400`.
+pub const COMPACT_MAX_WIDTH: f32 = 899.0;
+pub const STANDARD_MIN_WIDTH: f32 = 900.0;
+pub const WIDE_MIN_WIDTH: f32 = 1400.0;
+
+/// Returns `true` for the Compact tier (`<= 899px`), including non-finite fallbacks.
+pub fn is_compact_width(window_width: f32) -> bool {
+    !window_width.is_finite() || window_width <= COMPACT_MAX_WIDTH
+}
 
 /// Returns `44px` hit target on compact snap windows (`<= 720px`), `38px` on standard desktop.
 pub fn icon_button_size(window_width: f32) -> f32 {
@@ -202,6 +216,42 @@ pub fn icon_button_size(window_width: f32) -> f32 {
         MIN_TAP_TARGET
     } else {
         ICON_BUTTON_SIZE
+    }
+}
+
+/// Returns the custom title bar height: `44px` at `<= 720px`, otherwise the `34px` desktop chrome.
+pub fn title_bar_height(window_width: f32) -> f32 {
+    if window_width.is_finite() && window_width <= NARROW_SNAP_BREAKPOINT {
+        MIN_TAP_TARGET
+    } else {
+        TITLE_BAR_HEIGHT
+    }
+}
+
+/// Returns the audited control height: `44px` at `<= 720px`, otherwise the `42px` input height.
+pub fn control_height(window_width: f32) -> f32 {
+    if window_width.is_finite() && window_width <= NARROW_SNAP_BREAKPOINT {
+        MIN_TAP_TARGET
+    } else {
+        INPUT_HEIGHT
+    }
+}
+
+/// Height for text-only controls: `44px` fixed at narrow snap widths, natural size above `720px`.
+pub fn tap_height(window_width: f32) -> Length {
+    if window_width.is_finite() && window_width <= NARROW_SNAP_BREAKPOINT {
+        Length::Fixed(MIN_TAP_TARGET)
+    } else {
+        Length::Shrink
+    }
+}
+
+/// Vertical padding that reaches a `44px` control at narrow widths while keeping `base` above `720px`.
+pub fn tap_padding(window_width: f32, base: f32, line_height: f32) -> f32 {
+    if window_width.is_finite() && window_width <= NARROW_SNAP_BREAKPOINT {
+        ((MIN_TAP_TARGET - line_height) / 2.0).max(base)
+    } else {
+        base
     }
 }
 
@@ -215,12 +265,31 @@ pub const RADIUS_POPOVER: f32 = 14.0;
 pub const ROUNDED_POPOVER: f32 = RADIUS_POPOVER;
 pub const RADIUS_FULL: f32 = 9999.0;
 
-/// Computes `clamp(3vw, 20px, 44px)` for fluid desktop side margins.
+/// Computes the tiered `DESIGN.md` side gutter: `20` Compact, linear `20 -> 44` across Standard,
+/// `44` Wide. Non-finite widths fall back to the `32px` desktop default.
 pub fn fluid_gutter_x(window_width: f32) -> f32 {
     if !window_width.is_finite() {
         return CANVAS_GUTTER_X;
     }
-    (window_width * 0.03).clamp(CANVAS_GUTTER_X_MIN, CANVAS_GUTTER_X_MAX)
+    if window_width <= COMPACT_MAX_WIDTH {
+        CANVAS_GUTTER_X_MIN
+    } else if window_width >= WIDE_MIN_WIDTH {
+        CANVAS_GUTTER_X_MAX
+    } else {
+        let progress = (window_width - STANDARD_MIN_WIDTH) / (WIDE_MIN_WIDTH - STANDARD_MIN_WIDTH);
+        CANVAS_GUTTER_X_MIN + progress * (CANVAS_GUTTER_X_MAX - CANVAS_GUTTER_X_MIN)
+    }
+}
+
+/// Editor HTML image cap: `min(920, window_width - 2*gutter - paper_padding)`.
+pub fn html_image_max_width(window_width: f32) -> f32 {
+    if !window_width.is_finite() {
+        return CANVAS_HTML_FRAME - SPACE_12;
+    }
+    let paper_padding = SPACE_6 * 2.0;
+    (HTML_PAPER_MAX_WIDTH)
+        .min(window_width - 2.0 * fluid_gutter_x(window_width) - paper_padding)
+        .max(0.0)
 }
 
 /// Returns the Iced `Light Calm` application theme built from `DESIGN.md` tokens.
@@ -304,14 +373,51 @@ mod tests {
         assert_eq!(LOGO_AUTH_WIDTH, 40.0);
         assert_eq!(LOGO_AUTH_HEIGHT, 43.0);
         assert_eq!(MIN_WINDOW_WIDTH, 640.0);
-        assert_eq!(fluid_gutter_x(640.0), 20.0);
-        assert!((fluid_gutter_x(1080.0) - 32.4).abs() < 1e-4);
-        assert_eq!(fluid_gutter_x(1920.0), 44.0);
-        assert_eq!(fluid_gutter_x(f32::NAN), CANVAS_GUTTER_X);
-        assert_eq!(fluid_gutter_x(f32::INFINITY), CANVAS_GUTTER_X);
+        assert_eq!(FOCUS_RING_WIDTH, 2.0);
+        assert_eq!(FOCUS_RING_OFFSET, 2.0);
+        assert_eq!(LOADING_BAR_HEIGHT, 2.0);
         assert_eq!(icon_button_size(640.0), MIN_TAP_TARGET);
         assert_eq!(icon_button_size(720.0), MIN_TAP_TARGET);
         assert_eq!(icon_button_size(721.0), ICON_BUTTON_SIZE);
+    }
+
+    #[test]
+    fn responsive_tiers_and_gutters_match_the_v1_floor() {
+        for (width, expected) in [
+            (640.0, 20.0),
+            (899.0, 20.0),
+            (900.0, 20.0),
+            (1150.0, 32.0),
+            (1400.0, 44.0),
+            (1920.0, 44.0),
+        ] {
+            assert_eq!(fluid_gutter_x(width), expected, "gutter at {width}");
+        }
+        assert_eq!(fluid_gutter_x(f32::NAN), CANVAS_GUTTER_X);
+        assert_eq!(fluid_gutter_x(f32::INFINITY), CANVAS_GUTTER_X);
+        assert!(!is_compact_width(900.0));
+        assert!(is_compact_width(899.0));
+        assert_eq!(title_bar_height(640.0), MIN_TAP_TARGET);
+        assert_eq!(title_bar_height(720.0), MIN_TAP_TARGET);
+        assert_eq!(title_bar_height(721.0), TITLE_BAR_HEIGHT);
+        assert_eq!(control_height(640.0), MIN_TAP_TARGET);
+        assert_eq!(control_height(721.0), INPUT_HEIGHT);
+        assert_eq!(
+            tap_height(640.0),
+            Length::Fixed(MIN_TAP_TARGET),
+            "narrow text controls render at 44px"
+        );
+        assert_eq!(tap_height(721.0), Length::Shrink);
+        assert_eq!(tap_padding(640.0, 8.0, 22.0), 11.0);
+        assert_eq!(tap_padding(721.0, 8.0, 22.0), 8.0);
+    }
+
+    #[test]
+    fn html_images_reflow_inside_the_live_paper_width() {
+        assert_eq!(html_image_max_width(640.0), 552.0);
+        assert_eq!(html_image_max_width(900.0), 812.0);
+        assert_eq!(html_image_max_width(1400.0), HTML_PAPER_MAX_WIDTH);
+        assert_eq!(html_image_max_width(f32::NAN), CANVAS_HTML_FRAME - SPACE_12);
     }
 
     #[test]

@@ -11,7 +11,8 @@ use mail_core::domain::{
 
 use super::triage_controls_for_folder;
 use super::RowTriageControl;
-use crate::app::modal::{ConfirmationModal, FocusTarget};
+use crate::app::focus::{MailboxFocus, SurfaceFocus};
+use crate::app::modal::ConfirmationModal;
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
 
 impl AppState {
@@ -72,6 +73,9 @@ impl AppState {
             self.mailbox.focused_draft_row =
                 Some(self.mailbox.draft_page.rows[next_idx].draft_id.clone());
             self.mailbox.focused_draft_discard = false;
+            self.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::DraftRow(
+                self.mailbox.focused_draft_row.clone().expect("draft row"),
+            )));
             return Task::none();
         }
         if self.mailbox.page.rows.is_empty() {
@@ -96,6 +100,12 @@ impl AppState {
         };
         self.mailbox.focused_thread_row = Some(self.mailbox.page.rows[next_idx].thread_id.clone());
         self.mailbox.focused_triage_control = None;
+        self.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::Row(
+            self.mailbox
+                .focused_thread_row
+                .clone()
+                .expect("focused row"),
+        )));
         Task::none()
     }
 
@@ -110,6 +120,17 @@ impl AppState {
             if self.mailbox.focused_draft_row.is_some() {
                 self.restored_focus = None;
                 self.mailbox.focused_draft_discard = !self.mailbox.focused_draft_discard;
+                let draft_id = self
+                    .mailbox
+                    .focused_draft_row
+                    .clone()
+                    .expect("focused draft row");
+                self.surface_focus = Some(SurfaceFocus::Mailbox(if self.mailbox.focused_draft_discard
+                {
+                    MailboxFocus::DraftDiscard(draft_id)
+                } else {
+                    MailboxFocus::DraftRow(draft_id)
+                }));
             }
             return Task::none();
         }
@@ -119,6 +140,8 @@ impl AppState {
         let controls = triage_controls_for_folder(self.mailbox.folder);
         if controls.is_empty() {
             self.mailbox.focused_triage_control = None;
+            let thread_id = self.mailbox.focused_thread_row.clone().expect("focused row");
+            self.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::Row(thread_id)));
             return Task::none();
         }
         self.restored_focus = None;
@@ -137,6 +160,11 @@ impl AppState {
             }
         };
         self.mailbox.focused_triage_control = Some(controls[next_idx]);
+        let thread_id = self.mailbox.focused_thread_row.clone().expect("focused row");
+        self.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::RowTriage(
+            thread_id,
+            controls[next_idx],
+        )));
         Task::none()
     }
 
@@ -214,9 +242,10 @@ impl AppState {
         self.mailbox.focused_triage_control = None;
         self.mailbox.focused_draft_row = None;
         self.mailbox.focused_draft_discard = false;
-        if matches!(self.restored_focus, Some(FocusTarget::ThreadDeleteButton(_))) {
-            self.restored_focus = None;
+        if matches!(self.surface_focus, Some(SurfaceFocus::Mailbox(_))) {
+            self.surface_focus = None;
         }
+        self.restored_focus = None;
         Task::none()
     }
 
@@ -414,6 +443,14 @@ impl AppState {
         if self.mailbox.focused_thread_row.as_ref() == Some(thread_id) {
             self.mailbox.focused_thread_row = None;
             self.mailbox.focused_triage_control = None;
+        }
+        if matches!(
+            &self.surface_focus,
+            Some(SurfaceFocus::Mailbox(
+                MailboxFocus::Row(id) | MailboxFocus::RowTriage(id, _)
+            )) if id == thread_id
+        ) {
+            self.surface_focus = None;
         }
         clamped_page
     }

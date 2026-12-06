@@ -74,8 +74,8 @@ fn search_filters_scope_line_esc_clear_and_reset_empty_state() {
         let mut recipes = subscription::into_recipes(state.subscription());
         assert_eq!(
             recipes.len(),
-            6,
-            "Esc listener and loading tick must attach for in-flight non-empty search on empty rows"
+            5,
+            "surface Esc listener must attach for an in-flight non-empty search on empty rows"
         );
         let listener = recipes.pop().expect("keyboard listener recipe");
         let input = stream::iter([subscription::Event::Interaction {
@@ -86,7 +86,7 @@ fn search_filters_scope_line_esc_clear_and_reset_empty_state() {
         .boxed();
         listener.stream(input).collect::<Vec<_>>().await
     });
-    assert!(matches!(sub_msgs.as_slice(), [Message::MailboxClearRowFocus]));
+    assert!(matches!(sub_msgs.as_slice(), [Message::SurfaceEscape]));
     let _ = state.update(sub_msgs.into_iter().next().unwrap());
     assert!(state.mailbox.search_query.is_empty());
     assert!(state.mailbox.unread_only);

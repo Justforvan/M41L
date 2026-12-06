@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use iced::event::{self, Event};
 use iced::keyboard;
-use iced::mouse;
 use iced::widget::{button, center, column, container, mouse_area, opaque, row, space, text};
 use iced::{Alignment, Background, Border, Element, Fill, Padding, Task, window};
 use mail_core::domain::{
@@ -692,42 +691,6 @@ pub(crate) fn map_modal_event(
             Some(Message::ModalFocusToggled)
         }
         _ if !repeat && no_cmd_mods && is_activate_key(&key) => Some(Message::ModalActivateFocused),
-        _ => None,
-    }
-}
-
-pub(crate) fn map_restored_focus_event(
-    event: Event,
-    status: event::Status,
-    _window_id: window::Id,
-) -> Option<Message> {
-    if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
-        return Some(Message::ClearRestoredFocus);
-    }
-    if status != event::Status::Ignored {
-        return None;
-    }
-    match event {
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key,
-            modifiers,
-            repeat,
-            ..
-        }) => {
-            let no_cmd_mods = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
-            if !repeat && no_cmd_mods && is_activate_key(&key) {
-                Some(Message::ActivateRestoredFocus)
-            } else if no_cmd_mods
-                && matches!(
-                    key.as_ref(),
-                    keyboard::Key::Named(keyboard::key::Named::Tab | keyboard::key::Named::Escape)
-                )
-            {
-                Some(Message::ClearRestoredFocus)
-            } else {
-                None
-            }
-        }
         _ => None,
     }
 }

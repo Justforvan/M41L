@@ -57,6 +57,17 @@ pub(super) struct ThreadRowViewState<'a> {
     pub focused_control: Option<RowTriageControl>,
     pub interactions_enabled: bool,
     pub button_size: f32,
+    pub window_width: f32,
+}
+
+/// Left/right column split for the row band. The widened `3:2` lane holds four `44px` controls
+/// at compact widths and four `38px` controls through `NARROW_TRIAGE_MAX`.
+pub(crate) fn row_column_split(window_width: f32) -> (u16, u16) {
+    if window_width.is_finite() && window_width <= tokens::NARROW_TRIAGE_MAX {
+        (3, 2)
+    } else {
+        (3, 1)
+    }
 }
 
 /// Formats a compact, human-readable timestamp from an ISO-8601 `received_at` string.
@@ -302,6 +313,8 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
     .width(Fill)
     .clip(true);
 
+    let (left_portion, right_portion) = row_column_split(state.window_width);
+
     let left_region: Element<'a, Message> = if state.interactions_enabled {
         container(
             mouse_area(left_content)
@@ -311,11 +324,11 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
                 })
                 .interaction(mouse::Interaction::Pointer),
         )
-        .width(Length::FillPortion(3))
+        .width(Length::FillPortion(left_portion))
         .into()
     } else {
         container(left_content)
-            .width(Length::FillPortion(3))
+            .width(Length::FillPortion(left_portion))
             .into()
     };
 
@@ -332,7 +345,7 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
     };
 
     let right_region = container(right_inner)
-        .width(Length::FillPortion(1))
+        .width(Length::FillPortion(right_portion))
         .align_x(iced::alignment::Horizontal::Right);
 
     let band = container(

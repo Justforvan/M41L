@@ -10,16 +10,21 @@ use super::thread_row::{
     DraftRowViewState, ThreadRowViewState, view_draft_row, view_skeleton_rows, view_thread_row,
 };
 use super::{FloatingMenu, MailboxListState, PageNavItem, visible_page_items};
+use crate::app::focus::{MAILBOX_SEARCH_ID, MailboxFocus, SurfaceFocus};
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
     IconButtonStyle, account_monogram, hairline_rule, icon_tooltip_style, primary_pill_style,
-    quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style, tooltip_icon_button,
-    view_loading_status, view_outbox_banner, view_warning_banner,
+    quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style,
+    tooltip_icon_button, view_loading_status, view_outbox_banner, view_warning_banner,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
 
 impl AppState {
+    fn mailbox_focused(&self, target: &MailboxFocus) -> bool {
+        self.surface_focus.as_ref() == Some(&SurfaceFocus::Mailbox(target.clone()))
+    }
+
     pub(in crate::app) fn view_mailbox_list(&self) -> Element<'_, Message> {
         let gutter_x = tokens::fluid_gutter_x(self.window_width);
         let icon_btn_size = tokens::icon_button_size(self.window_width);
@@ -33,9 +38,13 @@ impl AppState {
             });
 
         let logo_btn = tooltip(
-            button(logo_svg)
-                .padding(tokens::SPACE_1)
-                .style(|_theme, status| header_trigger_style(false, status))
+            button(container(logo_svg).center_x(icon_btn_size).center_y(icon_btn_size))
+                .width(icon_btn_size)
+                .height(icon_btn_size)
+                .padding(0)
+                .style(move |_theme, status| {
+                    header_trigger_style(self.mailbox_focused(&MailboxFocus::Logo), status)
+                })
                 .on_press(Message::LogoScrollToTop),
             text("Scroll to top")
                 .size(tokens::LABEL_MD.size)
@@ -50,8 +59,9 @@ impl AppState {
             self.mailbox.floating_menu,
             Some(FloatingMenu::FolderDropdown { .. })
         );
-        let folder_focused =
-            folder_open || matches!(self.restored_focus, Some(FocusTarget::FolderTrigger));
+        let folder_focused = folder_open
+            || matches!(self.restored_focus, Some(FocusTarget::FolderTrigger))
+            || self.mailbox_focused(&MailboxFocus::Folder);
 
         let folder_trigger = button(
             row![
@@ -85,7 +95,10 @@ impl AppState {
             icons::ICON_SIZE,
             icon_btn_size,
             if is_syncing { "Syncing..." } else { "Sync" },
-            IconButtonStyle::Normal { active: is_syncing },
+            IconButtonStyle::Normal {
+                active: is_syncing,
+                focused: !is_syncing && self.mailbox_focused(&MailboxFocus::Sync),
+            },
             (!self.shutting_down && !is_syncing).then_some(Message::ManualSyncRequested),
             tooltip::Position::Bottom,
         );
@@ -95,7 +108,10 @@ impl AppState {
             icons::ICON_SIZE,
             icon_btn_size,
             "Preferences",
-            IconButtonStyle::Normal { active: false },
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.mailbox_focused(&MailboxFocus::Preferences),
+            },
             Some(Message::OpenPreferences),
             tooltip::Position::Bottom,
         );
@@ -104,8 +120,9 @@ impl AppState {
             self.mailbox.floating_menu,
             Some(FloatingMenu::AccountPopover { .. })
         );
-        let account_focused =
-            account_open || matches!(self.restored_focus, Some(FocusTarget::AccountTrigger));
+        let account_focused = account_open
+            || matches!(self.restored_focus, Some(FocusTarget::AccountTrigger))
+            || self.mailbox_focused(&MailboxFocus::Account);
 
         let (scope_monogram, scope_word) = match &self.mailbox.scope {
             MailboxScope::AllMailboxes => (String::from("A"), String::from("All")),
@@ -157,8 +174,16 @@ impl AppState {
             .align_y(Alignment::Center),
         )
         .padding(Padding {
-            top: tokens::SPACE_1,
-            bottom: tokens::SPACE_1,
+            top: if self.window_width <= tokens::NARROW_SNAP_BREAKPOINT {
+                tokens::SPACE_2
+            } else {
+                tokens::SPACE_1
+            },
+            bottom: if self.window_width <= tokens::NARROW_SNAP_BREAKPOINT {
+                tokens::SPACE_2
+            } else {
+                tokens::SPACE_1
+            },
             left: tokens::SPACE_2,
             right: tokens::SPACE_2,
         })
@@ -179,7 +204,10 @@ impl AppState {
 
         // Strictly ONE primary Compose CTA visible at a time: hide top-right pill during All Clear.
         if !all_clear {
-            header = header.push(compose_pill_button(icon_btn_size));
+            header = header.push(compose_pill_button(
+                icon_btn_size,
+                self.mailbox_focused(&MailboxFocus::Compose),
+            ));
         }
 
         let mut body = column![header, hairline_rule()].spacing(tokens::SPACE_4);
@@ -205,7 +233,7 @@ impl AppState {
         }
 
         if is_syncing {
-            body = body.push(view_loading_status("Syncing...", self.loading_tick));
+            body = body.push(view_loading_status("Syncing..."));
         }
 
         let main_area = self.view_mailbox_stream_area(icon_btn_size, is_syncing);
@@ -246,8 +274,7 @@ impl AppState {
         {
             let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
             if !is_syncing {
-                loading_col =
-                    loading_col.push(view_loading_status("Loading messages...", self.loading_tick));
+                loading_col = loading_col.push(view_loading_status("Loading messages..."));
             }
             return loading_col.push(view_skeleton_rows()).into();
         }
@@ -261,13 +288,21 @@ impl AppState {
                         .font(tokens::LABEL_LG.font)
                         .color(tokens::INK_PRIMARY),
                 )
+                .height(tokens::tap_height(self.window_width))
                 .padding(Padding {
                     top: tokens::SPACE_2,
                     bottom: tokens::SPACE_2,
                     left: tokens::SPACE_4,
                     right: tokens::SPACE_4,
                 })
-                .style(|_theme, status| secondary_button_style(status))
+                .style(move |_theme, status| {
+                    let mut style = secondary_button_style(status);
+                    if self.mailbox_focused(&MailboxFocus::Reset) {
+                        style.border.color = tokens::PRIMARY;
+                        style.border.width = tokens::FOCUS_RING_WIDTH;
+                    }
+                    style
+                })
                 .on_press(Message::ResetMailboxFilters);
 
                 return container(
@@ -295,13 +330,22 @@ impl AppState {
                     icons::ICON_SIZE,
                     icon_btn_size,
                     if is_syncing { "Syncing..." } else { "Sync" },
-                    IconButtonStyle::Normal { active: is_syncing },
+                    IconButtonStyle::Normal {
+                        active: is_syncing,
+                        focused: !is_syncing && self.mailbox_focused(&MailboxFocus::EmptySync),
+                    },
                     (!self.shutting_down && !is_syncing).then_some(Message::ManualSyncRequested),
                     tooltip::Position::Bottom,
                 );
-                let actions = row![compose_pill_button(tokens::MIN_TAP_TARGET), quiet_sync]
-                    .spacing(tokens::SPACE_3)
-                    .align_y(Alignment::Center);
+                let actions = row![
+                    compose_pill_button(
+                        tokens::MIN_TAP_TARGET,
+                        self.mailbox_focused(&MailboxFocus::Compose)
+                    ),
+                    quiet_sync
+                ]
+                .spacing(tokens::SPACE_3)
+                .align_y(Alignment::Center);
 
                 return container(
                     column![
@@ -343,12 +387,23 @@ impl AppState {
 
         let mut list_col = column![].width(Fill);
         for row_item in &self.mailbox.page.rows {
+            let surface_row = matches!(
+                &self.surface_focus,
+                Some(SurfaceFocus::Mailbox(
+                    MailboxFocus::Row(id) | MailboxFocus::RowTriage(id, _)
+                )) if id == &row_item.thread_id
+            );
             let is_hovered = self.mailbox.hovered_thread.as_ref() == Some(&row_item.thread_id);
-            let is_focused = self.mailbox.focused_thread_row.as_ref() == Some(&row_item.thread_id);
-            let focused_control = if is_focused {
-                self.mailbox.focused_triage_control
-            } else {
-                None
+            let is_focused =
+                surface_row || self.mailbox.focused_thread_row.as_ref() == Some(&row_item.thread_id);
+            let focused_control = match &self.surface_focus {
+                Some(SurfaceFocus::Mailbox(MailboxFocus::RowTriage(id, control)))
+                    if id == &row_item.thread_id =>
+                {
+                    Some(*control)
+                }
+                _ if is_focused => self.mailbox.focused_triage_control,
+                _ => None,
             };
             list_col = list_col.push(view_thread_row(ThreadRowViewState {
                 item: row_item,
@@ -359,6 +414,7 @@ impl AppState {
                 focused_control,
                 interactions_enabled,
                 button_size: triage_btn_size,
+                window_width: self.window_width,
             }));
         }
 
@@ -379,7 +435,7 @@ impl AppState {
 
         let mut area = column![].spacing(tokens::SPACE_2).width(Fill).height(Fill);
         if self.mailbox.page_loading && !is_syncing {
-            area = area.push(view_loading_status("Loading messages...", self.loading_tick));
+            area = area.push(view_loading_status("Loading messages..."));
         }
         area = area.push(scroll);
         area = area.push(self.view_pagination_footer(
@@ -398,7 +454,7 @@ impl AppState {
             let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
             if !is_syncing {
                 loading_col =
-                    loading_col.push(view_loading_status("Loading drafts...", self.loading_tick));
+                    loading_col.push(view_loading_status("Loading drafts..."));
             }
             return loading_col.push(view_skeleton_rows()).into();
         }
@@ -424,12 +480,27 @@ impl AppState {
 
         let mut list_col = column![].width(Fill);
         for row_item in &self.mailbox.draft_page.rows {
-            let is_focused = self.mailbox.focused_draft_row.as_ref() == Some(&row_item.draft_id);
+            let surface_row = matches!(
+                &self.surface_focus,
+                Some(SurfaceFocus::Mailbox(
+                    MailboxFocus::DraftRow(id) | MailboxFocus::DraftDiscard(id)
+                )) if id == &row_item.draft_id
+            );
+            let is_focused =
+                surface_row || self.mailbox.focused_draft_row.as_ref() == Some(&row_item.draft_id);
+            let discard_focused = match &self.surface_focus {
+                Some(SurfaceFocus::Mailbox(MailboxFocus::DraftDiscard(id)))
+                    if id == &row_item.draft_id =>
+                {
+                    true
+                }
+                _ => is_focused && self.mailbox.focused_draft_discard,
+            };
             list_col = list_col.push(view_draft_row(DraftRowViewState {
                 item: row_item,
                 show_account_tag,
                 row_focused: is_focused,
-                discard_focused: is_focused && self.mailbox.focused_draft_discard,
+                discard_focused,
                 interactions_enabled,
                 button_size: icon_btn_size,
             }));
@@ -452,7 +523,7 @@ impl AppState {
 
         let mut area = column![].spacing(tokens::SPACE_2).width(Fill).height(Fill);
         if self.mailbox.draft_page_loading && !is_syncing {
-            area = area.push(view_loading_status("Loading drafts...", self.loading_tick));
+            area = area.push(view_loading_status("Loading drafts..."));
         }
         area = area.push(scroll);
         area = area.push(self.view_pagination_footer(
@@ -488,13 +559,21 @@ impl AppState {
                 .line_height(tokens::LABEL_MD.line_height)
                 .font(tokens::LABEL_MD.font),
         )
+        .height(tokens::tap_height(self.window_width))
         .padding(Padding {
             top: tokens::SPACE_2,
             bottom: tokens::SPACE_2,
             left: tokens::SPACE_3,
             right: tokens::SPACE_3,
         })
-        .style(|_theme, status| secondary_button_style(status))
+        .style(move |_theme, status| {
+            let mut style = secondary_button_style(status);
+            if self.mailbox_focused(&MailboxFocus::PrevPage) {
+                style.border.color = tokens::PRIMARY;
+                style.border.width = tokens::FOCUS_RING_WIDTH;
+            }
+            style
+        })
         .on_press_maybe(prev_enabled.then_some(Message::MailboxPrevPage));
 
         let next_btn = button(
@@ -503,13 +582,21 @@ impl AppState {
                 .line_height(tokens::LABEL_MD.line_height)
                 .font(tokens::LABEL_MD.font),
         )
+        .height(tokens::tap_height(self.window_width))
         .padding(Padding {
             top: tokens::SPACE_2,
             bottom: tokens::SPACE_2,
             left: tokens::SPACE_3,
             right: tokens::SPACE_3,
         })
-        .style(|_theme, status| secondary_button_style(status))
+        .style(move |_theme, status| {
+            let mut style = secondary_button_style(status);
+            if self.mailbox_focused(&MailboxFocus::NextPage) {
+                style.border.color = tokens::PRIMARY;
+                style.border.width = tokens::FOCUS_RING_WIDTH;
+            }
+            style
+        })
         .on_press_maybe(next_enabled.then_some(Message::MailboxNextPage));
 
         let mut controls = row![
@@ -537,19 +624,28 @@ impl AppState {
                     }
                     PageNavItem::Page(page_idx) => {
                         let is_current = page_idx == current;
+                        let focused = self.mailbox_focused(&MailboxFocus::Page(page_idx));
                         let page_btn = button(
                             text(format!("{}", page_idx + 1))
                                 .size(tokens::LABEL_MD.size)
                                 .line_height(tokens::LABEL_MD.line_height)
                                 .font(tokens::LABEL_MD.font),
                         )
+                        .height(tokens::tap_height(self.window_width))
                         .padding(Padding {
                             top: tokens::SPACE_2,
                             bottom: tokens::SPACE_2,
                             left: tokens::SPACE_3,
                             right: tokens::SPACE_3,
                         })
-                        .style(move |_theme, status| pagination_number_style(is_current, status))
+                        .style(move |_theme, status| {
+                            let mut style = pagination_number_style(is_current, status);
+                            if focused {
+                                style.border.color = tokens::PRIMARY;
+                                style.border.width = tokens::FOCUS_RING_WIDTH;
+                            }
+                            style
+                        })
                         .on_press_maybe(
                             (interactions_enabled && !is_current)
                                 .then_some(Message::MailboxGoToPage(page_idx)),
@@ -585,16 +681,30 @@ impl AppState {
 
     fn view_search_and_filter_bar(&self) -> Element<'_, Message> {
         let has_raw_query = !self.mailbox.search_query.is_empty();
+        let narrow = self.window_width.is_finite()
+            && self.window_width <= tokens::NARROW_SNAP_BREAKPOINT;
+        let control_h = tokens::control_height(self.window_width);
+        let vertical = tokens::tap_padding(self.window_width, 10.0, tokens::BODY_MD.line_height.0);
+        let trailing_padding = if has_raw_query {
+            if narrow {
+                tokens::MIN_TAP_TARGET + tokens::SPACE_1
+            } else {
+                38.0
+            }
+        } else {
+            tokens::SPACE_3
+        };
         let search_input = text_input("Search", &self.mailbox.search_query)
+            .id(iced::widget::Id::new(MAILBOX_SEARCH_ID))
             .on_input(Message::SearchQueryChanged)
             .size(tokens::BODY_MD.size)
             .line_height(tokens::BODY_MD.line_height)
             .font(tokens::BODY_MD.font)
             .padding(Padding {
-                top: 10.0,
-                bottom: 10.0,
+                top: vertical,
+                bottom: vertical,
                 left: 38.0,
-                right: if has_raw_query { 38.0 } else { tokens::SPACE_3 },
+                right: trailing_padding,
             })
             .width(Fill)
             .style(|_theme, status| search_input_style(status));
@@ -604,8 +714,8 @@ impl AppState {
             icons::ICON_SIZE_SM,
             tokens::INK_MUTED,
         ))
-        .height(tokens::INPUT_HEIGHT)
-        .center_y(tokens::INPUT_HEIGHT)
+        .height(control_h)
+        .center_y(control_h)
         .padding(Padding {
             top: 0.0,
             bottom: 0.0,
@@ -615,20 +725,28 @@ impl AppState {
 
         let mut search_stack = stack![search_input, leading_icon].width(Fill);
         if has_raw_query {
+            let clear_size = if narrow {
+                tokens::MIN_TAP_TARGET
+            } else {
+                tokens::AVATAR_HEADER_SIZE
+            };
             let clear_btn = tooltip_icon_button(
                 icons::IconKind::Close,
                 icons::ICON_SIZE_SM,
-                tokens::AVATAR_HEADER_SIZE,
+                clear_size,
                 "Clear search",
-                IconButtonStyle::Normal { active: false },
+                IconButtonStyle::Normal {
+                    active: false,
+                    focused: self.mailbox_focused(&MailboxFocus::SearchClear),
+                },
                 Some(Message::ClearSearchQuery),
                 tooltip::Position::Bottom,
             );
             let trailing_clear = container(clear_btn)
                 .width(Fill)
-                .height(tokens::INPUT_HEIGHT)
+                .height(control_h)
                 .align_right(Fill)
-                .center_y(tokens::INPUT_HEIGHT)
+                .center_y(control_h)
                 .padding(Padding {
                     top: 0.0,
                     bottom: 0.0,
@@ -679,14 +797,20 @@ impl AppState {
             .spacing(tokens::SPACE_2)
             .align_y(Alignment::Center),
         )
-        .height(tokens::INPUT_HEIGHT)
+        .height(control_h)
         .padding(Padding {
             top: 0.0,
             bottom: 0.0,
             left: tokens::SPACE_4,
             right: tokens::SPACE_4,
         })
-        .style(move |_theme, status| filter_chip_style(unread_active, status))
+        .style(move |_theme, status| {
+            filter_chip_style(
+                unread_active,
+                self.mailbox_focused(&MailboxFocus::UnreadFilter),
+                status,
+            )
+        })
         .on_press(Message::ToggleUnreadFilter);
 
         let starred_active = self.mailbox.starred_only;
@@ -713,14 +837,20 @@ impl AppState {
             .spacing(tokens::SPACE_2)
             .align_y(Alignment::Center),
         )
-        .height(tokens::INPUT_HEIGHT)
+        .height(control_h)
         .padding(Padding {
             top: 0.0,
             bottom: 0.0,
             left: tokens::SPACE_4,
             right: tokens::SPACE_4,
         })
-        .style(move |_theme, status| filter_chip_style(starred_active, status))
+        .style(move |_theme, status| {
+            filter_chip_style(
+                starred_active,
+                self.mailbox_focused(&MailboxFocus::StarredFilter),
+                status,
+            )
+        })
         .on_press(Message::ToggleStarredFilter);
 
         let control_row = row![search_stack, unread_chip, starred_chip]
@@ -779,7 +909,11 @@ fn search_input_style(status: text_input::Status) -> text_input::Style {
     }
 }
 
-fn filter_chip_style(active: bool, status: button::Status) -> button::Style {
+pub(crate) fn filter_chip_style(
+    active: bool,
+    focused: bool,
+    status: button::Status,
+) -> button::Style {
     let (background, border_color, border_width, text_color) = if active {
         (
             Some(Background::Color(tokens::PRIMARY_SOFT)),
@@ -809,6 +943,11 @@ fn filter_chip_style(active: bool, status: button::Status) -> button::Style {
             ),
         }
     };
+    let (border_color, border_width) = if focused {
+        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
+    } else {
+        (border_color, border_width)
+    };
 
     button::Style {
         background,
@@ -823,7 +962,7 @@ fn filter_chip_style(active: bool, status: button::Status) -> button::Style {
     }
 }
 
-fn compose_pill_button<'a>(height: f32) -> Element<'a, Message> {
+fn compose_pill_button<'a>(height: f32, focused: bool) -> Element<'a, Message> {
     button(
         row![
             icons::icon(icons::IconKind::Compose, icons::ICON_SIZE_SM, tokens::ON_PRIMARY),
@@ -844,7 +983,14 @@ fn compose_pill_button<'a>(height: f32) -> Element<'a, Message> {
         left: tokens::SPACE_4,
         right: tokens::SPACE_4,
     })
-    .style(|_theme, status| primary_pill_style(status))
+    .style(move |_theme, status| {
+        let mut style = primary_pill_style(status);
+        if focused {
+            style.border.color = tokens::PRIMARY;
+            style.border.width = tokens::FOCUS_RING_WIDTH;
+        }
+        style
+    })
     .on_press(Message::ComposeRequested)
     .into()
 }

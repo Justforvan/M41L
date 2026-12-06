@@ -27,6 +27,10 @@ pub use self::popovers::FloatingMenu;
 pub(crate) use self::popovers::map_floating_menu_event;
 pub use self::thread_row::{RowTriageControl, triage_controls_for_folder};
 #[cfg(test)]
+pub(crate) use self::thread_row::row_column_split;
+#[cfg(test)]
+pub(crate) use self::view::filter_chip_style;
+#[cfg(test)]
 pub(crate) use self::thread_row::format_row_timestamp;
 
 /// Fixed discrete page size for both thread lists and the Drafts folder.
@@ -553,6 +557,7 @@ impl AppState {
     }
 }
 
+/// Maps arrow/page row navigation. Tab, Enter/Space, and Esc are owned by the surface focus model.
 pub(crate) fn map_mailbox_row_key_event(
     event: Event,
     status: event::Status,
@@ -587,27 +592,11 @@ pub(crate) fn map_mailbox_row_key_event(
         keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
             Some(Message::MailboxFocusTriageMove(-1))
         }
-        keyboard::Key::Named(keyboard::key::Named::Tab) => {
-            if modifiers.shift() {
-                Some(Message::MailboxFocusTriageMove(-1))
-            } else {
-                Some(Message::MailboxFocusTriageMove(1))
-            }
-        }
         keyboard::Key::Named(keyboard::key::Named::PageUp) if !repeat => {
             Some(Message::MailboxPrevPage)
         }
         keyboard::Key::Named(keyboard::key::Named::PageDown) if !repeat => {
             Some(Message::MailboxNextPage)
-        }
-        keyboard::Key::Named(keyboard::key::Named::Escape) if !repeat => {
-            Some(Message::MailboxClearRowFocus)
-        }
-        keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space)
-        | keyboard::Key::Character(" ")
-            if !repeat =>
-        {
-            Some(Message::MailboxActivateFocusedTriage)
         }
         _ => None,
     }

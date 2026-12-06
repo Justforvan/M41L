@@ -15,6 +15,7 @@ use mail_render::attachments::{
     save_only_label,
 };
 
+use crate::app::focus::{MessageViewFocus, SurfaceFocus};
 use crate::app::widgets::{IconButtonStyle, tooltip_icon_button};
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
 use crate::theme::{icons, tokens};
@@ -318,6 +319,9 @@ impl AppState {
             );
         }
 
+        let save_focused = self.is_surface_focus(&SurfaceFocus::MessageView(
+            MessageViewFocus::AttachmentSave(msg.message_id.clone(), att.attachment_id.clone()),
+        ));
         let save_btn = tooltip_icon_button(
             icons::IconKind::Save,
             icons::ICON_SIZE_SM,
@@ -325,7 +329,7 @@ impl AppState {
             "Save attachment",
             IconButtonStyle::Triage {
                 active: is_save_only,
-                focused: false,
+                focused: save_focused,
                 warning_tint: is_save_only,
             },
             actions_enabled.then(|| Message::SaveAttachmentRequested {
@@ -343,6 +347,12 @@ impl AppState {
 
         // Strictly omit `Open` on non-allowlisted attachments (zero `Open anyway` bypass).
         if !is_save_only {
+            let open_focused = self.is_surface_focus(&SurfaceFocus::MessageView(
+                MessageViewFocus::AttachmentOpen(
+                    msg.message_id.clone(),
+                    att.attachment_id.clone(),
+                ),
+            ));
             let open_btn = tooltip_icon_button(
                 icons::IconKind::Open,
                 icons::ICON_SIZE_SM,
@@ -350,7 +360,7 @@ impl AppState {
                 "Open attachment",
                 IconButtonStyle::Triage {
                     active: false,
-                    focused: false,
+                    focused: open_focused,
                     warning_tint: false,
                 },
                 actions_enabled.then(|| Message::OpenAttachment {

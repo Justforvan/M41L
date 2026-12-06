@@ -3,11 +3,10 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Duration;
 
 use iced::event;
 use iced::futures::{SinkExt, Stream};
-use iced::{Subscription, Task, stream, time, window};
+use iced::{Subscription, Task, stream, window};
 
 use mail_core::domain::{
     AccountId, AppSnapshot, DraftListPage, MailboxScope, SyncConnectivity, ThreadListPage,
@@ -15,11 +14,10 @@ use mail_core::domain::{
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
 
 use super::composer::map_composer_key_event;
+use super::focus::map_surface_key_event;
 use super::mailbox_list::{self, map_floating_menu_event, map_mailbox_row_key_event};
 use super::message_view::map_quick_reply_key_event;
-use super::modal::{
-    ConfirmationAction, FocusTarget, map_modal_event, map_restored_focus_event,
-};
+use super::modal::{ConfirmationAction, FocusTarget, map_modal_event};
 use super::sign_in::{SignInForm, SignInMode};
 use super::{ActiveSurface, AppState, Message};
 
@@ -491,12 +489,6 @@ impl AppState {
             Subscription::run_with(CoreSubKey(Arc::clone(&self.core)), core_event_stream),
         ];
 
-        if self.has_active_loading() {
-            subs.push(
-                time::every(Duration::from_millis(80)).map(|_| Message::LoadingAnimationTick),
-            );
-        }
-
         if self.modal.is_some() {
             subs.push(event::listen_with(map_modal_event));
         } else if self.mailbox.floating_menu.is_some() {
@@ -508,18 +500,16 @@ impl AppState {
                 || self.message_view.quick_reply.preparing)
         {
             subs.push(event::listen_with(map_quick_reply_key_event));
-        } else if self.surface == ActiveSurface::MailboxList
-            && (!self.mailbox.page.rows.is_empty()
-                || !self.mailbox.draft_page.rows.is_empty()
-                || !self.mailbox.search_query.is_empty())
-            && matches!(
-                self.restored_focus,
-                None | Some(FocusTarget::ThreadDeleteButton(_))
-            )
-        {
-            subs.push(event::listen_with(map_mailbox_row_key_event));
-        } else if self.restored_focus.is_some() {
-            subs.push(event::listen_with(map_restored_focus_event));
+        } else {
+            subs.push(event::listen_with(map_surface_key_event));
+            // Arrow-key row movement and page navigation stay on the row listener; Tab,
+            // Enter/Space, and Esc belong to the surface focus model.
+            if self.surface == ActiveSurface::MailboxList
+                && (!self.mailbox.page.rows.is_empty()
+                    || !self.mailbox.draft_page.rows.is_empty())
+            {
+                subs.push(event::listen_with(map_mailbox_row_key_event));
+            }
         }
 
         Subscription::batch(subs)

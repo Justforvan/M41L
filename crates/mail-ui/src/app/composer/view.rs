@@ -328,12 +328,14 @@ impl AppState {
                 Message::ComposerToggleCc,
                 cc_open,
                 focus == Some(ComposerFocus::CcToggle),
+                self.window_width,
             ));
             controls = controls.push(composer_toggle(
                 "Bcc",
                 Message::ComposerToggleBcc,
                 bcc_open,
                 focus == Some(ComposerFocus::BccToggle),
+                self.window_width,
             ));
         }
 
@@ -511,6 +513,7 @@ fn composer_toggle(
     message: Message,
     active: bool,
     focused: bool,
+    window_width: f32,
 ) -> Element<'static, Message> {
     button(
         text(label)
@@ -518,6 +521,7 @@ fn composer_toggle(
             .line_height(tokens::LABEL_MD.line_height)
             .font(tokens::LABEL_MD.font),
     )
+    .height(tokens::tap_height(window_width))
     .padding(Padding {
         top: 2.0,
         bottom: 2.0,
@@ -530,7 +534,7 @@ fn composer_toggle(
 }
 
 fn composer_toggle_style(active: bool, focused: bool, status: button::Status) -> button::Style {
-    let mut style = crate::app::widgets::preset_button_style(active, status);
+    let mut style = crate::app::widgets::preset_button_style(active, focused, status);
     if focused && status != button::Status::Disabled {
         style.border.color = tokens::PRIMARY;
         style.border.width = tokens::FOCUS_RING_WIDTH;

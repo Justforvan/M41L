@@ -1,7 +1,7 @@
 //! Top-level frameless window chrome, surface dispatch, and modal overlay composition.
 
 use iced::mouse;
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text};
+use iced::widget::{button, column, container, mouse_area, row, space, stack, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Shadow, window};
 
 use super::{ActiveSurface, AppState, Message};
@@ -63,6 +63,7 @@ impl AppState {
     /// Flat `#FFFFFF` Antigravity-style minimal title bar with left `"M41L"` label and right caption controls.
     fn view_title_bar(&self) -> Element<'_, Message> {
         let gutter_x = tokens::fluid_gutter_x(self.window_width);
+        let bar_height = tokens::title_bar_height(self.window_width);
         let drag_strip = mouse_area(
             container(
                 row![
@@ -84,9 +85,12 @@ impl AppState {
                 right: tokens::SPACE_2,
             })
             .width(Fill)
-            .height(tokens::TITLE_BAR_HEIGHT),
+            .height(bar_height),
         )
         .on_press(Message::TitleBarPressed);
+
+        let (minimize_label, maximize_label, close_label) =
+            titlebar_caption_labels(self.window_maximized);
 
         let minimize_btn = titlebar_caption_button(
             icons::IconKind::Minimize,
@@ -94,6 +98,8 @@ impl AppState {
             tokens::INK_SECONDARY,
             Message::TitleBarMinimize,
             titlebar_neutral_button_style,
+            minimize_label,
+            bar_height,
         );
 
         let max_icon = if self.window_maximized {
@@ -107,6 +113,8 @@ impl AppState {
             tokens::INK_SECONDARY,
             Message::TitleBarToggleMaximize,
             titlebar_neutral_button_style,
+            maximize_label,
+            bar_height,
         );
 
         let close_icon_color = if self.titlebar_close_hovered {
@@ -120,6 +128,8 @@ impl AppState {
             close_icon_color,
             Message::TitleBarClose,
             titlebar_close_button_style,
+            close_label,
+            bar_height,
         ))
         .on_enter(Message::TitleBarCloseHovered(true))
         .on_exit(Message::TitleBarCloseHovered(false));
@@ -128,10 +138,10 @@ impl AppState {
             row![drag_strip, minimize_btn, maximize_btn, close_btn]
                 .align_y(Alignment::Center)
                 .width(Fill)
-                .height(tokens::TITLE_BAR_HEIGHT),
+                .height(bar_height),
         )
         .width(Fill)
-        .height(tokens::TITLE_BAR_HEIGHT)
+        .height(bar_height)
         .style(|_theme| container::Style {
             background: Some(Background::Color(tokens::CANVAS)),
             ..container::Style::default()
@@ -235,8 +245,10 @@ fn titlebar_caption_button<'a>(
     icon_color: Color,
     on_press: Message,
     style_fn: fn(&iced::Theme, button::Status) -> button::Style,
+    label: &'static str,
+    bar_height: f32,
 ) -> Element<'a, Message> {
-    button(
+    let btn = button(
         container(icons::icon(kind, icon_size, icon_color))
             .width(Fill)
             .height(Fill)
@@ -244,11 +256,30 @@ fn titlebar_caption_button<'a>(
             .center_y(Fill),
     )
     .width(tokens::TITLE_BAR_BUTTON_WIDTH)
-    .height(tokens::TITLE_BAR_HEIGHT)
+    .height(bar_height)
     .padding(0.0)
     .style(style_fn)
-    .on_press(on_press)
+    .on_press(on_press);
+
+    tooltip(
+        btn,
+        text(label)
+            .size(tokens::LABEL_MD.size)
+            .line_height(tokens::LABEL_MD.line_height)
+            .font(tokens::LABEL_MD.font)
+            .color(tokens::INK_PRIMARY),
+        tooltip::Position::Bottom,
+    )
+    .style(|_theme| widgets::icon_tooltip_style())
     .into()
+}
+
+/// Caption tooltip labels in visual order: Minimize, Maximize/Restore, Close.
+pub(crate) const fn titlebar_caption_labels(
+    maximized: bool,
+) -> (&'static str, &'static str, &'static str) {
+    let middle = if maximized { "Restore" } else { "Maximize" };
+    ("Minimize", middle, "Close")
 }
 
 fn titlebar_neutral_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {

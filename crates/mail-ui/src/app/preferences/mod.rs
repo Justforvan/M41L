@@ -2,6 +2,9 @@
 
 mod view;
 
+#[cfg(test)]
+pub(crate) use self::view::preferences_folder_grid_columns;
+
 use std::fmt;
 use std::sync::Arc;
 

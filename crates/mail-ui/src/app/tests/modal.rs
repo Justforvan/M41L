@@ -13,10 +13,11 @@ use mail_core::domain::{
     AccountId, AccountRemovalInspection, AddAccountRequest, ProviderKind, SenderIdentityId, TlsMode,
 };
 
-use super::{boot_test_core, drive_output};
+use super::{boot_test_core, drive_all_tasks, drive_output};
+use crate::app::focus::{PreferencesFocus, SurfaceFocus, map_surface_key_event};
 use crate::app::modal::{
     ConfirmationModal, ConfirmationTone, FocusTarget, ModalFocus, format_remove_account_body,
-    map_modal_event, map_restored_focus_event,
+    map_modal_event,
 };
 use crate::app::preferences::AccountRowStatus;
 use crate::app::widgets::{danger_icon_button_style, danger_pill_style, modal_cancel_button_style};
@@ -148,9 +149,9 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         (count, msgs)
     };
 
-    // Closed state attaches only the 4 base subscriptions (neither modal nor restored-focus listener).
+    // Closed state attaches the 4 base subscriptions plus the surface focus listener.
     let (closed_sub_count, _) = drive_listener_recipe(state.subscription(), Vec::new()).await;
-    assert_eq!(closed_sub_count, 4);
+    assert_eq!(closed_sub_count, 5);
 
     // Click Remove -> starts inspection; duplicate request while inspecting is ignored (depth 1).
     let inspect_task = state.update(Message::RequestRemoveAccount(acct_id.clone()));
@@ -170,7 +171,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
     assert!(!modal.busy);
     drop(state.view());
 
-    // Modal-open subscription attaches map_modal_event (not map_restored_focus_event).
+    // Modal-open subscription attaches map_modal_event (not the surface listener).
     let (modal_sub_count, modal_sub_msgs) = drive_listener_recipe(
         state.subscription(),
         vec![
@@ -346,7 +347,7 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
     assert!(creds.get(&acct_id, CredentialSlot::ImapPass).is_ok());
     drop(state.view());
 
-    // Restored-focus subscription attaches map_restored_focus_event when modal is closed.
+    // Surface listener is attached when the modal closes; Tab/Space drive the surface model.
     let (restored_sub_count, restored_sub_msgs) = drive_listener_recipe(
         state.subscription(),
         vec![
@@ -358,17 +359,31 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
     assert_eq!(restored_sub_count, 5);
     assert!(matches!(
         restored_sub_msgs.as_slice(),
-        [Message::ClearRestoredFocus, Message::ActivateRestoredFocus]
+        [Message::SurfaceFocusMove(1), Message::SurfaceActivateFocus]
     ));
 
-    // Space on restored Remove button re-triggers inspection without mouse input.
-    let reactivate_msg = map_restored_focus_event(
-        make_key_press(Key::Named(Named::Space), Modifiers::empty(), false),
-        event::Status::Ignored,
-        win_id,
-    )
-    .expect("Space reactivates restored Remove trigger");
-    let reinspect_task = state.update(reactivate_msg);
+    // Tab seeds from the restored Remove stop and moves to the next visual stop.
+    let tab_task = state.update(restored_sub_msgs[0].clone());
+    assert!(state.restored_focus.is_none());
+    assert_eq!(
+        state.surface_focus,
+        Some(SurfaceFocus::Preferences(PreferencesFocus::FolderPicker(
+            mail_core::domain::StandardFolder::Sent
+        )))
+    );
+    drop(tab_task);
+
+    // SurfaceActivateFocus with no surface stop re-opens the restored Remove trigger.
+    state.surface_focus = None;
+    state.restored_focus = Some(FocusTarget::RemoveAccountButton(acct_id.clone()));
+    let activate_task = state.update(Message::SurfaceActivateFocus);
+    assert_eq!(state.surface_focus, None);
+    assert_eq!(
+        state.restored_focus,
+        Some(FocusTarget::RemoveAccountButton(acct_id.clone()))
+    );
+    let activate_msg = drive_output(activate_task).await;
+    let reinspect_task = state.update(activate_msg);
     let reinspected_msg = drive_output(reinspect_task).await;
     let _ = state.update(reinspected_msg);
     assert!(state.modal.is_some());
@@ -387,70 +402,28 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         Some(FocusTarget::RemoveAccountButton(acct_id.clone()))
     );
 
-    // Clicking elsewhere and unmodified Tab/Escape clear restored focus; captured keys are ignored.
-    assert!(
-        map_restored_focus_event(
-            make_key_press(Key::Named(Named::Space), Modifiers::empty(), false),
-            event::Status::Captured,
-            win_id,
-        )
-        .is_none()
-    );
-    assert!(
-        map_restored_focus_event(
-            make_key_press(Key::Named(Named::Enter), Modifiers::empty(), false),
-            event::Status::Captured,
-            win_id,
-        )
-        .is_none()
-    );
-    assert!(
-        map_restored_focus_event(
-            make_key_press(Key::Named(Named::Tab), Modifiers::ALT, false),
-            event::Status::Ignored,
-            win_id,
-        )
-        .is_none()
-    );
-    assert!(
-        map_restored_focus_event(
-            make_key_press(Key::Named(Named::Escape), Modifiers::CTRL, false),
-            event::Status::Ignored,
-            win_id,
-        )
-        .is_none()
-    );
-    assert!(matches!(
-        map_restored_focus_event(
-            make_key_press(Key::Named(Named::Tab), Modifiers::empty(), false),
-            event::Status::Ignored,
-            win_id,
-        ),
-        Some(Message::ClearRestoredFocus)
-    ));
-    assert!(matches!(
-        map_restored_focus_event(
-            make_key_press(Key::Named(Named::Escape), Modifiers::empty(), false),
-            event::Status::Ignored,
-            win_id,
-        ),
-        Some(Message::ClearRestoredFocus)
-    ));
-    assert!(matches!(
-        map_restored_focus_event(
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            event::Status::Captured,
-            win_id,
-        ),
-        Some(Message::ClearRestoredFocus)
-    ));
-    let clear_msg = map_restored_focus_event(
+    // Esc is honored even when a widget captured it; mouse press clears the restored ring.
+    let esc_msg = map_surface_key_event(
+        make_key_press(Key::Named(Named::Escape), Modifiers::empty(), false),
+        event::Status::Captured,
+        win_id,
+    )
+    .expect("captured Escape clears the active layer");
+    assert!(matches!(esc_msg, Message::SurfaceEscape));
+    let _ = state.update(esc_msg);
+    assert!(state.restored_focus.is_none());
+
+    state.restored_focus = Some(FocusTarget::RemoveAccountButton(acct_id.clone()));
+    let clear_msg = map_surface_key_event(
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        event::Status::Ignored,
+        event::Status::Captured,
         win_id,
     )
     .expect("mouse click clears restored focus");
-    let _ = state.update(clear_msg);
+    assert!(matches!(clear_msg, Message::SurfaceClearFocus));
+    for message in drive_all_tasks(state.update(clear_msg)).await {
+        let _ = state.update(message);
+    }
     assert!(state.restored_focus.is_none());
 
     // AccountRemovalInspected wiring: non-zero counts, stale seq & navigation cancel, Err sets row error.

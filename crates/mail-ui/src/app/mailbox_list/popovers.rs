@@ -205,6 +205,7 @@ impl AppState {
 
         button(content)
             .width(Fill)
+            .height(tokens::tap_height(self.window_width))
             .padding(Padding {
                 top: tokens::SPACE_2,
                 bottom: tokens::SPACE_2,
@@ -231,6 +232,7 @@ impl AppState {
             all_active,
             highlighted == 0,
             total_unread,
+            self.window_width,
         ));
 
         // Items 1..=N: Individual accounts
@@ -281,6 +283,7 @@ impl AppState {
         col = col.push(
             button(add_row)
                 .width(Fill)
+                .height(tokens::tap_height(self.window_width))
                 .padding(Padding {
                     top: tokens::SPACE_2,
                     bottom: tokens::SPACE_2,
@@ -308,6 +311,7 @@ fn view_all_accounts_item<'a>(
     active: bool,
     highlighted: bool,
     total_unread: u64,
+    window_width: f32,
 ) -> Element<'a, Message> {
     let fg = if active {
         tokens::PRIMARY_STRONG
@@ -357,6 +361,7 @@ fn view_all_accounts_item<'a>(
 
     button(content)
         .width(Fill)
+        .height(tokens::tap_height(window_width))
         .padding(Padding {
             top: tokens::SPACE_2,
             bottom: tokens::SPACE_2,
@@ -400,15 +405,16 @@ fn view_account_popover_item<'a>(
                 tokens::LABEL_LG.font
             })
             .color(fg)
-            .wrapping(text::Wrapping::None),
+            .wrapping(text::Wrapping::Word),
         text(default_email)
             .size(tokens::LABEL_MD.size)
             .line_height(tokens::LABEL_MD.line_height)
             .font(tokens::LABEL_MD.font)
             .color(tokens::INK_MUTED)
-            .wrapping(text::Wrapping::None),
+            .wrapping(text::Wrapping::Word),
     ]
-    .spacing(2.0);
+    .spacing(2.0)
+    .width(Fill);
 
     let mut content = row![avatar, labels, space().width(Fill)]
         .spacing(tokens::SPACE_3)

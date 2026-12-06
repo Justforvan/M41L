@@ -12,16 +12,32 @@ use mail_core::domain::{
 use mail_core::presets::preset_for;
 
 use super::{AccountPickerOption, AccountRowStatus};
+use crate::app::focus::{
+    PreferencesFocus, SurfaceFocus, identity_input_id,
+};
 use crate::app::widgets::{
-    IconButtonStyle, default_identity_badge, field_label, hairline_rule, inline_status_strip,
-    input_style, pick_list_menu_style, pick_list_style, preset_button_style,
+    IconButtonStyle, default_identity_badge, field_label, focus_ring, hairline_rule,
+    inline_status_strip, input_style, pick_list_menu_style, pick_list_style, preset_button_style,
     quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style, toggle_switch,
     tooltip_icon_button,
 };
 use crate::app::{AppState, FocusTarget, Message};
 use crate::theme::{icons, tokens};
 
+/// Folders grid columns: `2` in Compact (`<= 899`) for a 2x2 grid, `4` at Standard/Wide.
+pub(crate) fn preferences_folder_grid_columns(window_width: f32) -> usize {
+    if tokens::is_compact_width(window_width) {
+        2
+    } else {
+        4
+    }
+}
+
 impl AppState {
+    fn preferences_focused(&self, target: &PreferencesFocus) -> bool {
+        self.surface_focus.as_ref() == Some(&SurfaceFocus::Preferences(target.clone()))
+    }
+
     pub(crate) fn view_preferences(&self) -> Element<'_, Message> {
         let icon_btn_size = tokens::icon_button_size(self.window_width);
         let modal_open = self.modal.is_some();
@@ -32,7 +48,10 @@ impl AppState {
             icons::ICON_SIZE,
             icon_btn_size,
             "Back",
-            IconButtonStyle::Normal { active: false },
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.preferences_focused(&PreferencesFocus::Back),
+            },
             (!modal_open).then_some(Message::BackToInbox),
             tooltip::Position::Bottom,
         );
@@ -54,7 +73,10 @@ impl AppState {
             icons::ICON_SIZE,
             icon_btn_size,
             "Add account",
-            IconButtonStyle::Normal { active: false },
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.preferences_focused(&PreferencesFocus::AddAccount),
+            },
             (!modal_open).then_some(Message::OpenAddAccount),
             tooltip::Position::Bottom,
         );
@@ -96,7 +118,12 @@ impl AppState {
                 icons::ICON_SIZE,
                 icon_btn_size,
                 "Test",
-                IconButtonStyle::Normal { active: false },
+                IconButtonStyle::Normal {
+                    active: false,
+                    focused: self.preferences_focused(&PreferencesFocus::Test(
+                        acct.account_id.clone(),
+                    )),
+                },
                 (!is_testing && !modal_open)
                     .then(|| Message::TestAccountConnection(acct.account_id.clone())),
                 tooltip::Position::Bottom,
@@ -108,13 +135,25 @@ impl AppState {
                     .line_height(tokens::LABEL_MD.line_height)
                     .font(tokens::LABEL_MD.font),
             )
+            .height(tokens::tap_height(self.window_width))
             .padding(Padding {
                 top: tokens::SPACE_2,
                 bottom: tokens::SPACE_2,
                 left: tokens::SPACE_3,
                 right: tokens::SPACE_3,
             })
-            .style(|_theme, status| secondary_button_style(status))
+            .style({
+                let focused =
+                    self.preferences_focused(&PreferencesFocus::Edit(acct.account_id.clone()));
+                move |_theme, status| {
+                    let mut style = secondary_button_style(status);
+                    if focused {
+                        style.border.color = tokens::PRIMARY;
+                        style.border.width = tokens::FOCUS_RING_WIDTH;
+                    }
+                    style
+                }
+            })
             .on_press_maybe(
                 (!modal_open).then(|| Message::OpenEditAccount(acct.account_id.clone())),
             );
@@ -126,6 +165,9 @@ impl AppState {
                 "Identities",
                 IconButtonStyle::Normal {
                     active: is_expanded,
+                    focused: self.preferences_focused(&PreferencesFocus::Identities(
+                        acct.account_id.clone(),
+                    )),
                 },
                 (!modal_open).then(|| Message::ToggleIdentities(acct.account_id.clone())),
                 tooltip::Position::Bottom,
@@ -137,7 +179,10 @@ impl AppState {
                 icon_btn_size,
                 "Remove",
                 IconButtonStyle::Danger {
-                    focused: remove_focused,
+                    focused: remove_focused
+                        || self.preferences_focused(&PreferencesFocus::Remove(
+                            acct.account_id.clone(),
+                        )),
                 },
                 (!remove_disabled)
                     .then(|| Message::RequestRemoveAccount(acct.account_id.clone())),
@@ -298,19 +343,33 @@ impl AppState {
             if ident.is_default {
                 ident_row = ident_row.push(default_identity_badge());
             } else {
+                let set_default_focused = self.preferences_focused(
+                    &PreferencesFocus::SetDefault(
+                        acct.account_id.clone(),
+                        ident.identity_id.clone(),
+                    ),
+                );
                 let set_default_btn = button(
                     text("Set default")
                         .size(tokens::LABEL_MD.size)
                         .line_height(tokens::LABEL_MD.line_height)
                         .font(tokens::LABEL_MD.font),
                 )
+                .height(tokens::tap_height(self.window_width))
                 .padding(Padding {
                     top: tokens::SPACE_1,
                     bottom: tokens::SPACE_1,
                     left: tokens::SPACE_3,
                     right: tokens::SPACE_3,
                 })
-                .style(|_theme, status| secondary_button_style(status))
+                .style(move |_theme, status| {
+                    let mut style = secondary_button_style(status);
+                    if set_default_focused {
+                        style.border.color = tokens::PRIMARY;
+                        style.border.width = tokens::FOCUS_RING_WIDTH;
+                    }
+                    style
+                })
                 .on_press_maybe((!draft_busy).then(|| {
                     Message::SetDefaultIdentity(
                         acct.account_id.clone(),
@@ -323,7 +382,12 @@ impl AppState {
                     icons::ICON_SIZE_SM,
                     icon_btn_size,
                     "Delete",
-                    IconButtonStyle::Danger { focused: false },
+                    IconButtonStyle::Danger {
+                        focused: self.preferences_focused(&PreferencesFocus::DeleteIdentity(
+                            acct.account_id.clone(),
+                            ident.identity_id.clone(),
+                        )),
+                    },
                     (!draft_busy).then(|| {
                         Message::DeleteIdentity(
                             acct.account_id.clone(),
@@ -354,32 +418,44 @@ impl AppState {
 
         let acct_id_name = acct.account_id.clone();
         let acct_id_email = acct.account_id.clone();
-        let acct_id_submit_a = acct.account_id.clone();
-        let acct_id_submit_b = acct.account_id.clone();
         let acct_id_btn = acct.account_id.clone();
+        let vertical = tokens::tap_padding(
+            self.window_width,
+            tokens::SPACE_2,
+            tokens::BODY_MD.line_height.0,
+        );
+        let name_id = identity_input_id("name", &acct.account_id);
+        let email_id = identity_input_id("email", &acct.account_id);
+        let name_focused = self.preferences_focused(&PreferencesFocus::IdentityName(
+            acct.account_id.clone(),
+        ));
+        let email_focused = self.preferences_focused(&PreferencesFocus::IdentityEmail(
+            acct.account_id.clone(),
+        ));
 
         let mut name_input = text_input("", draft_name)
+            .id(name_id)
             .font(tokens::BODY_MD.font)
             .size(tokens::BODY_MD.size)
             .padding(Padding {
-                top: tokens::SPACE_2,
-                bottom: tokens::SPACE_2,
+                top: vertical,
+                bottom: vertical,
                 left: tokens::SPACE_3,
                 right: tokens::SPACE_3,
             })
             .style(|_theme, status| input_style(status));
         if !draft_busy {
             name_input = name_input
-                .on_input(move |val| Message::IdentityDraftNameChanged(acct_id_name.clone(), val))
-                .on_submit(Message::AddIdentitySubmitted(acct_id_submit_a));
+                .on_input(move |val| Message::IdentityDraftNameChanged(acct_id_name.clone(), val));
         }
 
         let mut email_input = text_input("alias@domain.example", draft_email)
+            .id(email_id)
             .font(tokens::BODY_MD.font)
             .size(tokens::BODY_MD.size)
             .padding(Padding {
-                top: tokens::SPACE_2,
-                bottom: tokens::SPACE_2,
+                top: vertical,
+                bottom: vertical,
                 left: tokens::SPACE_3,
                 right: tokens::SPACE_3,
             })
@@ -388,10 +464,11 @@ impl AppState {
             email_input = email_input
                 .on_input(move |val| {
                     Message::IdentityDraftEmailChanged(acct_id_email.clone(), val)
-                })
-                .on_submit(Message::AddIdentitySubmitted(acct_id_submit_b));
+                });
         }
 
+        let add_focused =
+            self.preferences_focused(&PreferencesFocus::AddIdentity(acct.account_id.clone()));
         let add_btn = button(
             container(
                 text("Add")
@@ -402,21 +479,28 @@ impl AppState {
             .center_x(Fill)
             .center_y(Fill),
         )
-        .height(tokens::INPUT_HEIGHT)
+        .height(tokens::control_height(self.window_width))
         .padding(Padding {
             top: tokens::SPACE_2,
             bottom: tokens::SPACE_2,
             left: tokens::SPACE_4,
             right: tokens::SPACE_4,
         })
-        .style(|_theme, status| secondary_button_style(status))
+        .style(move |_theme, status| {
+            let mut style = secondary_button_style(status);
+            if add_focused {
+                style.border.color = tokens::PRIMARY;
+                style.border.width = tokens::FOCUS_RING_WIDTH;
+            }
+            style
+        })
         .on_press_maybe((!draft_busy).then(|| Message::AddIdentitySubmitted(acct_id_btn)));
 
         let add_row = row![
-            column![field_label("Name"), name_input]
+            column![field_label("Name"), focus_ring(name_input, name_focused)]
                 .spacing(tokens::SPACE_1)
                 .width(Fill),
-            column![field_label("From"), email_input]
+            column![field_label("From"), focus_ring(email_input, email_focused)]
                 .spacing(tokens::SPACE_1)
                 .width(Fill),
             add_btn,
@@ -488,14 +572,25 @@ impl AppState {
                 .text_size(tokens::LABEL_MD.size)
                 .font(tokens::LABEL_MD.font)
                 .padding(Padding {
-                    top: tokens::SPACE_2,
-                    bottom: tokens::SPACE_2,
+                    top: tokens::tap_padding(
+                        self.window_width,
+                        tokens::SPACE_2,
+                        tokens::LABEL_MD.line_height.0,
+                    ),
+                    bottom: tokens::tap_padding(
+                        self.window_width,
+                        tokens::SPACE_2,
+                        tokens::LABEL_MD.line_height.0,
+                    ),
                     left: tokens::SPACE_3,
                     right: tokens::SPACE_3,
                 })
                 .style(|_theme, status| pick_list_style(status))
                 .menu_style(|_theme| pick_list_menu_style());
-                header = header.push(picker);
+                header = header.push(focus_ring(
+                    picker,
+                    self.preferences_focused(&PreferencesFocus::FoldersAccount),
+                ));
             }
         }
 
@@ -537,6 +632,12 @@ impl AppState {
                     (!fb.is_empty()).then(|| fb.to_owned())
                 });
             let acct_id = acct.account_id.clone();
+            let focused = self.preferences_focused(&PreferencesFocus::FolderPicker(folder));
+            let vertical = tokens::tap_padding(
+                self.window_width,
+                tokens::SPACE_2,
+                tokens::BODY_SM.line_height.0,
+            );
             let picker = pick_list(all_options.clone(), current, move |selected_remote| {
                 Message::SetFolderMapping(acct_id.clone(), folder, selected_remote)
             })
@@ -545,8 +646,8 @@ impl AppState {
             .text_size(tokens::BODY_SM.size)
             .font(tokens::BODY_SM.font)
             .padding(Padding {
-                top: tokens::SPACE_2,
-                bottom: tokens::SPACE_2,
+                top: vertical,
+                bottom: vertical,
                 left: tokens::SPACE_3,
                 right: tokens::SPACE_3,
             })
@@ -570,7 +671,7 @@ impl AppState {
                 .width(Fill)
                 .into()
             } else {
-                picker.into()
+                focus_ring(picker, focused)
             };
 
             column![field_label(folder.label()), control]
@@ -579,7 +680,7 @@ impl AppState {
                 .into()
         };
 
-        let grid: Element<'_, Message> = if self.window_width <= tokens::NARROW_SNAP_BREAKPOINT {
+        let grid: Element<'_, Message> = if preferences_folder_grid_columns(self.window_width) == 2 {
             column![
                 row![
                     make_dropdown(StandardFolder::Sent),
@@ -676,19 +777,23 @@ impl AppState {
             for interval in SyncInterval::ALL {
                 let active = acct.sync_interval == interval;
                 let acct_id = acct.account_id.clone();
+                let focus_id = acct.account_id.clone();
+                let focused =
+                    self.preferences_focused(&PreferencesFocus::SyncInterval(focus_id, interval));
                 let btn = button(
                     text(interval.label())
                         .size(tokens::LABEL_MD.size)
                         .line_height(tokens::LABEL_MD.line_height)
                         .font(tokens::LABEL_MD.font),
                 )
+                .height(tokens::tap_height(self.window_width))
                 .padding(Padding {
                     top: tokens::SPACE_2,
                     bottom: tokens::SPACE_2,
                     left: tokens::SPACE_3,
                     right: tokens::SPACE_3,
                 })
-                .style(move |_theme, status| preset_button_style(active, status))
+                .style(move |_theme, status| preset_button_style(active, focused, status))
                 .on_press_maybe(
                     (!modal_open && !self.shutting_down)
                         .then(|| Message::SetSyncInterval(acct_id, interval)),
@@ -709,7 +814,7 @@ impl AppState {
 
     fn view_notifications_section(&self, modal_open: bool) -> Element<'_, Message> {
         let disabled = modal_open || self.shutting_down;
-        let row_style = |label: String, on: bool, message: Message| {
+        let row_style = |label: String, on: bool, focused: bool, message: Message| {
             row![
                 text(label)
                     .size(tokens::LABEL_LG.size)
@@ -717,7 +822,10 @@ impl AppState {
                     .font(tokens::LABEL_LG.font)
                     .color(tokens::INK_PRIMARY),
                 space().width(Fill),
-                toggle_switch(on, (!disabled).then_some(message)),
+                focus_ring(
+                    toggle_switch(on, (!disabled).then_some(message)),
+                    focused
+                ),
             ]
             .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)
@@ -734,6 +842,7 @@ impl AppState {
             row_style(
                 String::from("All"),
                 self.snapshot.settings.global_notifications_enabled,
+                self.preferences_focused(&PreferencesFocus::GlobalNotifications),
                 Message::SetGlobalNotificationsEnabled(
                     !self.snapshot.settings.global_notifications_enabled,
                 ),
@@ -748,6 +857,9 @@ impl AppState {
                 .push(row_style(
                     acct.display_name.clone(),
                     acct.notifications_enabled,
+                    self.preferences_focused(&PreferencesFocus::AccountNotifications(
+                        acct.account_id.clone(),
+                    )),
                     Message::SetNotificationsEnabled(
                         acct.account_id.clone(),
                         !acct.notifications_enabled,
