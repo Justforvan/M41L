@@ -658,6 +658,7 @@ mod append_replay;
 mod attachments;
 mod fetch_body;
 mod integration;
+mod notifications;
 mod replay;
 mod replay_edge_cases;
 mod unit;

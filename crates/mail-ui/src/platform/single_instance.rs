@@ -28,6 +28,17 @@ pub enum SingleInstanceError {
     Win32 { code: u32 },
 }
 
+/// SHA-256 hex over the raw `TOKEN_USER` SID bytes, shared by the mutex and pipe names.
+pub(crate) fn sid_hash_hex(sid_bytes: &[u8]) -> String {
+    let hash = digest(&SHA256, sid_bytes);
+    let mut hex = String::with_capacity(hash.as_ref().len() * 2);
+    for byte in hash.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// RAII handle holding the SID-scoped `Local\dev.m41.mail.single_instance.<sid_hash>` mutex.
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -45,13 +56,7 @@ impl SingleInstanceGuard {
 
     /// Computes the canonical `Local\dev.m41.mail.single_instance.<sid_hash>` name from SID bytes.
     pub fn mutex_name_for_sid(prefix: &str, sid_bytes: &[u8]) -> String {
-        let hash = digest(&SHA256, sid_bytes);
-        let mut hex = String::with_capacity(hash.as_ref().len() * 2);
-        for byte in hash.as_ref() {
-            use std::fmt::Write;
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        format!("{prefix}{hex}")
+        format!("{prefix}{}", sid_hash_hex(sid_bytes))
     }
 
     fn acquire_with_prefix(prefix: &str, sid_bytes: &[u8]) -> Result<Self, SingleInstanceError> {

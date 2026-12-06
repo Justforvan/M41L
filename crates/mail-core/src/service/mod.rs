@@ -13,21 +13,24 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use rusqlite::OptionalExtension;
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 use self::guards::{KeyringRollbackGuard, KeyringWriteSync, SlotRestore};
 use self::outbox::OutboxSupervisor;
 use crate::credentials::{CredentialSlot, CredentialStore, WindowsCredentialStore};
 use crate::domain::{
-    AccountId, AccountSummary, AccountUnreadCount, AddAccountRequest, AppSnapshot, FolderCounts,
-    MailboxScope, SenderIdentityId, StandardFolder, SyncInterval, SyncStatus, ThreadId,
-    ThreadListPage, ThreadListQuery, ThreadTriageAction, TriageOutcome, validate_account_request,
+    AccountId, AccountSummary, AccountUnreadCount, AddAccountRequest, AppSettings, AppSnapshot,
+    FolderCounts, MailboxScope, SenderIdentityId, StandardFolder, SyncInterval, SyncStatus,
+    ThreadId, ThreadListPage, ThreadListQuery, ThreadTriageAction, TriageOutcome,
+    validate_account_request,
 };
 use crate::error::CoreError;
 use crate::net::{
     BoxFuture, ConnectionParams, ImapBackend, LettreSmtpBackend, RemoteImageFetcher,
     RustlsImapBackend, SmtpBackend,
 };
+use crate::ports::{Notifier, NotifierSlot};
 use crate::presets::preset_for;
 use crate::storage_paths::AppPaths;
 use crate::store::{NewAccountRecord, ReadPool, SqliteStore};
@@ -45,6 +48,10 @@ pub enum CoreEvent {
         merged_thread_ids: Vec<ThreadId>,
     },
     InitialSyncCompleted(AccountId),
+    /// Windows toast activation / second-instance deep link asking the primary to foreground.
+    FocusRequested,
+    /// A toast click or forwarded second-instance frame targeting one thread.
+    OpenThread(ThreadId),
 }
 
 /// Coalesced refresh signals delivered from `mail-core` to `mail-ui`.
@@ -86,6 +93,7 @@ pub struct CoreHandle {
     removal_hook: Arc<dyn AccountRemovalHook>,
     sync_supervisor: Arc<SyncSupervisor>,
     outbox_supervisor: Arc<OutboxSupervisor>,
+    notifier: Arc<NotifierSlot>,
     shut_down: AtomicBool,
     credentials: Arc<dyn CredentialStore>,
     imap: Arc<dyn ImapBackend>,
@@ -186,6 +194,7 @@ impl CoreHandle {
 
         let store_arc = Arc::new(Mutex::new(Some(store)));
         let keyring_edit_lock = Arc::new(Mutex::new(()));
+        let notifier = Arc::new(NotifierSlot::new());
         let sync_supervisor = Arc::new(SyncSupervisor::new(
             paths.clone(),
             Arc::clone(&store_arc),
@@ -194,6 +203,7 @@ impl CoreHandle {
             Arc::clone(&imap),
             control_tx.clone(),
             refresh_tx.clone(),
+            Arc::clone(&notifier),
             timing,
         ));
 
@@ -221,6 +231,7 @@ impl CoreHandle {
             removal_hook,
             sync_supervisor,
             outbox_supervisor,
+            notifier,
             shut_down: AtomicBool::new(false),
             credentials,
             imap,
@@ -551,6 +562,67 @@ impl CoreHandle {
     /// Emits a coalesced refresh signal to active UI subscribers.
     pub fn notify_refresh(&self, signal: RefreshSignal) {
         let _ = self.refresh_tx.send(signal);
+    }
+
+    /// Installs the platform notifier after mutex and pipe startup; later sync cycles use it.
+    pub fn install_notifier(&self, notifier: Arc<dyn Notifier>) {
+        self.notifier.install(notifier);
+    }
+
+    /// Resolves a thread's owning account in SQLite (deleted threads return `None`).
+    pub async fn thread_account(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<AccountId>, CoreError> {
+        let thread_id = thread_id.clone();
+        self.read_pool
+            .read("thread_account", move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT account_id FROM threads WHERE thread_id = ?1",
+                        rusqlite::params![thread_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                raw.map(|raw| AccountId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery))
+                    .transpose()
+            })
+            .await
+    }
+
+    /// Persists the global notification mute offline and emits `SnapshotChanged`.
+    pub async fn set_global_notifications_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<AppSettings, CoreError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(CoreError::Runtime {
+                op: "set_global_notifications_enabled",
+                reason: "core_shut_down",
+            });
+        }
+        let settings = {
+            let guard = self.store.lock().await;
+            let Some(store) = guard.as_ref() else {
+                return Err(CoreError::Runtime {
+                    op: "set_global_notifications_enabled",
+                    reason: "core_shut_down",
+                });
+            };
+            store.update_global_notifications_enabled(enabled).await?
+        };
+        let _ = self.refresh_tx.send(RefreshSignal::SnapshotChanged);
+        Ok(settings)
+    }
+
+    /// Forwards a toast/second-instance thread deep link into the lossless UI control channel.
+    pub fn emit_open_thread(&self, thread_id: ThreadId) {
+        let _ = self.control_tx.send(CoreEvent::OpenThread(thread_id));
+    }
+
+    /// Forwards a toast/second-instance focus request into the lossless UI control channel.
+    pub fn emit_focus(&self) {
+        let _ = self.control_tx.send(CoreEvent::FocusRequested);
     }
 
     /// Triggers an immediate manual sync for one account or all active accounts (`None`),

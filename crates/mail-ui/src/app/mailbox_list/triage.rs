@@ -161,7 +161,12 @@ impl AppState {
             return Task::none();
         };
         let Some(ctrl) = self.mailbox.focused_triage_control else {
-            return self.handle_open_thread(row.account_id, row.thread_id);
+            return self.handle_open_thread(
+                row.account_id,
+                row.thread_id,
+                self.mailbox.folder,
+                false,
+            );
         };
         match ctrl {
             RowTriageControl::ToggleRead => self.handle_thread_triage_requested(

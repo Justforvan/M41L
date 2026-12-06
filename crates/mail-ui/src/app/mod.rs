@@ -1,6 +1,7 @@
 //! MVU application state, `CoreHandle` event subscriptions, Light Calm surfaces, and shutdown hook.
 
 mod composer;
+mod deep_link;
 mod events;
 mod mailbox_list;
 mod message_view;
@@ -25,9 +26,9 @@ use iced::{Size, Task, Theme, window};
 
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
-    AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSnapshot,
-    AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail, FolderCounts,
-    LocalDraft, MailboxScope, MessageBodyState, MessageId, OutboxId, ProviderKind,
+    AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSettings,
+    AppSnapshot, AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail,
+    FolderCounts, LocalDraft, MailboxScope, MessageBodyState, MessageId, OutboxId, ProviderKind,
     SaveDraftRequest, SenderIdentityId, StandardFolder, SyncConnectivity, SyncInterval, SyncStatus,
     ThreadDetail, ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
@@ -109,6 +110,10 @@ pub struct AppState {
     mailbox: MailboxListState,
     message_view: MessageViewState,
     composer: Option<ComposerState>,
+    /// Thread waiting for a dirty composer save before a toast/second-instance deep link opens it.
+    deep_link_open: Option<(AccountId, ThreadId)>,
+    /// Monotonic sequence so a slower, older thread lookup never overrides a newer deep link.
+    deep_link_seq: u64,
     last_mailto_effect: Option<MailtoTarget>,
     #[cfg(test)]
     opened_external_urls: Vec<String>,
@@ -183,6 +188,10 @@ pub enum Message {
     FolderMappingUpdated(AccountId, Result<AccountSummary, String>),
     SetSyncInterval(AccountId, SyncInterval),
     SyncIntervalUpdated(AccountId, Result<AccountSummary, String>),
+    SetNotificationsEnabled(AccountId, bool),
+    NotificationsEnabledUpdated(AccountId, bool, Result<AccountSummary, String>),
+    SetGlobalNotificationsEnabled(bool),
+    GlobalNotificationsEnabledUpdated(Result<AppSettings, String>),
     ToggleFolderDropdown,
     ToggleAccountPopover,
     CloseFloatingMenu,
@@ -260,6 +269,7 @@ pub enum Message {
     },
     BackFromMessageView,
     ThreadDetailLoaded(u64, Result<Option<ThreadDetail>, String>),
+    DeepLinkThreadResolved(u64, ThreadId, Result<Option<AccountId>, String>),
     QuickReplyBodyAction(text_editor::Action),
     QuickReplyAutoSaveDue(DraftId, u64),
     QuickReplyDraftCreated(u64, DraftId, Result<LocalDraft, String>),
@@ -354,6 +364,8 @@ impl AppState {
             mailbox: MailboxListState::new(),
             message_view: MessageViewState::new(),
             composer: None,
+            deep_link_open: None,
+            deep_link_seq: 0,
             last_mailto_effect: None,
             #[cfg(test)]
             opened_external_urls: Vec::new(),

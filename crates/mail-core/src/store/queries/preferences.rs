@@ -5,7 +5,7 @@ use rusqlite::OptionalExtension;
 
 use super::{load_account_summary_inner, sender_identity_exists};
 use crate::domain::{
-    AccountId, AccountPreferenceUpdate, AccountSummary, FolderMappingSource,
+    AccountId, AccountPreferenceUpdate, AccountSummary, AppSettings, FolderMappingSource,
     SenderIdentityId, StandardFolder, canonical_remote_folder_name,
     validate_sender_identity_input,
 };
@@ -206,6 +206,21 @@ impl SqliteStore {
                         CoreError::from_rusqlite("apply_account_preference_update", &err)
                     })?;
                 }
+                AccountPreferenceUpdate::SetNotificationsEnabled { enabled } => {
+                    conn.execute(
+                        "UPDATE accounts SET notifications_enabled = ?1, updated_at = ?2, updated_at_ms = ?3 \
+                         WHERE account_id = ?4",
+                        rusqlite::params![
+                            i64::from(enabled),
+                            now_iso,
+                            now_ms,
+                            acct_id.as_str(),
+                        ],
+                    )
+                    .map_err(|err| {
+                        CoreError::from_rusqlite("apply_account_preference_update", &err)
+                    })?;
+                }
                 AccountPreferenceUpdate::SetFolderMapping {
                     standard_folder,
                     remote_folder_name,
@@ -328,4 +343,46 @@ impl SqliteStore {
         })
         .await
     }
+
+    /// Persists the global notification mute offline and returns the refreshed settings singleton.
+    pub async fn update_global_notifications_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<AppSettings, CoreError> {
+        let now_ms = Timestamp::now().as_millisecond();
+        self.write_immediate_core("update_global_notifications_enabled", move |conn| {
+            conn.execute(
+                "UPDATE app_settings SET global_notifications_enabled = ?1, updated_at_ms = ?2 \
+                 WHERE id = 1",
+                rusqlite::params![i64::from(enabled), now_ms],
+            )
+            .map_err(|err| CoreError::from_rusqlite("update_global_notifications_enabled", &err))?;
+            load_app_settings(conn)
+        })
+        .await
+    }
+}
+
+/// Decodes the `app_settings` singleton row.
+pub(crate) fn load_app_settings(conn: &rusqlite::Connection) -> Result<AppSettings, CoreError> {
+    conn.query_row(
+        "SELECT global_notifications_enabled, default_account_id, updated_at_ms \
+         FROM app_settings WHERE id = 1",
+        [],
+        |row| {
+            let default_raw: Option<String> = row.get(1)?;
+            let default_account_id = match default_raw {
+                Some(raw) => {
+                    Some(AccountId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?)
+                }
+                None => None,
+            };
+            Ok(AppSettings {
+                global_notifications_enabled: row.get::<_, i64>(0)? != 0,
+                default_account_id,
+                updated_at_ms: row.get(2)?,
+            })
+        },
+    )
+    .map_err(|err| CoreError::from_rusqlite("load_app_settings", &err))
 }

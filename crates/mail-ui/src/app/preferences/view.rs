@@ -15,7 +15,8 @@ use super::{AccountPickerOption, AccountRowStatus};
 use crate::app::widgets::{
     IconButtonStyle, default_identity_badge, field_label, hairline_rule, inline_status_strip,
     input_style, pick_list_menu_style, pick_list_style, preset_button_style,
-    quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style, tooltip_icon_button,
+    quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style, toggle_switch,
+    tooltip_icon_button,
 };
 use crate::app::{AppState, FocusTarget, Message};
 use crate::theme::{icons, tokens};
@@ -232,6 +233,7 @@ impl AppState {
         }
         if !self.snapshot.accounts.is_empty() {
             body = body.push(self.view_sync_section(modal_open));
+            body = body.push(self.view_notifications_section(modal_open));
         }
         let body = body.width(Fill);
 
@@ -700,6 +702,58 @@ impl AppState {
                 .width(Fill);
 
             section = section.push(sync_row).push(hairline_rule());
+        }
+
+        section.into()
+    }
+
+    fn view_notifications_section(&self, modal_open: bool) -> Element<'_, Message> {
+        let disabled = modal_open || self.shutting_down;
+        let row_style = |label: String, on: bool, message: Message| {
+            row![
+                text(label)
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(tokens::LABEL_LG.font)
+                    .color(tokens::INK_PRIMARY),
+                space().width(Fill),
+                toggle_switch(on, (!disabled).then_some(message)),
+            ]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill)
+        };
+
+        let mut section = column![
+            text("Notifications")
+                .size(tokens::HEADLINE_SM.size)
+                .line_height(tokens::HEADLINE_SM.line_height)
+                .font(tokens::HEADLINE_SM.font)
+                .color(tokens::INK_PRIMARY),
+            hairline_rule(),
+            row_style(
+                String::from("All"),
+                self.snapshot.settings.global_notifications_enabled,
+                Message::SetGlobalNotificationsEnabled(
+                    !self.snapshot.settings.global_notifications_enabled,
+                ),
+            ),
+            hairline_rule(),
+        ]
+        .spacing(tokens::SPACE_3)
+        .width(Fill);
+
+        for acct in &self.snapshot.accounts {
+            section = section
+                .push(row_style(
+                    acct.display_name.clone(),
+                    acct.notifications_enabled,
+                    Message::SetNotificationsEnabled(
+                        acct.account_id.clone(),
+                        !acct.notifications_enabled,
+                    ),
+                ))
+                .push(hairline_rule());
         }
 
         section.into()

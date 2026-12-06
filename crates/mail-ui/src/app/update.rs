@@ -316,6 +316,18 @@ impl AppState {
             Message::SyncIntervalUpdated(account_id, result) => {
                 self.handle_sync_interval_updated(account_id, result)
             }
+            Message::SetNotificationsEnabled(account_id, enabled) => {
+                self.handle_set_notifications_enabled(account_id, enabled)
+            }
+            Message::NotificationsEnabledUpdated(account_id, enabled, result) => {
+                self.handle_notifications_enabled_updated(account_id, enabled, result)
+            }
+            Message::SetGlobalNotificationsEnabled(enabled) => {
+                self.handle_set_global_notifications_enabled(enabled)
+            }
+            Message::GlobalNotificationsEnabledUpdated(result) => {
+                self.handle_global_notifications_enabled_updated(result)
+            }
             Message::ToggleFolderDropdown => self.handle_toggle_folder_dropdown(),
             Message::ToggleAccountPopover => self.handle_toggle_account_popover(),
             Message::CloseFloatingMenu => self.handle_close_floating_menu(),
@@ -431,10 +443,13 @@ impl AppState {
             Message::OpenThread {
                 account_id,
                 thread_id,
-            } => self.handle_open_thread(account_id, thread_id),
+            } => self.handle_open_thread(account_id, thread_id, self.mailbox.folder, false),
             Message::BackFromMessageView => self.handle_back_from_message_view(),
             Message::ThreadDetailLoaded(seq, result) => {
                 self.handle_thread_detail_loaded(seq, result)
+            }
+            Message::DeepLinkThreadResolved(seq, thread_id, result) => {
+                self.handle_deep_link_thread_resolved(seq, thread_id, result)
             }
             Message::QuickReplyBodyAction(action) => self.handle_quick_reply_body_action(action),
             Message::QuickReplyAutoSaveDue(draft_id, seq) => {
@@ -548,7 +563,7 @@ impl AppState {
         )
     }
 
-    fn with_window_id<F>(&self, op: F) -> Task<Message>
+    pub(super) fn with_window_id<F>(&self, op: F) -> Task<Message>
     where
         F: Fn(window::Id) -> Task<Message> + Send + 'static,
     {

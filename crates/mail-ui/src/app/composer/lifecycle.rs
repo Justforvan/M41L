@@ -270,12 +270,14 @@ impl AppState {
                 self.error_banner = None;
                 composer.dirty = false;
                 composer.save_status = ComposerSaveStatus::Saved;
-                if composer.pending_exit {
-                    composer.pending_exit = false;
-                    return self.leave_composer_to_return();
+                let pending_exit = composer.pending_exit;
+                composer.pending_exit = false;
+                if pending_exit || self.deep_link_open.is_some() {
+                    return self.leave_composer_and_open_deep_link();
                 }
             }
             Err(err) => {
+                self.deep_link_open = None;
                 composer.save_status = ComposerSaveStatus::Dirty;
                 composer.dirty = true;
                 composer.pending_exit = false;
@@ -305,6 +307,7 @@ impl AppState {
         };
         let draft_id = composer.draft_id.clone();
         composer.sending = true;
+        self.deep_link_open = None;
         let core = Arc::clone(&self.core);
         Task::perform(
             async move {
@@ -374,7 +377,7 @@ impl AppState {
                 }
                 return self.spawn_composer_save(seq);
             }
-            return self.leave_composer_to_return();
+            return self.leave_composer_and_open_deep_link();
         }
         if origin == ComposerOrigin::New && !user_edited {
             let core = Arc::clone(&self.core);
@@ -392,7 +395,7 @@ impl AppState {
             );
         }
         if !dirty {
-            return self.leave_composer_to_return();
+            return self.leave_composer_and_open_deep_link();
         }
         if let Some(composer) = self.composer.as_mut() {
             composer.pending_exit = true;
@@ -448,7 +451,7 @@ impl AppState {
             Ok(()) => {
                 self.error_banner = None;
                 if exit {
-                    self.leave_composer_to_return()
+                    self.leave_composer_and_open_deep_link()
                 } else if let Some(composer) = self.composer.as_mut() {
                     composer.discarding = false;
                     Task::none()
@@ -457,6 +460,7 @@ impl AppState {
                 }
             }
             Err(err) => {
+                self.deep_link_open = None;
                 self.error_banner = Some(err);
                 if let Some(composer) = self.composer.as_mut() {
                     composer.discarding = false;
@@ -547,6 +551,7 @@ impl AppState {
     }
 
     fn leave_composer_after_failure(&mut self) -> Task<Message> {
+        self.deep_link_open = None;
         self.leave_composer_to_return()
     }
 

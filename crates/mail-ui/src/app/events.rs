@@ -99,6 +99,14 @@ impl AppState {
             }
         }
 
+        if self
+            .deep_link_open
+            .as_ref()
+            .is_some_and(|(id, _)| id == account_id)
+        {
+            self.deep_link_open = None;
+        }
+
         if self.surface == ActiveSurface::MessageView
             && self.message_view.account_id.as_ref() == Some(account_id)
         {
@@ -169,6 +177,21 @@ impl AppState {
                 Task::batch([
                     self.reload_snapshot_task(),
                     self.reload_mailbox_data_task(),
+                ])
+            }
+            CoreEvent::FocusRequested => {
+                if self.shutting_down {
+                    return Task::none();
+                }
+                self.focus_primary_window()
+            }
+            CoreEvent::OpenThread(thread_id) => {
+                if self.shutting_down {
+                    return Task::none();
+                }
+                Task::batch([
+                    self.focus_primary_window(),
+                    self.resolve_deep_link_thread(thread_id),
                 ])
             }
             CoreEvent::ThreadMerged {

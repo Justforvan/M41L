@@ -16,6 +16,7 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::sync::folders::{RemoteMailbox, resolve_folder_mappings};
 use crate::sync::ingest::BodyState;
+use crate::sync::notify::NotificationSettings;
 
 pub(crate) use ingest::{
     clear_non_pending_folder_messages_sync, upgrade_message_headers_only_to_cached_sync,
@@ -457,6 +458,97 @@ impl SqliteStore {
                     )
                     .optional()?;
                 Ok(flag.unwrap_or(0) != 0)
+            })
+            .await
+    }
+
+    /// Reads the global + per-account notification mutes and `initial_sync_completed` once per cycle.
+    pub async fn notification_state(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<NotificationSettings, CoreError> {
+        let acct_id = account_id.clone();
+        self.read_pool
+            .read("notification_state", move |conn| {
+                let state = conn
+                    .query_row(
+                        "SELECT settings.global_notifications_enabled, \
+                                accounts.notifications_enabled, accounts.initial_sync_completed \
+                         FROM app_settings AS settings, accounts \
+                         WHERE settings.id = 1 AND accounts.account_id = ?1",
+                        rusqlite::params![acct_id.as_str()],
+                        |row| {
+                            Ok(NotificationSettings {
+                                global_enabled: row.get::<_, i64>(0)? != 0,
+                                account_enabled: row.get::<_, i64>(1)? != 0,
+                                initial_sync_completed: row.get::<_, i64>(2)? != 0,
+                            })
+                        },
+                    )
+                    .optional()?;
+                Ok(state.unwrap_or(NotificationSettings::SUPPRESSED))
+            })
+            .await
+    }
+
+    /// Returns which of `rfc_ids` already exist for `account_id` across all folders.
+    pub async fn seen_rfc_message_ids(
+        &self,
+        account_id: &AccountId,
+        rfc_ids: &[String],
+    ) -> Result<HashSet<String>, CoreError> {
+        if rfc_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let acct_id = account_id.clone();
+        let ids = rfc_ids.to_vec();
+        self.read_pool
+            .read("seen_rfc_message_ids", move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT 1 FROM messages WHERE account_id = ?1 AND rfc_message_id = ?2 LIMIT 1",
+                )?;
+                let mut seen = HashSet::new();
+                for id in ids {
+                    if stmt.exists(rusqlite::params![acct_id.as_str(), &id])? {
+                        seen.insert(id);
+                    }
+                }
+                Ok(seen)
+            })
+            .await
+    }
+
+    /// Resolves parsed `message_id`s to their committed `thread_id`s after an ingest batch.
+    pub async fn thread_ids_for_messages(
+        &self,
+        account_id: &AccountId,
+        message_ids: &[MessageId],
+    ) -> Result<HashMap<MessageId, ThreadId>, CoreError> {
+        if message_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let acct_id = account_id.clone();
+        let ids = message_ids.to_vec();
+        self.read_pool
+            .read("thread_ids_for_messages", move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id = ?2",
+                )?;
+                let mut map = HashMap::new();
+                for message_id in ids {
+                    let thread_raw: Option<String> = stmt
+                        .query_row(
+                            rusqlite::params![acct_id.as_str(), message_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(thread_raw) = thread_raw
+                        && let Ok(thread_id) = ThreadId::parse(&thread_raw)
+                    {
+                        map.insert(message_id, thread_id);
+                    }
+                }
+                Ok(map)
             })
             .await
     }

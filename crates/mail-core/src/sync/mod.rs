@@ -2,6 +2,7 @@
 
 pub mod folders;
 pub mod ingest;
+pub mod notify;
 pub mod threading;
 pub mod worker;
 

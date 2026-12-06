@@ -12,11 +12,13 @@ use crate::credentials::CredentialSlot;
 use crate::domain::{AccountSummary, MessageId, OutboxId, SyncInterval};
 use crate::error::CoreError;
 use crate::net::{ConnectionParams, ImapSyncSession};
+use crate::ports::NewMailToast;
 use crate::service::{CoreEvent, RefreshSignal};
 use crate::sync::ingest::{
     BodyState, MAX_CACHED_MESSAGE_BYTES, ParsedMessage, RawImapMessage, SYNC_WINDOW_MS,
     parse_imap_message,
 };
+use crate::sync::notify::{NotificationGate, NotificationSettings};
 
 pub(super) struct SyncCycleResult {
     pub(super) initial_sync_completed: bool,
@@ -127,6 +129,26 @@ pub(super) async fn execute_sync_cycle(
     let mut inbox_synced = false;
     let mut rebound_pending_ops = false;
 
+    // Read mute flags once per cycle so a preference change takes effect without a restart.
+    let notification_gate = {
+        let guard = ctx.store.lock().await;
+        match guard.as_ref() {
+            Some(store) => match store.notification_state(&ctx.account_id).await {
+                Ok(settings) => settings.gate(),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mail_core::sync",
+                        account_id = %ctx.account_id,
+                        error = %err,
+                        "notification_state_read_failed"
+                    );
+                    NotificationSettings::SUPPRESSED.gate()
+                }
+            },
+            None => NotificationSettings::SUPPRESSED.gate(),
+        }
+    };
+
     // 4. Sync each of the five resolved Standard Folders (never remote Drafts).
     for cursor in &cursors {
         if ctx.cancelled.load(Ordering::SeqCst) {
@@ -164,6 +186,9 @@ pub(super) async fn execute_sync_cycle(
 
         let uidvalidity_changed =
             cursor.uidvalidity.is_some() && cursor.uidvalidity != Some(selected.uidvalidity);
+        let notify = notification_gate
+            .allows(cursor.standard_folder, uidvalidity_changed)
+            .then_some(notification_gate);
         if uidvalidity_changed {
             let deleted = {
                 let guard = ctx.store.lock().await;
@@ -259,7 +284,8 @@ pub(super) async fn execute_sync_cycle(
             }
 
             if !oversized_parsed.is_empty() {
-                rebound_pending_ops |= ingest_batch_with_blobs(ctx, oversized_parsed).await?;
+                rebound_pending_ops |=
+                    ingest_batch_with_blobs(ctx, oversized_parsed, notify).await?;
                 any_changes = true;
             }
 
@@ -292,7 +318,7 @@ pub(super) async fn execute_sync_cycle(
                     })
                     .collect();
                 if !parsed.is_empty() {
-                    rebound_pending_ops |= ingest_batch_with_blobs(ctx, parsed).await?;
+                    rebound_pending_ops |= ingest_batch_with_blobs(ctx, parsed, notify).await?;
                     any_changes = true;
                 }
             }
@@ -328,7 +354,7 @@ pub(super) async fn execute_sync_cycle(
                 })
                 .collect();
             if !parsed.is_empty() {
-                rebound_pending_ops |= ingest_batch_with_blobs(ctx, parsed).await?;
+                rebound_pending_ops |= ingest_batch_with_blobs(ctx, parsed, notify).await?;
                 any_changes = true;
             }
         }
@@ -431,6 +457,7 @@ pub(super) async fn execute_sync_cycle(
 async fn ingest_batch_with_blobs(
     ctx: &WorkerContext,
     batch: Vec<ParsedMessage>,
+    notify: Option<NotificationGate>,
 ) -> Result<bool, CoreError> {
     if batch.is_empty() {
         return Ok(false);
@@ -440,7 +467,7 @@ async fn ingest_batch_with_blobs(
     // before writing inline blobs so:
     // - already-Cached UIDs / detached rows skip duplicate blob writes, and
     // - HeadersOnly -> Cached upgrades write inline blobs under `existing_msg_id`.
-    let (existing_by_uid, detached_by_rfc_id) = {
+    let (existing_by_uid, detached_by_rfc_id, notify_candidates) = {
         let first = &batch[0];
         let uids: Vec<u32> = batch.iter().map(|m| m.uid).collect();
         let rfc_ids: Vec<String> = batch
@@ -465,7 +492,47 @@ async fn ingest_batch_with_blobs(
                         &rfc_ids,
                     )
                     .await?;
-                (by_uid, by_rfc)
+                let candidates = match notify {
+                    Some(gate) => match store
+                        .seen_rfc_message_ids(&ctx.account_id, &rfc_ids)
+                        .await
+                    {
+                        Ok(seen) => {
+                            let mut batch_seen = HashSet::new();
+                            batch
+                                .iter()
+                                .filter_map(|msg| {
+                                    let rfc_id = msg.rfc_message_id.as_deref()?;
+                                    if !gate.eligible(Some(rfc_id), seen.contains(rfc_id))
+                                        || !batch_seen.insert(rfc_id.to_owned())
+                                    {
+                                        return None;
+                                    }
+                                    Some((
+                                        msg.message_id.clone(),
+                                        if msg.from_name.trim().is_empty() {
+                                            msg.from_address.clone()
+                                        } else {
+                                            msg.from_name.clone()
+                                        },
+                                        msg.subject.clone(),
+                                    ))
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "mail_core::sync",
+                                account_id = %ctx.account_id,
+                                error = %err,
+                                "seen_rfc_message_ids_read_failed"
+                            );
+                            Vec::new()
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                (by_uid, by_rfc, candidates)
             }
             None => {
                 return Err(CoreError::Runtime {
@@ -547,6 +614,7 @@ async fn ingest_batch_with_blobs(
                 purge_outbox_dirs(ctx, outcome.reconciled_outbox_ids).await;
                 let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
             }
+            emit_new_mail_toasts(ctx, notify_candidates).await;
             Ok(outcome.rebound_pending_ops)
         }
         Err(err) => {
@@ -560,6 +628,50 @@ async fn ingest_batch_with_blobs(
             }
             Err(err)
         }
+    }
+}
+
+/// Resolves committed thread ids and emits exactly one toast per eligible inserted Inbox message.
+async fn emit_new_mail_toasts(ctx: &WorkerContext, candidates: Vec<(MessageId, String, String)>) {
+    if candidates.is_empty() {
+        return;
+    }
+    let message_ids: Vec<MessageId> = candidates
+        .iter()
+        .map(|(message_id, _, _)| message_id.clone())
+        .collect();
+    let threads = {
+        let guard = ctx.store.lock().await;
+        match guard.as_ref() {
+            Some(store) => {
+                store
+                    .thread_ids_for_messages(&ctx.account_id, &message_ids)
+                    .await
+            }
+            None => return,
+        }
+    };
+    let threads = match threads {
+        Ok(threads) => threads,
+        Err(err) => {
+            tracing::warn!(
+                target: "mail_core::sync",
+                account_id = %ctx.account_id,
+                error = %err,
+                "notification_thread_lookup_failed"
+            );
+            return;
+        }
+    };
+    for (message_id, sender_display_name, subject) in candidates {
+        let Some(thread_id) = threads.get(&message_id) else {
+            continue;
+        };
+        ctx.notifier.notify(&NewMailToast {
+            thread_id: thread_id.clone(),
+            sender_display_name,
+            subject,
+        });
     }
 }
 

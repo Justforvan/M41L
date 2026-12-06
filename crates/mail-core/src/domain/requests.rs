@@ -59,6 +59,9 @@ pub enum AccountPreferenceUpdate {
     SetSyncInterval {
         sync_interval: SyncInterval,
     },
+    SetNotificationsEnabled {
+        enabled: bool,
+    },
     SetFolderMapping {
         standard_folder: StandardFolder,
         remote_folder_name: Option<String>,

@@ -205,7 +205,7 @@ async fn boot_core(
     .expect("boot core")
 }
 
-async fn wait_status(
+pub(super) async fn wait_status(
     rx: &mut tokio::sync::broadcast::Receiver<RefreshSignal>,
     acct: &AccountId,
     pred: impl Fn(&crate::domain::SyncStatus) -> bool,

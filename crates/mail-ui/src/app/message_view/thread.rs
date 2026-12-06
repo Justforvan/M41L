@@ -31,23 +31,25 @@ impl AppState {
         &mut self,
         account_id: AccountId,
         thread_id: ThreadId,
+        folder: StandardFolder,
+        preserve_modal: bool,
     ) -> Task<Message> {
-        if self.shutting_down || self.modal.is_some() {
+        if self.shutting_down || (!preserve_modal && self.modal.is_some()) {
             return Task::none();
         }
         if self.surface == ActiveSurface::MessageView
-            && self.message_view.thread_id.as_ref() != Some(&thread_id)
             && let Some(task) = self.flush_quick_reply_before(
                 QuickReplyLeave::ThreadSwitch {
                     account_id: account_id.clone(),
                     thread_id: thread_id.clone(),
+                    folder,
+                    preserve_modal,
                 },
                 true,
             )
         {
             return task;
         }
-        let folder = self.mailbox.folder;
         self.mailbox.floating_menu = None;
         self.error_banner = None;
         self.surface = ActiveSurface::MessageView;

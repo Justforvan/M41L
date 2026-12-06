@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use iced::Task;
 use mail_core::domain::{
-    AccountId, AccountPreferenceUpdate, AccountSummary, SenderIdentityId, StandardFolder,
-    SyncInterval, validate_sender_identity_input,
+    AccountId, AccountPreferenceUpdate, AccountSummary, AppSettings, SenderIdentityId,
+    StandardFolder, SyncInterval, validate_sender_identity_input,
 };
 
 use super::sign_in::SignInForm;
@@ -147,6 +147,91 @@ impl AppState {
             }
             Err(err_msg) => {
                 self.error_banner = Some(err_msg);
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn handle_set_notifications_enabled(
+        &mut self,
+        account_id: AccountId,
+        enabled: bool,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        let update = AccountPreferenceUpdate::SetNotificationsEnabled { enabled };
+        let core = Arc::clone(&self.core);
+        let acct_for_task = account_id.clone();
+        Task::perform(
+            async move {
+                core.update_account_preferences(&acct_for_task, update)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::NotificationsEnabledUpdated(account_id, enabled, res),
+        )
+    }
+
+    pub(super) fn handle_notifications_enabled_updated(
+        &mut self,
+        _account_id: AccountId,
+        _enabled: bool,
+        result: Result<AccountSummary, String>,
+    ) -> Task<Message> {
+        if self.shutting_down {
+            return Task::none();
+        }
+        match result {
+            Ok(summary) => {
+                if let Some(slot) = self
+                    .snapshot
+                    .accounts
+                    .iter_mut()
+                    .find(|acct| acct.account_id == summary.account_id)
+                {
+                    *slot = summary;
+                }
+                self.reload_snapshot_task()
+            }
+            Err(err) => {
+                self.error_banner = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn handle_set_global_notifications_enabled(&mut self, enabled: bool) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        self.restored_focus = None;
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.set_global_notifications_enabled(enabled)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            Message::GlobalNotificationsEnabledUpdated,
+        )
+    }
+
+    pub(super) fn handle_global_notifications_enabled_updated(
+        &mut self,
+        result: Result<AppSettings, String>,
+    ) -> Task<Message> {
+        if self.shutting_down {
+            return Task::none();
+        }
+        match result {
+            Ok(settings) => {
+                self.snapshot.settings = settings;
+                self.reload_snapshot_task()
+            }
+            Err(err) => {
+                self.error_banner = Some(err);
                 Task::none()
             }
         }

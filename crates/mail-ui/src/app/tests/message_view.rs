@@ -706,7 +706,7 @@ fn seed_thread_message(
     .expect("insert body");
 }
 
-async fn open_thread_with_quick_reply(
+pub(super) async fn open_thread_with_quick_reply(
     state: &mut AppState,
     account_id: &AccountId,
     thread_id: &ThreadId,

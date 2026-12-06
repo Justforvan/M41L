@@ -18,6 +18,7 @@ use crate::credentials::CredentialStore;
 use crate::domain::{AccountId, AccountSummary, SyncConnectivity, SyncStatus};
 use crate::error::CoreError;
 use crate::net::ImapBackend;
+use crate::ports::NotifierSlot;
 use crate::service::{CoreEvent, RefreshSignal};
 use crate::storage_paths::AppPaths;
 use crate::store::SqliteStore;
@@ -85,6 +86,7 @@ pub struct SyncSupervisor {
     imap: Arc<dyn ImapBackend>,
     control_tx: mpsc::UnboundedSender<CoreEvent>,
     refresh_tx: broadcast::Sender<RefreshSignal>,
+    notifier: Arc<NotifierSlot>,
     timing: SyncTimingConfig,
     workers: Mutex<HashMap<AccountId, WorkerEntry>>,
 }
@@ -99,6 +101,7 @@ impl SyncSupervisor {
         imap: Arc<dyn ImapBackend>,
         control_tx: mpsc::UnboundedSender<CoreEvent>,
         refresh_tx: broadcast::Sender<RefreshSignal>,
+        notifier: Arc<NotifierSlot>,
         timing: SyncTimingConfig,
     ) -> Self {
         Self {
@@ -109,6 +112,7 @@ impl SyncSupervisor {
             imap,
             control_tx,
             refresh_tx,
+            notifier,
             timing,
             workers: Mutex::new(HashMap::new()),
         }
@@ -139,6 +143,7 @@ impl SyncSupervisor {
             imap: Arc::clone(&self.imap),
             control_tx: self.control_tx.clone(),
             refresh_tx: self.refresh_tx.clone(),
+            notifier: Arc::clone(&self.notifier),
             timing: self.timing,
             interrupt: Arc::clone(&interrupt),
             cancelled: Arc::clone(&cancelled),
@@ -270,6 +275,7 @@ struct WorkerContext {
     imap: Arc<dyn ImapBackend>,
     control_tx: mpsc::UnboundedSender<CoreEvent>,
     refresh_tx: broadcast::Sender<RefreshSignal>,
+    notifier: Arc<NotifierSlot>,
     timing: SyncTimingConfig,
     interrupt: Arc<Notify>,
     cancelled: Arc<AtomicBool>,

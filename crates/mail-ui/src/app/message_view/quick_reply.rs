@@ -33,6 +33,8 @@ pub enum QuickReplyLeave {
     ThreadSwitch {
         account_id: AccountId,
         thread_id: ThreadId,
+        folder: StandardFolder,
+        preserve_modal: bool,
     },
     Triage(ThreadTriageAction),
     MergeReload,
@@ -795,7 +797,9 @@ impl AppState {
             QuickReplyLeave::ThreadSwitch {
                 account_id,
                 thread_id,
-            } => self.handle_open_thread(account_id, thread_id),
+                folder,
+                preserve_modal,
+            } => self.handle_open_thread(account_id, thread_id, folder, preserve_modal),
             QuickReplyLeave::Triage(action) => self.handle_message_view_triage_requested(action),
             QuickReplyLeave::MergeReload => {
                 self.clear_quick_reply();

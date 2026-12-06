@@ -14,7 +14,11 @@ use mail_core::service::CoreHandle;
 use mail_core::storage_paths::AppPaths;
 
 use crate::app::AppState;
-use crate::platform::single_instance::{SingleInstanceError, SingleInstanceGuard};
+use crate::platform::{
+    ipc::{self, LaunchIntent},
+    notifications,
+    single_instance::{SingleInstanceError, SingleInstanceGuard},
+};
 use crate::theme::tokens;
 
 static BOOT_RUNTIME: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
@@ -91,6 +95,9 @@ impl iced::Executor for SharedTokioExecutor {
 }
 
 fn main() -> iced::Result {
+    // Parse the toast/second-instance deep link before touching logs, paths, or SQLite.
+    let launch_intent = ipc::launch_intent_from_args(std::env::args().skip(1));
+
     // Install ring as the sole rustls crypto provider before any TLS or async work.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -103,6 +110,8 @@ fn main() -> iced::Result {
     let _instance_guard = match SingleInstanceGuard::acquire() {
         Ok(guard) => guard,
         Err(SingleInstanceError::AlreadyRunning) => {
+            // The primary owns SQLite; forward one frame if it is reachable and exit silently.
+            let _ = ipc::forward_launch_intent(&launch_intent);
             return Ok(());
         }
         Err(err) => {
@@ -129,6 +138,9 @@ fn main() -> iced::Result {
         std::process::exit(1);
     }
 
+    // Register the toast identity before any notifier thread creates a toaster.
+    notifications::register_aumid();
+
     // Keep one shared Tokio runtime across core boot and the Iced event loop.
     let runtime = Arc::new(
         tokio::runtime::Runtime::new().expect("create single tokio runtime for m41-mail"),
@@ -151,6 +163,20 @@ fn main() -> iced::Result {
             std::process::exit(1);
         }
     };
+
+    // Primary owns the pipe listener; a secondary never reaches this point.
+    let _pipe_server = match ipc::spawn_server(Arc::clone(&core)) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!(target: "mail_ui::ipc", "pipe_server_start_failed={err}");
+            None
+        }
+    };
+    core.install_notifier(notifications::spawn_notifier());
+    match launch_intent {
+        LaunchIntent::Focus => core.emit_focus(),
+        LaunchIntent::OpenThread(thread_id) => core.emit_open_thread(thread_id),
+    }
 
     #[cfg(target_os = "windows")]
     let platform_specific = window::settings::PlatformSpecific {

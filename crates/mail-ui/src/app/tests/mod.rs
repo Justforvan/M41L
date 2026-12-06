@@ -7,6 +7,7 @@ mod message_view_attachments;
 mod message_view_html;
 mod modal;
 mod modal_trash;
+mod notifications;
 mod outbox;
 mod preferences;
 mod removal;
@@ -130,6 +131,24 @@ async fn drive_all_tasks(task_val: iced::Task<Message>) -> Vec<Message> {
         }
     }
     messages
+}
+
+async fn drive_task_actions(
+    task_val: iced::Task<Message>,
+) -> (Vec<Message>, Vec<iced_runtime::window::Action>) {
+    let Some(mut stream) = task::into_stream(task_val) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut messages = Vec::new();
+    let mut window_actions = Vec::new();
+    while let Some(action) = stream.next().await {
+        match action {
+            Action::Output(msg) => messages.push(msg),
+            Action::Window(window_action) => window_actions.push(window_action),
+            _ => {}
+        }
+    }
+    (messages, window_actions)
 }
 
 async fn drive_output(task_val: iced::Task<Message>) -> Message {

@@ -520,6 +520,73 @@ pub(super) fn default_identity_badge<'a>() -> Element<'a, Message> {
     .into()
 }
 
+/// 44x24 full-radius mute switch: `BORDER_CONTROL` off, `PRIMARY` on, `SURFACE_PURE` thumb.
+pub(super) fn toggle_switch<'a>(on: bool, on_press: Option<Message>) -> Element<'a, Message> {
+    let thumb = container(space())
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(tokens::SURFACE_PURE)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            ..container::Style::default()
+        });
+
+    let track = container(thumb)
+        .width(Length::Fixed(44.0))
+        .height(Length::Fixed(24.0))
+        .padding(3)
+        .align_x(if on {
+            Alignment::End
+        } else {
+            Alignment::Start
+        })
+        .align_y(Alignment::Center)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(if on {
+                tokens::PRIMARY
+            } else {
+                tokens::BORDER_CONTROL
+            })),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: tokens::RADIUS_FULL.into(),
+            },
+            ..container::Style::default()
+        });
+
+    button(track)
+        .width(Length::Fixed(44.0))
+        .height(Length::Fixed(24.0))
+        .padding(0)
+        .style(|_theme, status| toggle_button_style(status))
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn toggle_button_style(status: button::Status) -> button::Style {
+    let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: None,
+        text_color: tokens::INK_PRIMARY,
+        border: Border {
+            color: if active {
+                tokens::PRIMARY
+            } else {
+                Color::TRANSPARENT
+            },
+            width: if active { 2.0 } else { 0.0 },
+            radius: tokens::RADIUS_FULL.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub(super) fn hairline_rule<'a>() -> Element<'a, Message> {
     rule::horizontal(tokens::HAIRLINE_WIDTH)
         .style(|_theme| rule::Style {
