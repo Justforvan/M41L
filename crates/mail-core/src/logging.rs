@@ -1,5 +1,8 @@
 //! Size-rotating redacted logging, forced network-crate ceilings, and redacted panic hook.
 
+use std::error::Error;
+use std::fmt;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
@@ -7,8 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tracing::Level;
+use tracing::field::{Field, Visit};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::field::RecordFields;
+use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::Writer;
 
 use crate::error::CoreError;
 
@@ -33,6 +40,175 @@ pub const RESTRICTED_CRATE_TARGETS: [&str; 11] = [
     "keyring_core",
     "windows_native_keyring_store",
 ];
+
+/// Structured field names whose values are always replaced with `[REDACTED]`.
+///
+/// Keep this list in sync with the production-source audit in
+/// `mail-render/tests/release_audit.rs`.
+pub const SENSITIVE_FIELD_NAMES: [&str; 17] = [
+    "password",
+    "secret",
+    "token",
+    "credential",
+    "subject",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "address",
+    "email",
+    "body",
+    "text",
+    "query",
+    "filename",
+    "path",
+    "url",
+];
+
+/// Returns `true` when `name` is a denylisted structured field name.
+///
+/// Matching is case-insensitive and checks both the whole name and each
+/// `_`/`.`/`-` separated component, so `email_address`, `smtp_password`,
+/// `from_address`, and `remote_image_url` are all denied.
+pub fn is_sensitive_field(name: &str) -> bool {
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    if SENSITIVE_FIELD_NAMES
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+    {
+        return true;
+    }
+    name.split(['_', '.', '-']).any(|component| {
+        SENSITIVE_FIELD_NAMES
+            .iter()
+            .any(|sensitive| component.eq_ignore_ascii_case(sensitive))
+    })
+}
+
+/// `FormatFields` adapter that renders denylisted values as `[REDACTED]`.
+///
+/// Redaction happens in the formatting pipeline, so a call site that logs
+/// `subject = %value` at `RUST_LOG=trace` still cannot leak the value.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RedactingFields;
+
+impl<'writer> FormatFields<'writer> for RedactingFields {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'writer>, fields: R) -> fmt::Result {
+        let mut visitor = RedactingVisitor {
+            writer,
+            first_field: true,
+            result: Ok(()),
+        };
+        fields.record(&mut visitor);
+        visitor.result
+    }
+}
+
+struct RedactingVisitor<'a> {
+    writer: Writer<'a>,
+    first_field: bool,
+    result: fmt::Result,
+}
+
+impl RedactingVisitor<'_> {
+    fn write_field(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if self.result.is_err() {
+            return;
+        }
+
+        if self.first_field {
+            self.first_field = false;
+        } else {
+            self.result = write!(self.writer, " ");
+        }
+        if self.result.is_err() {
+            return;
+        }
+
+        let name = field.name();
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        if is_sensitive_field(name) {
+            self.result = write!(self.writer, "{name}=[REDACTED]");
+        } else if name == "message" {
+            self.result = write!(self.writer, "{:?}", EscapeDebug(value));
+        } else {
+            self.result = write!(self.writer, "{name}={:?}", EscapeDebug(value));
+        }
+    }
+}
+
+impl Visit for RedactingVisitor<'_> {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.write_field(field, &format_args!("{value}"));
+        } else {
+            self.write_field(field, &value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.write_field(field, value);
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn Error + 'static)) {
+        if self.result.is_err() {
+            return;
+        }
+
+        let name = field.name();
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        let mut sources = Vec::new();
+        let mut next = value.source();
+        while let Some(source) = next {
+            sources.push(source.to_string());
+            next = source.source();
+        }
+
+        if sources.is_empty() {
+            self.write_field(field, &format_args!("{value}"));
+        } else {
+            let rendered = sources
+                .iter()
+                .map(|source| format!("{source:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.write_field(
+                field,
+                &format_args!("{value} {name}.sources=[{rendered}]"),
+            );
+        }
+    }
+}
+
+/// Formats a value like `DefaultFields` while escaping terminal control sequences.
+struct EscapeDebug<'a>(&'a dyn fmt::Debug);
+
+impl fmt::Debug for EscapeDebug<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct EscapingWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+        impl fmt::Write for EscapingWriter<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                for character in text.chars() {
+                    match character {
+                        '\x1b' => self.0.write_str("\\x1b")?,
+                        '\x07' => self.0.write_str("\\x07")?,
+                        '\x08' => self.0.write_str("\\x08")?,
+                        '\x0c' => self.0.write_str("\\x0c")?,
+                        '\x7f' => self.0.write_str("\\x7f")?,
+                        '\u{80}'..='\u{9f}' => {
+                            write!(self.0, "\\u{{{:x}}}", character as u32)?;
+                        }
+                        other => self.0.write_char(other)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        write!(EscapingWriter(formatter), "{:?}", self.0)
+    }
+}
 
 #[derive(Debug)]
 struct RotatingState {
@@ -330,6 +506,7 @@ pub fn init_logging(logs_dir: &Path) -> Result<RotatingLogWriter, CoreError> {
         .with_ansi(false)
         .with_target(true)
         .with_writer(writer.clone())
+        .fmt_fields(RedactingFields)
         .try_init();
 
     install_redacted_panic_hook(writer.clone());
@@ -353,7 +530,8 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::{
-        RotatingLogWriter, build_env_filter, install_redacted_panic_hook,
+        RedactingFields, SENSITIVE_FIELD_NAMES, RotatingLogWriter, build_env_filter,
+        install_redacted_panic_hook, is_sensitive_field,
     };
 
     #[derive(Clone, Default)]
@@ -378,6 +556,202 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn redacting_fields_hides_every_sensitive_value_and_preserves_ids() {
+        const SENSITIVE_SENTINELS: [&str; 21] = [
+            "SENTINEL_PASSWORD_values",
+            "SENTINEL_SECRET_values",
+            "SENTINEL_TOKEN_values",
+            "SENTINEL_CREDENTIAL_values",
+            "SENTINEL_SUBJECT_values",
+            "SENTINEL_FROM_values",
+            "SENTINEL_TO_values",
+            "SENTINEL_CC_values",
+            "SENTINEL_BCC_values",
+            "SENTINEL_ADDRESS_values",
+            "SENTINEL_EMAIL_values",
+            "SENTINEL_BODY_values",
+            "SENTINEL_TEXT_values",
+            "SENTINEL_QUERY_values",
+            "SENTINEL_FILENAME_values",
+            "SENTINEL_PATH_values",
+            "SENTINEL_URL_values",
+            "SENTINEL_SMTP_PASSWORD_values",
+            "SENTINEL_EMAIL_ADDRESS_values",
+            "SENTINEL_FROM_ADDRESS_values",
+            "SENTINEL_REMOTE_IMAGE_URL_values",
+        ];
+
+        assert!(is_sensitive_field("password"));
+        assert!(is_sensitive_field("url"));
+        assert!(is_sensitive_field("SMTP_PASSWORD"));
+        assert!(is_sensitive_field("email_address"));
+        assert!(is_sensitive_field("from_address"));
+        assert!(is_sensitive_field("remote_image_url"));
+        assert!(is_sensitive_field("remote.image.url"));
+        assert!(is_sensitive_field("x-from-y"));
+        assert!(is_sensitive_field("r#from"));
+        assert!(!is_sensitive_field("account_id"));
+        assert!(!is_sensitive_field("message_id"));
+        assert!(!is_sensitive_field("fromage"));
+
+        let capture = CaptureWriter::default();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .fmt_fields(RedactingFields);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(
+                target: "mail_core::privacy",
+                password = SENSITIVE_SENTINELS[0],
+                secret = SENSITIVE_SENTINELS[1],
+                token = SENSITIVE_SENTINELS[2],
+                credential = SENSITIVE_SENTINELS[3],
+                subject = SENSITIVE_SENTINELS[4],
+                from = SENSITIVE_SENTINELS[5],
+                to = SENSITIVE_SENTINELS[6],
+                cc = SENSITIVE_SENTINELS[7],
+                bcc = SENSITIVE_SENTINELS[8],
+                address = SENSITIVE_SENTINELS[9],
+                email = SENSITIVE_SENTINELS[10],
+                body = SENSITIVE_SENTINELS[11],
+                text = SENSITIVE_SENTINELS[12],
+                query = SENSITIVE_SENTINELS[13],
+                filename = SENSITIVE_SENTINELS[14],
+                path = SENSITIVE_SENTINELS[15],
+                url = SENSITIVE_SENTINELS[16],
+                smtp_password = SENSITIVE_SENTINELS[17],
+                email_address = SENSITIVE_SENTINELS[18],
+                from_address = SENSITIVE_SENTINELS[19],
+                remote_image_url = SENSITIVE_SENTINELS[20],
+                account_id = "01937c00-0000-7000-8000-000000000001",
+                message_id = "01937c00-0001-7000-8000-000000000002",
+                host = "imap.example.test",
+                port = 993,
+                "privacy_probe"
+            );
+        });
+
+        let output = String::from_utf8(capture.0.lock().expect("lock").clone()).expect("utf8");
+        for name in SENSITIVE_FIELD_NAMES {
+            assert!(
+                output.contains(&format!("{name}=[REDACTED]")),
+                "missing redaction for {name}: {output}"
+            );
+        }
+        for name in [
+            "smtp_password",
+            "email_address",
+            "from_address",
+            "remote_image_url",
+        ] {
+            assert!(
+                output.contains(&format!("{name}=[REDACTED]")),
+                "missing compound redaction for {name}: {output}"
+            );
+        }
+        for sentinel in SENSITIVE_SENTINELS {
+            assert!(
+                !output.contains(sentinel),
+                "sensitive value {sentinel} leaked: {output}"
+            );
+        }
+        assert!(
+            output.contains("account_id=\"01937c00-0000-7000-8000-000000000001\""),
+            "allowed account id was altered: {output}"
+        );
+        assert!(
+            output.contains("message_id=\"01937c00-0001-7000-8000-000000000002\""),
+            "allowed message id was altered: {output}"
+        );
+        assert!(output.contains("host=\"imap.example.test\""), "host missing: {output}");
+        assert!(output.contains("port=993"), "port missing: {output}");
+    }
+
+    #[test]
+    fn redacting_fields_escapes_control_characters_in_messages() {
+        let capture = CaptureWriter::default();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .fmt_fields(RedactingFields);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "mail_core::privacy",
+                "control \u{1b}\u{07}\u{08}\u{0c}\u{7f}\u{9b} end"
+            );
+        });
+
+        let output = String::from_utf8(capture.0.lock().expect("lock").clone()).expect("utf8");
+        for escaped in ["\\x1b", "\\x07", "\\x08", "\\x0c", "\\x7f", "\\u{9b}"] {
+            assert!(
+                output.contains(escaped),
+                "missing escape {escaped}: {output}"
+            );
+        }
+        for raw in ['\u{1b}', '\u{07}', '\u{08}', '\u{0c}', '\u{7f}', '\u{9b}'] {
+            assert!(!output.contains(raw), "raw control character leaked: {output}");
+        }
+    }
+
+    #[test]
+    fn redacting_fields_records_error_source_chain() {
+        #[derive(Debug)]
+        struct ChainError {
+            message: &'static str,
+            source: Option<Box<ChainError>>,
+        }
+
+        impl std::fmt::Display for ChainError {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(self.message)
+            }
+        }
+
+        impl std::error::Error for ChainError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source
+                    .as_deref()
+                    .map(|error| error as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let error = ChainError {
+            message: "outer_failure",
+            source: Some(Box::new(ChainError {
+                message: "root_cause",
+                source: None,
+            })),
+        };
+
+        let capture = CaptureWriter::default();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .fmt_fields(RedactingFields);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(
+                target: "mail_core::privacy",
+                error = &error as &(dyn std::error::Error + 'static),
+                "error_probe"
+            );
+        });
+
+        let output = String::from_utf8(capture.0.lock().expect("lock").clone()).expect("utf8");
+        assert!(output.contains("error_probe"), "message missing: {output}");
+        assert!(output.contains("outer_failure"), "outer error missing: {output}");
+        assert!(
+            output.contains("error.sources=[\"root_cause\"]"),
+            "error source chain missing: {output}"
+        );
     }
 
     #[test]

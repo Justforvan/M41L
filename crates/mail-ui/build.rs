@@ -10,6 +10,8 @@ fn main() {
         res.set("InternalName", "m41-mail.exe");
         res.set("OriginalFilename", "m41-mail.exe");
         res.set("LegalCopyright", "GPL-3.0-only");
+        res.set("FileVersion", env!("CARGO_PKG_VERSION"));
+        res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         res.compile()
             .expect("failed to compile Windows icon and version resources");
     }

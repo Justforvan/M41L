@@ -24,23 +24,45 @@ Apple requires an App-Specific Password and your primary `@icloud.com` Apple ID 
 
 Prerequisites:
 - Rust toolchain (`1.89+`, `x86_64-pc-windows-msvc`) with Visual Studio C++ Build Tools
-- `cargo-deny` (optional, for license and advisory auditing)
+- `cargo-deny` for the license/advisory/source gate
 
-Build and verify:
+Build and test:
 
 ```powershell
-cargo build
 cargo test
-cargo deny check
+cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-Release binary (static MSVC CRT, fat LTO, stripped):
+`cargo deny check` is a required CI gate and should pass before a release; it audits advisories, licenses, duplicate/wildcard bans, and crate sources against `deny.toml`.
+
+The standalone executable is written to `target\x86_64-pc-windows-msvc\release\m41-mail.exe`. The release profile uses fat LTO, one codegen unit, symbols stripped, and the static MSVC CRT, so the unsigned binary runs without a VC++ Redistributable or any WebView2 runtime dependency.
+
+## Release Packaging & Checksums
+
+[`scripts/package-release.ps1`](scripts/package-release.ps1) builds the static-CRT MSVC release, refuses to package if any private `_bmad*`, `.agent*`, `.agents*`, or `.claude*` path is tracked, and assembles `dist/` with:
+
+- `m41-mail.exe`
+- `LICENSE`
+- `THIRD_PARTY_NOTICES.md`
+- `LICENSES/OFL-1.1.txt`
+- `m41l-windows-x64.zip`, a recursive archive of the files above
+- `SHA256SUMS.txt`, produced by `Get-FileHash -Algorithm SHA256` over every file in `dist/`, including the archive
+
+Run it from the repository root:
 
 ```powershell
-cargo build --release
+powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 ```
 
-The standalone executable is written to `target\release\m41-mail.exe`.
+`dist/` and its `SHA256SUMS.txt` are generated build outputs and are never committed. Tag releases attach `m41l-windows-x64.zip` together with `SHA256SUMS.txt`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`; the full license tree, including `LICENSES/OFL-1.1.txt`, is inside the archive.
+
+## Continuous Integration
+
+Every push and pull request runs the release gate in `.github/workflows/ci.yml`:
+
+- Linux: `cargo test -p mail-render` plus the host release audit (release profile, static CRT, version metadata, notices/OFL, README, private-file boundary, and production tracing-field rules).
+- Windows: `cargo test --workspace`, `cargo deny check`, the `x86_64-pc-windows-msvc` release build, and `scripts/package-release.ps1`.
+- Tag pushes (`v*`) upload the packaged `dist/` artifact and attach it to the GitHub release.
 
 ## Verifying Releases & Windows SmartScreen
 
@@ -52,7 +74,17 @@ Verify the SHA-256 digest before running `m41-mail.exe`:
 Get-FileHash .\m41-mail.exe -Algorithm SHA256
 ```
 
-Compare the output hash against the corresponding entry in `SHA256SUMS.txt`. Because the standalone binary does not carry a commercial Authenticode signature, Windows Defender SmartScreen may display an "Unknown publisher" prompt on first launch; verify the checksum above and choose **More info -> Run anyway** only if the hash matches.
+Compare the output hash against the corresponding entry in `SHA256SUMS.txt`. Because the standalone binary does not carry a commercial Authenticode signature, Windows Defender SmartScreen may display an "Unknown publisher" prompt on first launch; verify the checksum above and choose **More info -> Run anyway** only if the hash matches. The binary ships no telemetry and writes redacted rotating logs (`5 MB x 3`) that never include credentials, subjects, addresses, bodies, queries, filenames, or remote-image URLs, even at `RUST_LOG=trace`.
+
+## Performance
+
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) documents the Windows 11 baseline methodology, the exact commands, and the results table. `scripts/benchmark-windows.ps1` records stripped `.exe` size, cold-start-to-window time, idle/active working set, and the ignored 10,000-message FTS5 search and virtualized-page benchmark:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\benchmark-windows.ps1
+```
+
+The baseline is not yet measured on Windows 11; the document intentionally leaves M41L numbers pending until the script runs on real hardware.
 
 ## License
 
