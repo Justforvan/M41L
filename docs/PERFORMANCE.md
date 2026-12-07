@@ -55,19 +55,19 @@ The normal `cargo test` suite does not run `perf_baseline`; the test is
 
 ## Results
 
-Measured on Windows 11 (2026-12-08, commit `710dd14`, release archive `m41l-windows-x64.zip` = 12.06 MB):
+Measured on Windows 11 (2026-12-08, commit `710dd14`, interactive desktop session, release archive `m41l-windows-x64.zip` = 12.06 MB):
 
 | Metric | M41L | Reference |
 |---|---:|---:|
 | Stripped `m41-mail.exe` size | 30.56 MB | - |
-| Cold start to first window | 561 ms | - |
-| Idle working set | 251 MB | Thunderbird ~400 MB idle |
-| Active working set (5 x Page Down) | n/a (SendKeys Access Denied under UIPI) | Electron clients ~300-800 MB |
-| FTS5 search, 10,000 messages, 50 matches | 715.26 ms | - |
-| Virtualized page, 10,000 messages, 30 rows | 26.16 ms | - |
+| Cold start to first window | 1110 ms | - |
+| Idle working set | 234.56 MB | Thunderbird ~400 MB idle |
+| Active working set (5 x Page Down) | 236.8 MB | Electron clients ~300-800 MB |
+| FTS5 search, 10,000 messages, 50 matches | 709.33 ms | - |
+| Virtualized page, 10,000 messages, 30 rows | 25.92 ms | - |
 
-**Status:** measured on Windows 11 hardware via `scripts/benchmark-windows.ps1`
-(10,000 messages seeded in 178 ms). Active working set reported `n/a` because
-`SendKeys.SendWait` returned `Access is denied` under the non-elevated
-automated session; run `scripts/benchmark-windows.ps1` interactively from a
-standard desktop terminal to capture the active scroll working-set row as well.
+**Status:** complete empirical Windows 11 baseline measured via an interactive
+`scripts/benchmark-windows.ps1` run on real hardware. Active scrolling across
+five `Page Down` presses added 2.24 MB over idle (`234.56 MB -> 236.8 MB`),
+and both idle and active memory remain below the Thunderbird and Electron
+reference bands.
