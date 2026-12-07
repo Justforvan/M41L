@@ -637,6 +637,16 @@ impl AppState {
                 eye: Message::OnboardingTogglePasswordVisibility,
             },
         );
+        let password_field: Element<'_, Message> = match session.password_description() {
+            Some(description) => tooltip(
+                password_field,
+                body_text(description),
+                tooltip::Position::Top,
+            )
+            .style(|_theme| icon_tooltip_style())
+            .into(),
+            None => password_field,
+        };
 
         let mut stack = column![kicker, email_field]
             .spacing(tokens::SPACE_4)

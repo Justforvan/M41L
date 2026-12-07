@@ -611,6 +611,8 @@ async fn onboarding_primary_password_optional_when_both_overrides() {
     assert!(!session(&state).primary_required());
     to_email(&mut state);
     fill_email(&mut state, "alice@custom.example", "");
+    // The Custom password field renders with its fallback/optional description attached.
+    let _ = state.view();
 
     let _ = press(&mut state);
     assert_eq!(session(&state).step, Step::Connection);
