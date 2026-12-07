@@ -24,6 +24,11 @@ use super::{ActiveSurface, AppState, Message};
 
 impl AppState {
     pub(super) fn apply_account_removed(&mut self, account_id: &AccountId) {
+        let removed_was_present = self
+            .snapshot
+            .accounts
+            .iter()
+            .any(|acct| &acct.account_id == account_id);
         self.snapshot
             .accounts
             .retain(|acct| &acct.account_id != account_id);
@@ -114,6 +119,11 @@ impl AppState {
         }
 
         if self.snapshot.accounts.is_empty() {
+            // A stale or duplicate removal for an absent Account must not rebuild a live
+            // first-run session and drop what the user already typed.
+            if !removed_was_present {
+                return;
+            }
             self.message_view.clear();
             self.mailbox.reset_for_empty_accounts();
             self.modal = None;

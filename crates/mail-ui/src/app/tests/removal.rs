@@ -185,7 +185,12 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
     assert!(creds.is_empty());
     drop(state.view());
 
-    // A repeated AccountRemoved keeps the same clean Welcome session.
+    // A repeated AccountRemoved for an absent Account must not rebuild the live session.
+    if let Some(session) = state.onboarding.as_mut() {
+        session.step = Step::Email;
+        session.email = String::from("first-run@example.com");
+        session.password = SecretString::new("first-run-pass");
+    }
     let attempt_before = state
         .onboarding
         .as_ref()
@@ -194,19 +199,15 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
         acct_b.account_id.clone(),
     )));
     assert_eq!(state.surface, ActiveSurface::Onboarding);
-    assert!(
-        state
-            .onboarding
-            .as_ref()
-            .is_some_and(|session| session.step == Step::Welcome)
-    );
+    let preserved = state.onboarding.as_ref().expect("live first-run session");
     assert_eq!(
-        state
-            .onboarding
-            .as_ref()
-            .map(|session| session.connection_attempt_id),
-        attempt_before
+        preserved.step,
+        Step::Email,
+        "a duplicate removal for an absent id leaves a progressed session alone"
     );
+    assert_eq!(preserved.email, "first-run@example.com");
+    assert_eq!(preserved.password.expose_secret(), "first-run-pass");
+    assert_eq!(preserved.connection_attempt_id, attempt_before.unwrap());
 
     // CoreEvent::AccountRemoved during SignInMode::Edit (2 -> 1) resets SignInForm and returns to Preferences.
     let acct_x = dummy_account();

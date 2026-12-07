@@ -283,7 +283,7 @@ impl AppState {
             return self.view_draft_stream_area(icon_btn_size, is_syncing);
         }
 
-        if self.mailbox_stream_skeleton_active() {
+        if self.mailbox_skeleton_label().is_some() {
             // AC-36: the syncing skeleton carries role=status and zero visible loading text.
             return column![]
                 .spacing(tokens::SPACE_4)

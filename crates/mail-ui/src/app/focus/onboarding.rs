@@ -103,6 +103,11 @@ impl AppState {
                     onboarding(OnboardingFocus::ShowTiles),
                     Message::OnboardingShowProviderTiles,
                 ));
+                // The toggle is painted in the header row above the hosts.
+                stops.push(stop(
+                    onboarding(OnboardingFocus::AdvancedToggle),
+                    Message::OnboardingToggleAdvanced,
+                ));
                 stops.push(text(
                     onboarding(OnboardingFocus::ImapHost),
                     ONBOARDING_IMAP_HOST_ID,
@@ -110,10 +115,6 @@ impl AppState {
                 stops.push(text(
                     onboarding(OnboardingFocus::SmtpHost),
                     ONBOARDING_SMTP_HOST_ID,
-                ));
-                stops.push(stop(
-                    onboarding(OnboardingFocus::AdvancedToggle),
-                    Message::OnboardingToggleAdvanced,
                 ));
                 if session.custom.advanced_open {
                     stops.push(text(

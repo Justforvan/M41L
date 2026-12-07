@@ -44,6 +44,7 @@ impl AppState {
         {
             return Task::none();
         }
+        self.mailbox.heading_focused = false;
         if self.mailbox.folder == StandardFolder::Drafts {
             if self.mailbox.draft_page.rows.is_empty() {
                 return Task::none();
@@ -116,6 +117,7 @@ impl AppState {
         if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
             return Task::none();
         }
+        self.mailbox.heading_focused = false;
         if self.mailbox.folder == StandardFolder::Drafts {
             if self.mailbox.focused_draft_row.is_some() {
                 self.restored_focus = None;

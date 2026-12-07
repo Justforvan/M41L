@@ -316,7 +316,9 @@ impl AppState {
     }
 
     /// Accessible status label for the syncing skeleton; it is never painted as text.
-    #[cfg(test)]
+    ///
+    /// Iced 0.14 has no widget accessibility tree, so this accessor is the shipped
+    /// widget-contract value the skeleton branch branches on and the tests assert.
     pub(crate) fn mailbox_skeleton_label(&self) -> Option<&'static str> {
         self.mailbox_stream_skeleton_active().then_some("Loading")
     }

@@ -870,6 +870,33 @@ async fn onboarding_mismatch_chip_preserves_values() {
     shutdown(root, core).await;
 }
 
+#[tokio::test]
+async fn onboarding_mismatch_chip_appears_on_focus_loss() {
+    let (root, _imap, _smtp, core, mut state, _creds) = first_run("onb-mismatch-blur").await;
+    to_provider(&mut state);
+    to_email(&mut state);
+    apply(
+        &mut state,
+        Message::OnboardingEmailChanged(String::from("alice@gmail.com")),
+    );
+    assert!(session(&state).mismatch_hint().is_none());
+
+    // Tab away from Email: the blur marks the field touched and reveals the chip.
+    state.surface_focus = Some(SurfaceFocus::Onboarding(OnboardingFocus::Email));
+    apply(&mut state, Message::SurfaceFocusMove(1));
+    assert_eq!(session(&state).mismatch_hint(), Some(ProviderKind::Gmail));
+
+    // A mouse click-out clears focus and reveals it too.
+    if let Some(session) = state.onboarding.as_mut() {
+        session.email_touched = false;
+    }
+    assert!(session(&state).mismatch_hint().is_none());
+    state.surface_focus = Some(SurfaceFocus::Onboarding(OnboardingFocus::Email));
+    apply(&mut state, Message::SurfaceClearFocus);
+    assert_eq!(session(&state).mismatch_hint(), Some(ProviderKind::Gmail));
+    shutdown(root, core).await;
+}
+
 // ---------------------------------------------------------------------------
 // Connection: probes, retry, stale results, saving
 // ---------------------------------------------------------------------------
@@ -919,6 +946,60 @@ async fn onboarding_tests_settle_independently() {
     assert_eq!(
         current.row_group_label(SetupProtocol::Imap),
         "IMAP connection, failed, Password"
+    );
+    let _ = state.view();
+    shutdown(root, core).await;
+}
+
+#[tokio::test]
+async fn onboarding_smtp_only_auth_reclassifies_when_imap_verifies() {
+    let (root, _imap, _smtp, core, mut state, _creds) = first_run("onb-smtp-only").await;
+    to_provider(&mut state);
+    to_email(&mut state);
+    fill_email(&mut state, "alice@icloud.com", "secret-pass");
+    let launched = press(&mut state);
+    assert!(launched.units() > 0);
+    let attempt = session(&state).connection_attempt_id;
+
+    // SMTP settles first while IMAP is still Checking; it cannot know IMAP will pass.
+    apply(
+        &mut state,
+        Message::OnboardingProtocolTested(
+            attempt,
+            SetupProtocol::Smtp,
+            Err(auth_error("smtp.mail.me.com")),
+        ),
+    );
+    assert_eq!(
+        session(&state).smtp,
+        ProtocolState::Failed(SetupCause::Password)
+    );
+    assert_eq!(
+        session(&state)
+            .failures
+            .for_protocol(SetupProtocol::Smtp)
+            .map(|failure| failure.message.clone()),
+        Some(FailureMessage::ICloudAuth)
+    );
+
+    // IMAP then verifies: the settled SMTP row switches to the SMTP-only sentence.
+    apply(
+        &mut state,
+        Message::OnboardingProtocolTested(attempt, SetupProtocol::Imap, Ok(())),
+    );
+    let current = session(&state);
+    assert_eq!(current.imap, ProtocolState::Verified);
+    assert_eq!(current.phase, ConnectionPhase::Failed);
+    assert_eq!(
+        current
+            .failures
+            .for_protocol(SetupProtocol::Smtp)
+            .map(|failure| failure.message.clone()),
+        Some(FailureMessage::SmtpOnlyAuth)
+    );
+    assert_eq!(
+        copy::failure_sentence(&FailureMessage::SmtpOnlyAuth),
+        "IMAP worked, but SMTP rejected the password."
     );
     let _ = state.view();
     shutdown(root, core).await;
@@ -1937,6 +2018,43 @@ async fn onboarding_progress_accessibility() {
 }
 
 #[tokio::test]
+async fn onboarding_protocol_eye_names_follow_visibility() {
+    let (root, _imap, _smtp, core, mut state, _creds) = first_run("onb-eye-names").await;
+    to_provider(&mut state);
+    apply(
+        &mut state,
+        Message::OnboardingProviderSelected(ProviderKind::Custom),
+    );
+    custom_hosts(&mut state, "imap.example.com", "smtp.example.com");
+    to_email(&mut state);
+    assert_eq!(
+        session(&state).protocol_eye_name(SetupProtocol::Imap),
+        copy::SHOW_IMAP_PASSWORD
+    );
+    assert_eq!(
+        session(&state).protocol_eye_name(SetupProtocol::Smtp),
+        copy::SHOW_SMTP_PASSWORD
+    );
+    apply(
+        &mut state,
+        Message::OnboardingToggleProtocolPasswordVisibility(SetupProtocol::Imap),
+    );
+    assert_eq!(
+        session(&state).protocol_eye_name(SetupProtocol::Imap),
+        copy::HIDE_IMAP_PASSWORD
+    );
+    apply(
+        &mut state,
+        Message::OnboardingToggleProtocolPasswordVisibility(SetupProtocol::Smtp),
+    );
+    assert_eq!(
+        session(&state).protocol_eye_name(SetupProtocol::Smtp),
+        copy::HIDE_SMTP_PASSWORD
+    );
+    shutdown(root, core).await;
+}
+
+#[tokio::test]
 async fn onboarding_label_in_name_and_live_status() {
     use crate::app::onboarding::copy;
     let (root, _imap, _smtp, core, mut state, _creds) = first_run("onb-a11y-label").await;
@@ -1955,6 +2073,20 @@ async fn onboarding_label_in_name_and_live_status() {
     assert!(copy::SMTP_PASSWORD.contains("Password"));
     assert_eq!(copy::SHOW_IMAP_PASSWORD, "Show IMAP password");
     assert_eq!(copy::HIDE_SMTP_PASSWORD, "Hide SMTP password");
+
+    // The view renders these same names; a swap cannot pass this test while shipping.
+    let names = crate::app::onboarding::control_names();
+    assert_eq!(names.back, copy::BACK);
+    assert_eq!(names.provider_help, copy::WHICH_PROVIDER);
+    assert_eq!(names.back_to_providers, copy::BACK_TO_PROVIDERS);
+    assert_eq!(names.advanced, copy::ADVANCED_TOGGLE_NAME);
+    assert_eq!(names.save_help, copy::SAVE_HELP);
+    assert_eq!(names.close, copy::CLOSE);
+    assert_eq!(session(&state).primary_eye_name(), copy::SHOW_PASSWORD);
+    apply(&mut state, Message::OnboardingTogglePasswordVisibility);
+    assert_eq!(session(&state).primary_eye_name(), copy::HIDE_PASSWORD);
+    assert_eq!(session(&state).imap_host_placeholder(), copy::IMAP);
+    assert_eq!(session(&state).smtp_host_placeholder(), copy::SMTP);
 
     // Both verified rows carry the save description on the primary.
     fill_email(&mut state, "alice@icloud.com", "secret-pass");
@@ -2093,9 +2225,9 @@ async fn onboarding_custom_advanced_tab_order() {
             OnboardingFocus::Back,
             OnboardingFocus::ProviderHelp,
             OnboardingFocus::ShowTiles,
+            OnboardingFocus::AdvancedToggle,
             OnboardingFocus::ImapHost,
             OnboardingFocus::SmtpHost,
-            OnboardingFocus::AdvancedToggle,
             OnboardingFocus::ImapPort,
             OnboardingFocus::SmtpPort,
             OnboardingFocus::ImapTls(TlsMode::ImplicitTls),
@@ -2111,6 +2243,145 @@ async fn onboarding_custom_advanced_tab_order() {
             OnboardingFocus::Primary,
         ]
     );
+    shutdown(root, core).await;
+}
+
+#[tokio::test]
+async fn onboarding_stop_activation_messages_are_driven() {
+    fn activate(state: &mut AppState, target: OnboardingFocus) {
+        state.surface_focus = Some(SurfaceFocus::Onboarding(target));
+        let _ = state.update(Message::SurfaceActivateFocus);
+    }
+
+    let (root, _imap, _smtp, core, mut state, _creds) = first_run("onb-activate").await;
+
+    // Welcome primary, then Back from Provider.
+    activate(&mut state, OnboardingFocus::Primary);
+    assert_eq!(session(&state).step, Step::Provider);
+    activate(&mut state, OnboardingFocus::Back);
+    assert_eq!(session(&state).step, Step::Welcome);
+    let _ = press(&mut state);
+
+    // Provider help opens and closes, returning focus to its trigger.
+    activate(&mut state, OnboardingFocus::ProviderHelp);
+    assert_eq!(
+        session(&state).help.as_ref().map(|help| help.mode.clone()),
+        Some(HelpMode::Provider)
+    );
+    activate(&mut state, OnboardingFocus::HelpClose);
+    assert!(session(&state).help.is_none());
+    assert_eq!(focus(&state), Some(OnboardingFocus::ProviderHelp));
+
+    // Tile selection, the Custom server sub-state, and the Advanced disclosure.
+    activate(
+        &mut state,
+        OnboardingFocus::ProviderTile(ProviderKind::Custom),
+    );
+    assert_eq!(session(&state).provider, ProviderKind::Custom);
+    let _ = press(&mut state);
+    assert_eq!(session(&state).provider_view, ProviderView::CustomServers);
+    activate(&mut state, OnboardingFocus::AdvancedToggle);
+    assert!(session(&state).custom.advanced_open);
+    activate(&mut state, OnboardingFocus::ShowTiles);
+    assert_eq!(session(&state).provider_view, ProviderView::Tiles);
+    custom_hosts(&mut state, "imap.example.com", "smtp.example.com");
+    let _ = press(&mut state);
+    assert_eq!(session(&state).step, Step::Email);
+
+    // The step-3 eye toggles visibility and returns focus to the password field.
+    activate(&mut state, OnboardingFocus::PasswordEye);
+    assert!(session(&state).password_visible);
+    assert_eq!(focus(&state), Some(OnboardingFocus::Password));
+
+    // Password help opens; Copy flips to Copied; Done closes and restores focus.
+    fill_email(&mut state, "alice@example.com", "secret-pass");
+    activate(&mut state, OnboardingFocus::PasswordHelp);
+    assert_eq!(
+        session(&state).help.as_ref().map(|help| help.mode.clone()),
+        Some(HelpMode::Password(ProviderKind::Custom))
+    );
+    activate(&mut state, OnboardingFocus::HelpCopy);
+    assert_eq!(session(&state).copy_state, CopyState::Copied);
+    activate(&mut state, OnboardingFocus::HelpDone);
+    assert!(session(&state).help.is_none());
+    assert_eq!(focus(&state), Some(OnboardingFocus::PasswordHelp));
+
+    // Continue launches both probes; a failed IMAP row exposes its help and Edit details.
+    let launched = press(&mut state);
+    assert!(launched.units() > 0);
+    let attempt = session(&state).connection_attempt_id;
+    apply(
+        &mut state,
+        Message::OnboardingProtocolTested(
+            attempt,
+            SetupProtocol::Imap,
+            Err(auth_error("imap.example.com")),
+        ),
+    );
+    apply(
+        &mut state,
+        Message::OnboardingProtocolTested(attempt, SetupProtocol::Smtp, Ok(())),
+    );
+    activate(&mut state, OnboardingFocus::RowHelp(SetupProtocol::Imap));
+    assert_eq!(
+        session(&state).help.as_ref().map(|help| help.mode.clone()),
+        Some(HelpMode::Password(ProviderKind::Custom))
+    );
+    activate(&mut state, OnboardingFocus::HelpClose);
+    activate(&mut state, OnboardingFocus::EditDetails);
+    assert_eq!(session(&state).step, Step::Email);
+    assert_eq!(focus(&state), Some(OnboardingFocus::Password));
+
+    // A save failure exposes Save help.
+    let _ = press(&mut state);
+    let attempt = session(&state).connection_attempt_id;
+    apply(
+        &mut state,
+        Message::OnboardingProtocolTested(attempt, SetupProtocol::Imap, Ok(())),
+    );
+    apply(
+        &mut state,
+        Message::OnboardingProtocolTested(attempt, SetupProtocol::Smtp, Ok(())),
+    );
+    let _ = press(&mut state);
+    let save_attempt = session(&state).save_attempt_id;
+    apply(
+        &mut state,
+        Message::OnboardingSaveCompleted(
+            save_attempt,
+            Err(CoreError::Credentials {
+                op: "cred_set",
+                reason: "injected_write_failure",
+            }),
+        ),
+    );
+    assert_eq!(session(&state).phase, ConnectionPhase::SaveFailed);
+    activate(&mut state, OnboardingFocus::SaveHelp);
+    assert!(matches!(
+        session(&state).help.as_ref().map(|help| help.mode.clone()),
+        Some(HelpMode::Save(_))
+    ));
+    activate(&mut state, OnboardingFocus::HelpClose);
+
+    // The Gmail password help link opens the allowlisted URL through the capture.
+    apply(&mut state, Message::OnboardingBack);
+    apply(&mut state, Message::OnboardingBack);
+    // Back from Email restores the Custom server sub-state; the grid icon returns to tiles.
+    activate(&mut state, OnboardingFocus::ShowTiles);
+    activate(
+        &mut state,
+        OnboardingFocus::ProviderTile(ProviderKind::Gmail),
+    );
+    let _ = press(&mut state);
+    assert_eq!(session(&state).step, Step::Email);
+    fill_email(&mut state, "alice@gmail.com", "secret-pass");
+    activate(&mut state, OnboardingFocus::PasswordHelp);
+    activate(&mut state, OnboardingFocus::HelpLink);
+    assert_eq!(
+        state.opened_external_urls,
+        vec![String::from("https://myaccount.google.com/apppasswords")]
+    );
+    activate(&mut state, OnboardingFocus::HelpDone);
     shutdown(root, core).await;
 }
 
@@ -2287,6 +2558,15 @@ async fn onboarding_done_screen_and_landing_scope() {
         state.surface_focus,
         Some(SurfaceFocus::Mailbox(MailboxFocus::Folder)),
         "landing focuses the Inbox heading trigger"
+    );
+    // The ring clears when focus leaves the heading, including arrow-key row navigation.
+    apply(&mut state, Message::SurfaceFocusMove(1));
+    assert!(!state.mailbox.heading_focused);
+    state.mailbox.heading_focused = true;
+    apply(&mut state, Message::MailboxFocusRowMove(1));
+    assert!(
+        !state.mailbox.heading_focused,
+        "row navigation drops the heading focus ring"
     );
     let _ = state.view();
     shutdown(root, core).await;

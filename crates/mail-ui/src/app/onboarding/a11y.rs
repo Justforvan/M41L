@@ -29,6 +29,31 @@ pub struct ProgressModel {
     pub focusable: bool,
 }
 
+/// Accessible names for onboarding's icon-only controls.
+///
+/// The view renders these names and the label-in-name test asserts the same model, so a
+/// control cannot keep a passing test while shipping a different name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlNames {
+    pub back: &'static str,
+    pub provider_help: &'static str,
+    pub back_to_providers: &'static str,
+    pub advanced: &'static str,
+    pub save_help: &'static str,
+    pub close: &'static str,
+}
+
+pub fn control_names() -> ControlNames {
+    ControlNames {
+        back: copy::BACK,
+        provider_help: copy::WHICH_PROVIDER,
+        back_to_providers: copy::BACK_TO_PROVIDERS,
+        advanced: copy::ADVANCED_TOGGLE_NAME,
+        save_help: copy::SAVE_HELP,
+        close: copy::CLOSE,
+    }
+}
+
 impl OnboardingSession {
     /// Progress semantics: group `Setup progress`, min 1, max 5 or 4, one segment per step.
     pub fn progress(&self) -> ProgressModel {
@@ -145,6 +170,45 @@ impl OnboardingSession {
         copy::email_example(self.provider)
     }
 
+    /// Visible Custom host placeholders. The view and the copy budget share this source.
+    pub fn imap_host_placeholder(&self) -> &'static str {
+        copy::IMAP
+    }
+
+    /// Visible Custom host placeholders. The view and the copy budget share this source.
+    pub fn smtp_host_placeholder(&self) -> &'static str {
+        copy::SMTP
+    }
+
+    /// Step-3 password eye name for its current visibility.
+    pub fn primary_eye_name(&self) -> &'static str {
+        if self.password_visible {
+            copy::HIDE_PASSWORD
+        } else {
+            copy::SHOW_PASSWORD
+        }
+    }
+
+    /// Advanced protocol eye name for its current visibility.
+    pub fn protocol_eye_name(&self, protocol: SetupProtocol) -> &'static str {
+        match protocol {
+            SetupProtocol::Imap => {
+                if self.custom.imap_password_visible {
+                    copy::HIDE_IMAP_PASSWORD
+                } else {
+                    copy::SHOW_IMAP_PASSWORD
+                }
+            }
+            SetupProtocol::Smtp => {
+                if self.custom.smtp_password_visible {
+                    copy::HIDE_SMTP_PASSWORD
+                } else {
+                    copy::SHOW_SMTP_PASSWORD
+                }
+            }
+        }
+    }
+
     /// Description for the step-3 password field.
     pub fn password_description(&self) -> Option<String> {
         if self.provider != mail_core::domain::ProviderKind::Custom {
@@ -185,6 +249,8 @@ impl OnboardingSession {
                     ProviderView::CustomServers => {
                         strings.push(copy::IMAP.to_owned());
                         strings.push(copy::SMTP.to_owned());
+                        strings.push(self.imap_host_placeholder().to_owned());
+                        strings.push(self.smtp_host_placeholder().to_owned());
                         strings.push(self.custom.imap_port.clone());
                         strings.push(self.custom.smtp_port.clone());
                         if self.custom.advanced_open {

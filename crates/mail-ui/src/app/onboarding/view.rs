@@ -8,6 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding}
 use mail_core::domain::TlsMode;
 use mail_core::service::SetupProtocol;
 
+use super::a11y::control_names;
 use super::copy;
 use super::failure::{SetupCause, SetupField};
 use super::session::{
@@ -133,7 +134,7 @@ impl AppState {
                 icons::IconKind::Back,
                 icons::ICON_SIZE,
                 tokens::icon_button_size(self.window_width),
-                copy::BACK,
+                control_names().back,
                 IconButtonStyle::Normal {
                     active: false,
                     focused: self.onboarding_focused(&OnboardingFocus::Back),
@@ -243,7 +244,7 @@ impl AppState {
                 icons::IconKind::Help,
                 icons::ICON_SIZE,
                 tokens::icon_button_size(self.window_width),
-                copy::WHICH_PROVIDER,
+                control_names().provider_help,
                 IconButtonStyle::Normal {
                     active: false,
                     focused: self.onboarding_focused(&OnboardingFocus::ProviderHelp),
@@ -322,7 +323,7 @@ impl AppState {
             icons::IconKind::Grid,
             icons::ICON_SIZE,
             tokens::icon_button_size(self.window_width),
-            copy::BACK_TO_PROVIDERS,
+            control_names().back_to_providers,
             IconButtonStyle::Normal {
                 active: false,
                 focused: self.onboarding_focused(&OnboardingFocus::ShowTiles),
@@ -332,27 +333,35 @@ impl AppState {
         );
 
         let hosts = row![
-            self.icon_field(
-                icons::IconKind::Server,
+            described(
+                self.icon_field(
+                    icons::IconKind::Server,
+                    session.imap_host_placeholder(),
+                    &session.custom.imap_host,
+                    false,
+                    ONBOARDING_IMAP_HOST_ID,
+                    self.onboarding_focused(&OnboardingFocus::ImapHost),
+                    session.field_errors.get(SetupField::ImapHost).is_some(),
+                    |value| Message::OnboardingCustomHostChanged(SetupProtocol::Imap, value),
+                    Trailing::None,
+                ),
                 copy::IMAP_HOST,
-                &session.custom.imap_host,
-                false,
-                ONBOARDING_IMAP_HOST_ID,
-                self.onboarding_focused(&OnboardingFocus::ImapHost),
-                session.field_errors.get(SetupField::ImapHost).is_some(),
-                |value| Message::OnboardingCustomHostChanged(SetupProtocol::Imap, value),
-                Trailing::None,
+                None,
             ),
-            self.icon_field(
-                icons::IconKind::Server,
+            described(
+                self.icon_field(
+                    icons::IconKind::Server,
+                    session.smtp_host_placeholder(),
+                    &session.custom.smtp_host,
+                    false,
+                    ONBOARDING_SMTP_HOST_ID,
+                    self.onboarding_focused(&OnboardingFocus::SmtpHost),
+                    session.field_errors.get(SetupField::SmtpHost).is_some(),
+                    |value| Message::OnboardingCustomHostChanged(SetupProtocol::Smtp, value),
+                    Trailing::None,
+                ),
                 copy::SMTP_HOST,
-                &session.custom.smtp_host,
-                false,
-                ONBOARDING_SMTP_HOST_ID,
-                self.onboarding_focused(&OnboardingFocus::SmtpHost),
-                session.field_errors.get(SetupField::SmtpHost).is_some(),
-                |value| Message::OnboardingCustomHostChanged(SetupProtocol::Smtp, value),
-                Trailing::None,
+                None,
             ),
         ]
         .spacing(tokens::SPACE_4)
@@ -362,7 +371,7 @@ impl AppState {
             icons::IconKind::ChevronDown,
             icons::ICON_SIZE_SM,
             38.0,
-            copy::ADVANCED_TOGGLE_NAME,
+            control_names().advanced,
             IconButtonStyle::Normal {
                 active: session.custom.advanced_open,
                 focused: self.onboarding_focused(&OnboardingFocus::AdvancedToggle),
@@ -386,27 +395,35 @@ impl AppState {
     }
 
     fn view_advanced_panel<'a>(&'a self, session: &'a OnboardingSession) -> Element<'a, Message> {
-        let imap_port = self.icon_field(
-            icons::IconKind::Server,
+        let imap_port = described(
+            self.icon_field(
+                icons::IconKind::Server,
+                "",
+                &session.custom.imap_port,
+                false,
+                ONBOARDING_IMAP_PORT_ID,
+                self.onboarding_focused(&OnboardingFocus::ImapPort),
+                session.field_errors.get(SetupField::ImapPort).is_some(),
+                |value| Message::OnboardingCustomPortChanged(SetupProtocol::Imap, value),
+                Trailing::None,
+            ),
             copy::IMAP_PORT,
-            &session.custom.imap_port,
-            false,
-            ONBOARDING_IMAP_PORT_ID,
-            self.onboarding_focused(&OnboardingFocus::ImapPort),
-            session.field_errors.get(SetupField::ImapPort).is_some(),
-            |value| Message::OnboardingCustomPortChanged(SetupProtocol::Imap, value),
-            Trailing::None,
+            None,
         );
-        let smtp_port = self.icon_field(
-            icons::IconKind::Server,
+        let smtp_port = described(
+            self.icon_field(
+                icons::IconKind::Server,
+                "",
+                &session.custom.smtp_port,
+                false,
+                ONBOARDING_SMTP_PORT_ID,
+                self.onboarding_focused(&OnboardingFocus::SmtpPort),
+                session.field_errors.get(SetupField::SmtpPort).is_some(),
+                |value| Message::OnboardingCustomPortChanged(SetupProtocol::Smtp, value),
+                Trailing::None,
+            ),
             copy::SMTP_PORT,
-            &session.custom.smtp_port,
-            false,
-            ONBOARDING_SMTP_PORT_ID,
-            self.onboarding_focused(&OnboardingFocus::SmtpPort),
-            session.field_errors.get(SetupField::SmtpPort).is_some(),
-            |value| Message::OnboardingCustomPortChanged(SetupProtocol::Smtp, value),
-            Trailing::None,
+            None,
         );
 
         let imap_user = described(
@@ -457,11 +474,7 @@ impl AppState {
                 },
                 Trailing::Eye {
                     visible: session.custom.imap_password_visible,
-                    label: if session.custom.imap_password_visible {
-                        copy::HIDE_IMAP_PASSWORD
-                    } else {
-                        copy::SHOW_IMAP_PASSWORD
-                    },
+                    label: session.protocol_eye_name(SetupProtocol::Imap),
                     focused: self.onboarding_focused(&OnboardingFocus::ImapEye),
                     on_press: Message::OnboardingToggleProtocolPasswordVisibility(
                         SetupProtocol::Imap,
@@ -488,11 +501,7 @@ impl AppState {
                 },
                 Trailing::Eye {
                     visible: session.custom.smtp_password_visible,
-                    label: if session.custom.smtp_password_visible {
-                        copy::HIDE_SMTP_PASSWORD
-                    } else {
-                        copy::SHOW_SMTP_PASSWORD
-                    },
+                    label: session.protocol_eye_name(SetupProtocol::Smtp),
                     focused: self.onboarding_focused(&OnboardingFocus::SmtpEye),
                     on_press: Message::OnboardingToggleProtocolPasswordVisibility(
                         SetupProtocol::Smtp,
@@ -623,11 +632,7 @@ impl AppState {
             Trailing::HelpAndEye {
                 help: Message::OnboardingOpenHelp(super::HelpTrigger::PasswordHelp),
                 visible: session.password_visible,
-                eye_label: if session.password_visible {
-                    copy::HIDE_PASSWORD
-                } else {
-                    copy::SHOW_PASSWORD
-                },
+                eye_label: session.primary_eye_name(),
                 eye_focused: self.onboarding_focused(&OnboardingFocus::PasswordEye),
                 eye: Message::OnboardingTogglePasswordVisibility,
             },
@@ -839,7 +844,7 @@ impl AppState {
                 icons::IconKind::Help,
                 icons::ICON_SIZE_SM,
                 32.0,
-                copy::SAVE_HELP,
+                control_names().save_help,
                 IconButtonStyle::Normal {
                     active: false,
                     focused: self.onboarding_focused(&OnboardingFocus::SaveHelp),
@@ -1141,7 +1146,7 @@ impl AppState {
             icons::IconKind::Close,
             icons::ICON_SIZE,
             38.0,
-            copy::CLOSE,
+            control_names().close,
             IconButtonStyle::Normal {
                 active: false,
                 focused: self.onboarding_focused(&OnboardingFocus::HelpClose),

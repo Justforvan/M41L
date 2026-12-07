@@ -8,6 +8,8 @@ mod failure;
 mod session;
 mod view;
 
+#[allow(unused_imports)]
+pub(crate) use self::a11y::{ControlNames, control_names};
 pub(crate) use self::copy::HelpLink;
 #[allow(unused_imports)]
 pub(crate) use self::failure::{
@@ -686,7 +688,22 @@ impl AppState {
         };
         match result {
             Ok(()) => match protocol {
-                SetupProtocol::Imap => session.imap = ProtocolState::Verified,
+                SetupProtocol::Imap => {
+                    session.imap = ProtocolState::Verified;
+                    // An SMTP auth failure that settled first could not know IMAP would pass.
+                    if let Some(failure) = session.failures.smtp.as_mut()
+                        && failure.cause == SetupCause::Password
+                        && matches!(
+                            &failure.message,
+                            FailureMessage::ICloudAuth
+                                | FailureMessage::GmailAuth
+                                | FailureMessage::FastmailAuth
+                                | FailureMessage::CustomAuth
+                        )
+                    {
+                        failure.message = FailureMessage::SmtpOnlyAuth;
+                    }
+                }
                 SetupProtocol::Smtp => session.smtp = ProtocolState::Verified,
             },
             Err(error) => {
