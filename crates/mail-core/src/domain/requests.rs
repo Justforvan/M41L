@@ -1,16 +1,18 @@
 //! Account onboarding, connection update, and preference mutation request types and validators.
 
+use std::fmt;
+
 use rustls::pki_types::ServerName;
 
 use super::{
-    AccountId, AccountSummary, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval,
-    TlsMode,
+    AccountId, AccountSummary, ProviderKind, REDACTED, RedactedCount, SenderIdentityId,
+    StandardFolder, SyncInterval, TlsMode, redacted_opt,
 };
 use crate::credentials::SecretString;
 use crate::error::CoreError;
 
 /// Request payload for onboarding and verifying a new IMAP/SMTP account.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AddAccountRequest {
     pub provider_kind: ProviderKind,
     pub display_name: String,
@@ -27,8 +29,43 @@ pub struct AddAccountRequest {
     pub smtp_password: SecretString,
 }
 
+impl fmt::Debug for AddAccountRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            provider_kind,
+            display_name: _,
+            from_email: _,
+            imap_host: _,
+            imap_port,
+            imap_tls_mode,
+            imap_username: _,
+            imap_password,
+            smtp_host: _,
+            smtp_port,
+            smtp_tls_mode,
+            smtp_username: _,
+            smtp_password,
+        } = self;
+        f.debug_struct("AddAccountRequest")
+            .field("provider_kind", provider_kind)
+            .field("display_name", &REDACTED)
+            .field("from_email", &REDACTED)
+            .field("imap_host", &REDACTED)
+            .field("imap_port", imap_port)
+            .field("imap_tls_mode", imap_tls_mode)
+            .field("imap_username", &REDACTED)
+            .field("imap_password", imap_password)
+            .field("smtp_host", &REDACTED)
+            .field("smtp_port", smtp_port)
+            .field("smtp_tls_mode", smtp_tls_mode)
+            .field("smtp_username", &REDACTED)
+            .field("smtp_password", smtp_password)
+            .finish()
+    }
+}
+
 /// Request payload for verifying and updating an existing account's connection settings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpdateAccountConnectionRequest {
     pub account_id: AccountId,
     pub provider_kind: ProviderKind,
@@ -45,8 +82,43 @@ pub struct UpdateAccountConnectionRequest {
     pub smtp_password: Option<SecretString>,
 }
 
+impl fmt::Debug for UpdateAccountConnectionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            account_id,
+            provider_kind,
+            display_name: _,
+            imap_host: _,
+            imap_port,
+            imap_tls_mode,
+            imap_username: _,
+            imap_password,
+            smtp_host: _,
+            smtp_port,
+            smtp_tls_mode,
+            smtp_username: _,
+            smtp_password,
+        } = self;
+        f.debug_struct("UpdateAccountConnectionRequest")
+            .field("account_id", account_id)
+            .field("provider_kind", provider_kind)
+            .field("display_name", &REDACTED)
+            .field("imap_host", &REDACTED)
+            .field("imap_port", imap_port)
+            .field("imap_tls_mode", imap_tls_mode)
+            .field("imap_username", &REDACTED)
+            .field("imap_password", imap_password)
+            .field("smtp_host", &REDACTED)
+            .field("smtp_port", smtp_port)
+            .field("smtp_tls_mode", smtp_tls_mode)
+            .field("smtp_username", &REDACTED)
+            .field("smtp_password", smtp_password)
+            .finish()
+    }
+}
+
 /// Offline preference mutations applied atomically to an account.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AccountPreferenceUpdate {
     AddSenderIdentity {
         display_name: String,
@@ -69,6 +141,49 @@ pub enum AccountPreferenceUpdate {
         standard_folder: StandardFolder,
         remote_folder_name: Option<String>,
     },
+}
+
+impl fmt::Debug for AccountPreferenceUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AddSenderIdentity {
+                display_name: _,
+                email_address: _,
+            } => f
+                .debug_struct("AddSenderIdentity")
+                .field("display_name", &REDACTED)
+                .field("email_address", &REDACTED)
+                .finish(),
+            Self::SetDefaultSenderIdentity { identity_id } => f
+                .debug_struct("SetDefaultSenderIdentity")
+                .field("identity_id", identity_id)
+                .finish(),
+            Self::DeleteSenderIdentity {
+                identity_id,
+                promote_default_to,
+            } => f
+                .debug_struct("DeleteSenderIdentity")
+                .field("identity_id", identity_id)
+                .field("promote_default_to", promote_default_to)
+                .finish(),
+            Self::SetSyncInterval { sync_interval } => f
+                .debug_struct("SetSyncInterval")
+                .field("sync_interval", sync_interval)
+                .finish(),
+            Self::SetNotificationsEnabled { enabled } => f
+                .debug_struct("SetNotificationsEnabled")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SetFolderMapping {
+                standard_folder,
+                remote_folder_name,
+            } => f
+                .debug_struct("SetFolderMapping")
+                .field("standard_folder", standard_folder)
+                .field("remote_folder_name", &redacted_opt(remote_folder_name))
+                .finish(),
+        }
+    }
 }
 
 /// Validates a bare ASCII RFC 5322 `local@domain` email address (no specials, whitespace, or CRLF).
@@ -119,11 +234,22 @@ pub fn validate_email_address(email: &str) -> Result<(), CoreError> {
 }
 
 /// Validated recipient lists split and normalized from raw `To`/`Cc`/`Bcc` entries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ValidatedRecipients {
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
+}
+
+impl fmt::Debug for ValidatedRecipients {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { to, cc, bcc } = self;
+        f.debug_struct("ValidatedRecipients")
+            .field("to", &RedactedCount(to.len()))
+            .field("cc", &RedactedCount(cc.len()))
+            .field("bcc", &RedactedCount(bcc.len()))
+            .finish()
+    }
 }
 
 /// Splits every raw entry on comma or semicolon outside double quotes, validates each address, and

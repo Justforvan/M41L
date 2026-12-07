@@ -1,15 +1,31 @@
 //! Outbound OS integration ports injected by the UI after boot.
 
+use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use crate::domain::ThreadId;
+use crate::domain::{REDACTED, ThreadId};
 
 /// Minimal new-mail payload: thread id, sender display name, and subject only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewMailToast {
     pub thread_id: ThreadId,
     pub sender_display_name: String,
     pub subject: String,
+}
+
+impl fmt::Debug for NewMailToast {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            thread_id,
+            sender_display_name: _,
+            subject: _,
+        } = self;
+        f.debug_struct("NewMailToast")
+            .field("thread_id", thread_id)
+            .field("sender_display_name", &REDACTED)
+            .field("subject", &REDACTED)
+            .finish()
+    }
 }
 
 /// Object-safe notification port owned by `mail-core` and implemented by the UI platform layer.

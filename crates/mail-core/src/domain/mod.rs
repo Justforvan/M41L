@@ -9,6 +9,20 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
+pub(crate) const REDACTED: &str = "[REDACTED]";
+
+pub(crate) fn redacted_opt<T>(value: &Option<T>) -> Option<&'static str> {
+    value.as_ref().map(|_| REDACTED)
+}
+
+pub(crate) struct RedactedCount(pub(crate) usize);
+
+impl fmt::Debug for RedactedCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[REDACTED] (len={})", self.0)
+    }
+}
+
 pub use requests::{
     AccountPreferenceUpdate, AddAccountRequest, UpdateAccountConnectionRequest,
     ValidatedRecipients, consumer_domain_hint, derive_display_name, derive_sender_identity,
@@ -412,12 +426,29 @@ impl FolderMappingSource {
 }
 
 /// Resolved mapping between a local `StandardFolder` and a remote IMAP mailbox name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderMapping {
     pub account_id: AccountId,
     pub standard_folder: StandardFolder,
     pub remote_folder_name: String,
     pub source: FolderMappingSource,
+}
+
+impl fmt::Debug for FolderMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            account_id,
+            standard_folder,
+            remote_folder_name: _,
+            source,
+        } = self;
+        f.debug_struct("FolderMapping")
+            .field("account_id", account_id)
+            .field("standard_folder", standard_folder)
+            .field("remote_folder_name", &REDACTED)
+            .field("source", source)
+            .finish()
+    }
 }
 
 /// High-level connectivity state reported by an `AccountWorker`.
@@ -448,7 +479,7 @@ pub struct AppSettings {
 }
 
 /// Decoupled Send-As identity attached to a configured account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SenderIdentity {
     pub identity_id: SenderIdentityId,
     pub account_id: AccountId,
@@ -457,8 +488,27 @@ pub struct SenderIdentity {
     pub is_default: bool,
 }
 
+impl fmt::Debug for SenderIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            identity_id,
+            account_id,
+            display_name: _,
+            email_address: _,
+            is_default,
+        } = self;
+        f.debug_struct("SenderIdentity")
+            .field("identity_id", identity_id)
+            .field("account_id", account_id)
+            .field("display_name", &REDACTED)
+            .field("email_address", &REDACTED)
+            .field("is_default", is_default)
+            .finish()
+    }
+}
+
 /// Account projection loaded into the UI snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSummary {
     pub account_id: AccountId,
     pub display_name: String,
@@ -481,6 +531,53 @@ pub struct AccountSummary {
     pub initial_sync_completed: bool,
 }
 
+impl fmt::Debug for AccountSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            account_id,
+            display_name: _,
+            provider_kind,
+            imap_host: _,
+            imap_port,
+            imap_tls_mode,
+            imap_username: _,
+            smtp_host: _,
+            smtp_port,
+            smtp_tls_mode,
+            smtp_username: _,
+            auto_saves_sent,
+            envelope_from_mode,
+            sync_interval,
+            notifications_enabled,
+            sender_identities,
+            folder_mappings,
+            remote_folders,
+            initial_sync_completed,
+        } = self;
+        f.debug_struct("AccountSummary")
+            .field("account_id", account_id)
+            .field("display_name", &REDACTED)
+            .field("provider_kind", provider_kind)
+            .field("imap_host", &REDACTED)
+            .field("imap_port", imap_port)
+            .field("imap_tls_mode", imap_tls_mode)
+            .field("imap_username", &REDACTED)
+            .field("smtp_host", &REDACTED)
+            .field("smtp_port", smtp_port)
+            .field("smtp_tls_mode", smtp_tls_mode)
+            .field("smtp_username", &REDACTED)
+            .field("auto_saves_sent", auto_saves_sent)
+            .field("envelope_from_mode", envelope_from_mode)
+            .field("sync_interval", sync_interval)
+            .field("notifications_enabled", notifications_enabled)
+            .field("sender_identities", sender_identities)
+            .field("folder_mappings", folder_mappings)
+            .field("remote_folders", &RedactedCount(remote_folders.len()))
+            .field("initial_sync_completed", initial_sync_completed)
+            .finish()
+    }
+}
+
 /// Mailbox scope selecting either unified `All Mailboxes` or a single account.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MailboxScope {
@@ -489,7 +586,7 @@ pub enum MailboxScope {
 }
 
 /// Paginated local-only thread-list query executed strictly against `ReadPool`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadListQuery {
     pub scope: MailboxScope,
     pub folder: StandardFolder,
@@ -500,8 +597,31 @@ pub struct ThreadListQuery {
     pub limit: u64,
 }
 
+impl fmt::Debug for ThreadListQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            scope,
+            folder,
+            unread_only,
+            starred_only,
+            search_query,
+            offset,
+            limit,
+        } = self;
+        f.debug_struct("ThreadListQuery")
+            .field("scope", scope)
+            .field("folder", folder)
+            .field("unread_only", unread_only)
+            .field("starred_only", starred_only)
+            .field("search_query", &redacted_opt(search_query))
+            .field("offset", offset)
+            .field("limit", limit)
+            .finish()
+    }
+}
+
 /// Flat 2-line thread projection row returned by `CoreHandle::list_threads_page`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadListRow {
     pub thread_id: ThreadId,
     pub account_id: AccountId,
@@ -516,6 +636,41 @@ pub struct ThreadListRow {
     pub is_starred: bool,
     pub has_attachments: bool,
     pub message_count: u64,
+}
+
+impl fmt::Debug for ThreadListRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            thread_id,
+            account_id,
+            account_display_name: _,
+            sender_name: _,
+            sender_address: _,
+            subject: _,
+            snippet: _,
+            latest_message_at,
+            latest_message_at_ms,
+            is_unread,
+            is_starred,
+            has_attachments,
+            message_count,
+        } = self;
+        f.debug_struct("ThreadListRow")
+            .field("thread_id", thread_id)
+            .field("account_id", account_id)
+            .field("account_display_name", &REDACTED)
+            .field("sender_name", &REDACTED)
+            .field("sender_address", &REDACTED)
+            .field("subject", &REDACTED)
+            .field("snippet", &REDACTED)
+            .field("latest_message_at", latest_message_at)
+            .field("latest_message_at_ms", latest_message_at_ms)
+            .field("is_unread", is_unread)
+            .field("is_starred", is_starred)
+            .field("has_attachments", has_attachments)
+            .field("message_count", message_count)
+            .finish()
+    }
 }
 
 /// Virtualized thread slice returned by `CoreHandle::list_threads_page`.
@@ -568,12 +723,29 @@ pub struct AppSnapshot {
 }
 
 /// Read-only inspection summary of unsent local data that would be lost by removing an account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRemovalInspection {
     pub account_id: AccountId,
     pub display_name: String,
     pub unsent_drafts_count: u64,
     pub pending_outbox_count: u64,
+}
+
+impl fmt::Debug for AccountRemovalInspection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            account_id,
+            display_name: _,
+            unsent_drafts_count,
+            pending_outbox_count,
+        } = self;
+        f.debug_struct("AccountRemovalInspection")
+            .field("account_id", account_id)
+            .field("display_name", &REDACTED)
+            .field("unsent_drafts_count", unsent_drafts_count)
+            .field("pending_outbox_count", pending_outbox_count)
+            .finish()
+    }
 }
 
 /// Scoped optimistic thread triage actions executed locally and queued for remote replay.
@@ -682,7 +854,7 @@ impl AttachmentBlobState {
 }
 
 /// Non-inline attachment metadata projected for the focused thread reading view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentSummary {
     pub attachment_id: AttachmentId,
     pub filename: String,
@@ -691,8 +863,27 @@ pub struct AttachmentSummary {
     pub blob_state: AttachmentBlobState,
 }
 
+impl fmt::Debug for AttachmentSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            attachment_id,
+            filename: _,
+            mime_type,
+            size_bytes,
+            blob_state,
+        } = self;
+        f.debug_struct("AttachmentSummary")
+            .field("attachment_id", attachment_id)
+            .field("filename", &REDACTED)
+            .field("mime_type", mime_type)
+            .field("size_bytes", size_bytes)
+            .field("blob_state", blob_state)
+            .finish()
+    }
+}
+
 /// One chronological message projected for the focused thread reading view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMessageDetail {
     pub message_id: MessageId,
     pub account_id: AccountId,
@@ -716,8 +907,55 @@ pub struct ThreadMessageDetail {
     pub attachments: Vec<AttachmentSummary>,
 }
 
+impl fmt::Debug for ThreadMessageDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            message_id,
+            account_id,
+            standard_folder,
+            from_name: _,
+            from_address: _,
+            to_addresses,
+            cc_addresses,
+            subject: _,
+            snippet: _,
+            received_at,
+            received_at_ms,
+            is_unread,
+            is_starred,
+            has_attachments,
+            body_state,
+            body_plain: _,
+            raw_plain,
+            raw_html,
+            attachments,
+        } = self;
+        f.debug_struct("ThreadMessageDetail")
+            .field("message_id", message_id)
+            .field("account_id", account_id)
+            .field("standard_folder", standard_folder)
+            .field("from_name", &REDACTED)
+            .field("from_address", &REDACTED)
+            .field("to_addresses", &RedactedCount(to_addresses.len()))
+            .field("cc_addresses", &RedactedCount(cc_addresses.len()))
+            .field("subject", &REDACTED)
+            .field("snippet", &REDACTED)
+            .field("received_at", received_at)
+            .field("received_at_ms", received_at_ms)
+            .field("is_unread", is_unread)
+            .field("is_starred", is_starred)
+            .field("has_attachments", has_attachments)
+            .field("body_state", body_state)
+            .field("body_plain", &REDACTED)
+            .field("raw_plain", &redacted_opt(raw_plain))
+            .field("raw_html", &redacted_opt(raw_html))
+            .field("attachments", attachments)
+            .finish()
+    }
+}
+
 /// Chronological conversation projection loaded strictly on `ReadPool`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadDetail {
     pub thread_id: ThreadId,
     pub account_id: AccountId,
@@ -726,6 +964,29 @@ pub struct ThreadDetail {
     pub is_unread: bool,
     pub is_starred: bool,
     pub messages: Vec<ThreadMessageDetail>,
+}
+
+impl fmt::Debug for ThreadDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            thread_id,
+            account_id,
+            account_display_name: _,
+            subject: _,
+            is_unread,
+            is_starred,
+            messages,
+        } = self;
+        f.debug_struct("ThreadDetail")
+            .field("thread_id", thread_id)
+            .field("account_id", account_id)
+            .field("account_display_name", &REDACTED)
+            .field("subject", &REDACTED)
+            .field("is_unread", is_unread)
+            .field("is_starred", is_starred)
+            .field("messages", messages)
+            .finish()
+    }
 }
 
 /// Local draft editor that owns a `local_drafts` row.
@@ -753,7 +1014,7 @@ impl DraftKind {
 }
 
 /// One draft attachment record persisted as escaped JSON in `local_drafts.attachments_json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftAttachment {
     pub attachment_id: AttachmentId,
     pub filename: String,
@@ -765,8 +1026,29 @@ pub struct DraftAttachment {
     pub blob_available: bool,
 }
 
+impl fmt::Debug for DraftAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            attachment_id,
+            filename: _,
+            mime_type,
+            size_bytes,
+            blob_path: _,
+            blob_available,
+        } = self;
+        f.debug_struct("DraftAttachment")
+            .field("attachment_id", attachment_id)
+            .field("filename", &REDACTED)
+            .field("mime_type", mime_type)
+            .field("size_bytes", size_bytes)
+            .field("blob_path", &REDACTED)
+            .field("blob_available", blob_available)
+            .finish()
+    }
+}
+
 /// Full local draft projection including headers and attachment records.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalDraft {
     pub draft_id: DraftId,
     pub account_id: AccountId,
@@ -785,8 +1067,47 @@ pub struct LocalDraft {
     pub updated_at_ms: i64,
 }
 
+impl fmt::Debug for LocalDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            draft_id,
+            account_id,
+            thread_id,
+            draft_kind,
+            sender_identity_id,
+            to_addrs,
+            cc_addrs,
+            bcc_addrs,
+            subject: _,
+            body_text: _,
+            in_reply_to,
+            references_header,
+            attachments,
+            updated_at,
+            updated_at_ms,
+        } = self;
+        f.debug_struct("LocalDraft")
+            .field("draft_id", draft_id)
+            .field("account_id", account_id)
+            .field("thread_id", thread_id)
+            .field("draft_kind", draft_kind)
+            .field("sender_identity_id", sender_identity_id)
+            .field("to_addrs", &RedactedCount(to_addrs.len()))
+            .field("cc_addrs", &RedactedCount(cc_addrs.len()))
+            .field("bcc_addrs", &RedactedCount(bcc_addrs.len()))
+            .field("subject", &REDACTED)
+            .field("body_text", &REDACTED)
+            .field("in_reply_to", &redacted_opt(in_reply_to))
+            .field("references_header", &redacted_opt(references_header))
+            .field("attachments", attachments)
+            .field("updated_at", updated_at)
+            .field("updated_at_ms", updated_at_ms)
+            .finish()
+    }
+}
+
 /// List projection for one local Drafts folder row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSummary {
     pub draft_id: DraftId,
     pub account_id: AccountId,
@@ -800,6 +1121,37 @@ pub struct DraftSummary {
     pub has_attachments: bool,
     pub updated_at: String,
     pub updated_at_ms: i64,
+}
+
+impl fmt::Debug for DraftSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            draft_id,
+            account_id,
+            account_display_name: _,
+            thread_id,
+            thread_folder,
+            draft_kind,
+            subject: _,
+            to_addrs,
+            has_attachments,
+            updated_at,
+            updated_at_ms,
+        } = self;
+        f.debug_struct("DraftSummary")
+            .field("draft_id", draft_id)
+            .field("account_id", account_id)
+            .field("account_display_name", &REDACTED)
+            .field("thread_id", thread_id)
+            .field("thread_folder", thread_folder)
+            .field("draft_kind", draft_kind)
+            .field("subject", &REDACTED)
+            .field("to_addrs", &RedactedCount(to_addrs.len()))
+            .field("has_attachments", has_attachments)
+            .field("updated_at", updated_at)
+            .field("updated_at_ms", updated_at_ms)
+            .finish()
+    }
 }
 
 /// Paginated local Drafts list query scoped to unified or single-account mailboxes.
@@ -819,7 +1171,7 @@ pub struct DraftListPage {
 }
 
 /// Seed instructions that `mail-core` turns into a new local draft row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DraftPrefill {
     Compose,
     Reply {
@@ -843,8 +1195,54 @@ pub enum DraftPrefill {
     },
 }
 
+impl fmt::Debug for DraftPrefill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compose => f.write_str("Compose"),
+            Self::Reply {
+                thread_id,
+                source_message_id,
+            } => f
+                .debug_struct("Reply")
+                .field("thread_id", thread_id)
+                .field("source_message_id", source_message_id)
+                .finish(),
+            Self::ReplyAll {
+                thread_id,
+                source_message_id,
+            } => f
+                .debug_struct("ReplyAll")
+                .field("thread_id", thread_id)
+                .field("source_message_id", source_message_id)
+                .finish(),
+            Self::Forward {
+                thread_id,
+                source_message_id,
+            } => f
+                .debug_struct("Forward")
+                .field("thread_id", thread_id)
+                .field("source_message_id", source_message_id)
+                .finish(),
+            Self::Mailto {
+                to_addrs,
+                cc_addrs,
+                bcc_addrs,
+                subject: _,
+                body_text: _,
+            } => f
+                .debug_struct("Mailto")
+                .field("to_addrs", &RedactedCount(to_addrs.len()))
+                .field("cc_addrs", &RedactedCount(cc_addrs.len()))
+                .field("bcc_addrs", &RedactedCount(bcc_addrs.len()))
+                .field("subject", &REDACTED)
+                .field("body_text", &REDACTED)
+                .finish(),
+        }
+    }
+}
+
 /// Idempotent save payload updating only mutable draft fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveDraftRequest {
     pub draft_id: DraftId,
     pub account_id: AccountId,
@@ -854,6 +1252,31 @@ pub struct SaveDraftRequest {
     pub bcc_addrs: Vec<String>,
     pub subject: String,
     pub body_text: String,
+}
+
+impl fmt::Debug for SaveDraftRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            draft_id,
+            account_id,
+            sender_identity_id,
+            to_addrs,
+            cc_addrs,
+            bcc_addrs,
+            subject: _,
+            body_text: _,
+        } = self;
+        f.debug_struct("SaveDraftRequest")
+            .field("draft_id", draft_id)
+            .field("account_id", account_id)
+            .field("sender_identity_id", sender_identity_id)
+            .field("to_addrs", &RedactedCount(to_addrs.len()))
+            .field("cc_addrs", &RedactedCount(cc_addrs.len()))
+            .field("bcc_addrs", &RedactedCount(bcc_addrs.len()))
+            .field("subject", &REDACTED)
+            .field("body_text", &REDACTED)
+            .finish()
+    }
 }
 
 /// Durable outbox item state machine (`pending -> sending -> sent | failed | uncertain`).
@@ -890,7 +1313,7 @@ impl OutboxState {
 }
 
 /// One attachment snapshot persisted with an outbox item in `outbox_blobs/`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxAttachment {
     pub attachment_id: AttachmentId,
     pub filename: String,
@@ -899,8 +1322,27 @@ pub struct OutboxAttachment {
     pub blob_path: String,
 }
 
+impl fmt::Debug for OutboxAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            attachment_id,
+            filename: _,
+            mime_type,
+            size_bytes,
+            blob_path: _,
+        } = self;
+        f.debug_struct("OutboxAttachment")
+            .field("attachment_id", attachment_id)
+            .field("filename", &REDACTED)
+            .field("mime_type", mime_type)
+            .field("size_bytes", size_bytes)
+            .field("blob_path", &REDACTED)
+            .finish()
+    }
+}
+
 /// Full durable outbox row with the immutable Message-ID and snapshotted From identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxItem {
     pub outbox_id: OutboxId,
     pub account_id: AccountId,
@@ -925,8 +1367,57 @@ pub struct OutboxItem {
     pub updated_at_ms: i64,
 }
 
+impl fmt::Debug for OutboxItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            outbox_id,
+            account_id,
+            thread_id,
+            sender_identity_id,
+            from_display_name: _,
+            from_email: _,
+            rfc_message_id: _,
+            subject: _,
+            to_addrs,
+            cc_addrs,
+            bcc_addrs,
+            state,
+            error_code,
+            error_class,
+            eml_blob_path: _,
+            attachments,
+            created_at,
+            created_at_ms,
+            updated_at,
+            updated_at_ms,
+        } = self;
+        f.debug_struct("OutboxItem")
+            .field("outbox_id", outbox_id)
+            .field("account_id", account_id)
+            .field("thread_id", thread_id)
+            .field("sender_identity_id", sender_identity_id)
+            .field("from_display_name", &REDACTED)
+            .field("from_email", &REDACTED)
+            .field("rfc_message_id", &REDACTED)
+            .field("subject", &REDACTED)
+            .field("to_addrs", &RedactedCount(to_addrs.len()))
+            .field("cc_addrs", &RedactedCount(cc_addrs.len()))
+            .field("bcc_addrs", &RedactedCount(bcc_addrs.len()))
+            .field("state", state)
+            .field("error_code", error_code)
+            .field("error_class", error_class)
+            .field("eml_blob_path", &REDACTED)
+            .field("attachments", attachments)
+            .field("created_at", created_at)
+            .field("created_at_ms", created_at_ms)
+            .field("updated_at", updated_at)
+            .field("updated_at_ms", updated_at_ms)
+            .finish()
+    }
+}
+
 /// Result returned by on-demand `CoreHandle::fetch_body` after atomic persistence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchedBodyDetail {
     pub message_id: MessageId,
     pub body_state: MessageBodyState,
@@ -937,4 +1428,29 @@ pub struct FetchedBodyDetail {
     pub snippet: String,
     pub has_attachments: bool,
     pub attachments: Vec<AttachmentSummary>,
+}
+
+impl fmt::Debug for FetchedBodyDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            message_id,
+            body_state,
+            body_plain: _,
+            raw_plain,
+            raw_html,
+            snippet: _,
+            has_attachments,
+            attachments,
+        } = self;
+        f.debug_struct("FetchedBodyDetail")
+            .field("message_id", message_id)
+            .field("body_state", body_state)
+            .field("body_plain", &REDACTED)
+            .field("raw_plain", &redacted_opt(raw_plain))
+            .field("raw_html", &redacted_opt(raw_html))
+            .field("snippet", &REDACTED)
+            .field("has_attachments", has_attachments)
+            .field("attachments", attachments)
+            .finish()
+    }
 }

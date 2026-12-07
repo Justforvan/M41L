@@ -156,10 +156,10 @@ impl fmt::Debug for EscapeDebug<'_> {
             fn write_str(&mut self, text: &str) -> fmt::Result {
                 for character in text.chars() {
                     match character {
-                        '\x1b' => self.0.write_str("\\x1b")?,
-                        '\x07' => self.0.write_str("\\x07")?,
-                        '\x08' => self.0.write_str("\\x08")?,
-                        '\x0c' => self.0.write_str("\\x0c")?,
+                        '\n' => self.0.write_str("\\n")?,
+                        '\r' => self.0.write_str("\\r")?,
+                        '\t' => self.0.write_str("\\t")?,
+                        '\x00'..='\x1f' => write!(self.0, "\\x{:02x}", character as u32)?,
                         '\x7f' => self.0.write_str("\\x7f")?,
                         '\u{80}'..='\u{9f}' => {
                             write!(self.0, "\\u{{{:x}}}", character as u32)?;
@@ -172,5 +172,28 @@ impl fmt::Debug for EscapeDebug<'_> {
         }
 
         write!(EscapingWriter(formatter), "{:?}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EscapeDebug;
+
+    #[test]
+    fn escape_debug_escapes_newlines_tabs_and_control_bytes() {
+        let raw = format_args!("line1\nforged=line\r\t\x00\x1b[31m\x7f\u{9b}end");
+        let rendered = format!("{:?}", EscapeDebug(&raw));
+        for expected in ["\\n", "\\r", "\\t", "\\x00", "\\x1b", "\\x7f", "\\u{9b}"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected} in {rendered}"
+            );
+        }
+        for forbidden in ['\n', '\r', '\t', '\x00', '\x1b', '\x7f', '\u{9b}'] {
+            assert!(
+                !rendered.contains(forbidden),
+                "raw control char leaked in {rendered}"
+            );
+        }
     }
 }
