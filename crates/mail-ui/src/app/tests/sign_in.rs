@@ -9,22 +9,19 @@ use mail_core::domain::{
     AccountId, AccountRemovalInspection, AppSettings, AppSnapshot, ProviderKind, SenderIdentityId,
     TlsMode,
 };
-use mail_core::error::CoreError;
-use mail_core::presets::ICLOUD_RULE4_HINT;
 use mail_core::service::{CoreEvent, RefreshSignal};
 
 use super::{boot_test_core, drive_output, drive_single_task, dummy_account};
 use crate::app::modal::{ConfirmationModal, FocusTarget};
-use crate::app::widgets::account_monogram;
 use crate::app::{ActiveSurface, AppState, CoreSubKey, Message, core_event_stream};
 
 #[tokio::test]
-async fn app_state_selects_sign_in_when_empty_and_mailbox_when_account_present() {
+async fn app_state_selects_onboarding_when_empty_and_mailbox_when_account_present() {
     let (root, paths, _creds, core) = boot_test_core("boot", Ok(()), Ok(())).await;
     let snapshot = core.snapshot().await.expect("snapshot");
 
     let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert!(state.view_error_banner().is_none());
 
     let _ = state.update(Message::SnapshotLoaded(
@@ -353,111 +350,6 @@ async fn app_state_selects_sign_in_when_empty_and_mailbox_when_account_present()
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn sign_in_presets_servers_disclosure_busy_guard_and_happy_path_transition() {
-    let (root, _paths, creds, core) = boot_test_core("sign-in-ok", Ok(()), Ok(())).await;
-    let snapshot = core.snapshot().await.expect("snapshot");
-    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
-
-    // Defaults to iCloud with Rule 4 hint.
-    assert_eq!(state.sign_in.provider, ProviderKind::ICloud);
-    assert_eq!(state.sign_in.active_hint(), Some(ICLOUD_RULE4_HINT));
-    assert_eq!(state.sign_in.imap_host, "imap.mail.me.com");
-    assert_eq!(state.sign_in.smtp_port, "587");
-    assert!(!state.sign_in.servers_expanded);
-
-    // Switch through Fastmail, Gmail, Custom, and back to iCloud.
-    let _ = state.update(Message::SelectPreset(ProviderKind::Fastmail));
-    assert_eq!(state.sign_in.imap_host, "imap.fastmail.com");
-    assert_eq!(state.sign_in.smtp_port, "465");
-    assert_eq!(state.sign_in.smtp_tls_mode, TlsMode::ImplicitTls);
-    assert_eq!(state.sign_in.active_hint(), None);
-    assert!(!state.sign_in.servers_expanded);
-
-    let _ = state.update(Message::SelectPreset(ProviderKind::Gmail));
-    assert_eq!(state.sign_in.imap_host, "imap.gmail.com");
-    assert_eq!(state.sign_in.smtp_port, "587");
-    assert_eq!(state.sign_in.active_hint(), None);
-    assert!(!state.sign_in.servers_expanded);
-
-    let _ = state.update(Message::SelectPreset(ProviderKind::Custom));
-    assert_eq!(state.sign_in.imap_host, "");
-    assert_eq!(state.sign_in.smtp_host, "");
-    assert_eq!(state.sign_in.imap_port, "993");
-    assert_eq!(state.sign_in.smtp_port, "587");
-    assert!(state.sign_in.servers_expanded);
-
-    let _ = state.update(Message::SelectPreset(ProviderKind::ICloud));
-    assert!(state.sign_in.servers_expanded);
-    let _ = state.update(Message::EmailChanged(String::from("alice@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new(
-        "abcd-efgh-ijkl-mnop",
-    )));
-    let _ = state.update(Message::DisplayNameChanged(String::from("M41")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "hello@m41domain.example",
-    )));
-    let _ = state.update(Message::ToggleServers);
-    assert!(!state.sign_in.servers_expanded);
-    let _ = state.update(Message::ToggleServers);
-    assert!(state.sign_in.servers_expanded);
-    let _ = state.update(Message::ImapUsernameChanged(String::from("alice")));
-    assert_eq!(state.sign_in.imap_username, "alice");
-    assert_eq!(state.sign_in.smtp_username, "alice@icloud.com");
-
-    // Start an earlier empty snapshot reload before Connect completes to test stale-snapshot rejection.
-    let stale_reload_task = state.update(Message::CoreControl(CoreEvent::SnapshotReady));
-    let stale_snap_msg = drive_output(stale_reload_task).await;
-
-    // Submit Connect -> enters busy state; duplicate submit is ignored.
-    let submit_task = state.update(Message::ConnectSubmitted);
-    assert!(state.sign_in.connecting);
-    assert_eq!(submit_task.units(), 1);
-    assert_eq!(state.update(Message::ConnectSubmitted).units(), 0);
-
-    let completed_msg = drive_output(submit_task).await;
-    assert!(matches!(
-        completed_msg,
-        Message::AddAccountCompleted(_, Ok(_))
-    ));
-
-    // AddAccountCompleted(Ok) immediately transitions to MailboxList and resets SignInForm before reload finishes.
-    let reload_task = state.update(completed_msg);
-    assert_eq!(state.surface, ActiveSurface::MailboxList);
-    assert!(!state.sign_in.connecting);
-    assert!(state.sign_in.password.expose_secret().is_empty());
-    assert!(state.sign_in.email.is_empty());
-    assert_eq!(creds.len(), 2);
-    assert_eq!(
-        state
-            .active_account()
-            .expect("immediate active account")
-            .display_name,
-        "M41"
-    );
-
-    // Stale empty snapshot from before AddAccountCompleted must NOT overwrite accounts or bounce to SignIn.
-    let _ = state.update(stale_snap_msg);
-    assert_eq!(state.surface, ActiveSurface::MailboxList);
-    assert_eq!(state.snapshot.accounts.len(), 1);
-
-    let snap_msg = drive_output(reload_task).await;
-    let _ = state.update(snap_msg);
-    assert_eq!(state.surface, ActiveSurface::MailboxList);
-    let active = state.active_account().expect("active account");
-    assert_eq!(active.display_name, "M41");
-    assert_eq!(account_monogram(&active.display_name), "M");
-
-    // Navigate to Preferences and back to Inbox cleanly.
-    let _ = state.update(Message::OpenPreferences);
-    assert_eq!(state.surface, ActiveSurface::Preferences);
-    let _ = state.update(Message::BackToInbox);
-    assert_eq!(state.surface, ActiveSurface::MailboxList);
-
-    core.shutdown().await.expect("shutdown");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 #[test]
 fn email_placeholder_follows_preset_without_mutating_entered_email() {
     use crate::app::sign_in::SignInForm;
@@ -494,92 +386,6 @@ async fn selecting_custom_preset_auto_expands_servers_without_affecting_other_pr
     assert!(!state.sign_in.servers_expanded);
     let _ = state.update(Message::SelectPreset(ProviderKind::Custom));
     assert!(state.sign_in.servers_expanded);
-
-    core.shutdown().await.expect("shutdown");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn sign_in_failure_shows_inline_banner_and_preserves_entered_fields() {
-    let auth_err = CoreError::AuthRejected {
-        host: String::from("imap.mail.me.com"),
-        port: 993,
-    };
-    let (root, _paths, creds, core) = boot_test_core("sign-in-err", Err(auth_err), Ok(())).await;
-    let snapshot = core.snapshot().await.expect("snapshot");
-    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
-
-    let _ = state.update(Message::EmailChanged(String::from("alice@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("wrong-pass")));
-    let _ = state.update(Message::DisplayNameChanged(String::from("M41")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "hello@m41domain.example",
-    )));
-
-    // Port 0 rejected before calling core, preserving fields.
-    let _ = state.update(Message::ImapPortChanged(String::from("0")));
-    let bad_port_task = state.update(Message::ConnectSubmitted);
-    assert_eq!(bad_port_task.units(), 0);
-    assert_eq!(state.error_banner.as_deref(), Some("Invalid IMAP port"));
-    assert_eq!(state.sign_in.email, "alice@icloud.com");
-    assert_eq!(state.sign_in.password.expose_secret(), "wrong-pass");
-
-    // Restore valid port -> live auth rejection preserves all inputs and writes nothing.
-    let _ = state.update(Message::ImapPortChanged(String::from("993")));
-    let task_val = state.update(Message::ConnectSubmitted);
-    let completed = drive_output(task_val).await;
-    let _ = state.update(completed);
-
-    assert!(!state.sign_in.connecting);
-    assert_eq!(state.surface, ActiveSurface::SignIn);
-    assert_eq!(
-        state.error_banner.as_deref(),
-        Some("Auth rejected: imap.mail.me.com:993")
-    );
-    assert_eq!(state.sign_in.email, "alice@icloud.com");
-    assert_eq!(state.sign_in.password.expose_secret(), "wrong-pass");
-    assert_eq!(state.sign_in.display_name, "M41");
-    assert_eq!(state.sign_in.from_email, "hello@m41domain.example");
-    assert!(creds.is_empty());
-    assert!(core.snapshot().await.expect("snap").accounts.is_empty());
-
-    // An empty SnapshotLoaded(Ok) arriving on SignIn must NOT wipe an active Sign In error banner.
-    let _ = state.update(Message::SnapshotLoaded(
-        state.snapshot_seq,
-        Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 2,
-            },
-            accounts: Vec::new(),
-            outbox_items: Vec::new(),
-        }),
-    ));
-    assert_eq!(
-        state.error_banner.as_deref(),
-        Some("Auth rejected: imap.mail.me.com:993")
-    );
-
-    // Storage read failure banner on SignIn IS cleared once SnapshotLoaded(Ok) succeeds.
-    let _ = state.update(Message::SnapshotLoaded(
-        state.snapshot_seq,
-        Err(String::from("read fail")),
-    ));
-    assert_eq!(state.error_banner.as_deref(), Some("Storage read failed"));
-    let _ = state.update(Message::SnapshotLoaded(
-        state.snapshot_seq,
-        Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 3,
-            },
-            accounts: Vec::new(),
-            outbox_items: Vec::new(),
-        }),
-    ));
-    assert_eq!(state.error_banner, None);
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -715,7 +521,7 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
         acct1.account_id
     );
 
-    // SnapshotLoaded(Ok) with empty accounts switches from Preferences back to SignIn.
+    // SnapshotLoaded(Ok) with empty accounts switches from Preferences back to Onboarding.
     let _ = state.update(Message::SnapshotLoaded(
         state.snapshot_seq,
         Ok(AppSnapshot {
@@ -728,7 +534,11 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
             outbox_items: Vec::new(),
         }),
     ));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    assert!(state.onboarding.as_ref().is_some_and(|session| {
+        session.mode == crate::app::onboarding::SessionMode::FirstRun
+            && session.step == crate::app::onboarding::Step::Welcome
+    }));
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

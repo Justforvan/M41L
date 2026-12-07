@@ -378,6 +378,7 @@ fn configure_writer_pragmas(conn: &SyncConnection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_migrations(
     conn: &mut SyncConnection,
     now_ms: i64,

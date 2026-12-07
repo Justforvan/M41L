@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::{Mutex, broadcast, mpsc};
 
+pub use self::accounts::SetupProtocol;
 use self::guards::{KeyringRollbackGuard, KeyringWriteSync, SlotRestore};
 use self::outbox::OutboxSupervisor;
 use crate::credentials::{CredentialSlot, CredentialStore, WindowsCredentialStore};

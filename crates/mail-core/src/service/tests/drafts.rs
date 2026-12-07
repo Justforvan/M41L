@@ -52,6 +52,7 @@ async fn attach_file(
         .expect("add draft attachment")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn seed_thread_with_message(
     core: &CoreHandle,
     account_id: &AccountId,
@@ -128,6 +129,7 @@ async fn seed_thread_with_message(
     (thread_id, message_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn append_thread_message(
     core: &CoreHandle,
     account_id: &AccountId,

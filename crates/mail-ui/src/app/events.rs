@@ -18,6 +18,7 @@ use super::focus::{SurfaceListenerMode, map_surface_key_event};
 use super::mailbox_list::{self, map_floating_menu_event, map_mailbox_row_key_event};
 use super::message_view::map_quick_reply_key_event;
 use super::modal::{ConfirmationAction, FocusTarget, map_modal_event};
+use super::onboarding::{SessionMode, Step};
 use super::sign_in::{SignInForm, SignInMode};
 use super::{ActiveSurface, AppState, Message};
 
@@ -118,18 +119,11 @@ impl AppState {
             self.modal = None;
             self.inspecting_removal = None;
             self.restored_focus = None;
-            if self.surface == ActiveSurface::SignIn
-                && matches!(self.sign_in.mode, SignInMode::Add { .. })
-            {
-                // Preserve an in-progress Add Account form when the last existing account vanishes.
-                self.sign_in.mode = SignInMode::Add {
-                    return_to_preferences: false,
-                };
-            } else {
-                self.reset_sign_in(SignInForm::new());
-                self.error_banner = None;
-            }
-            self.surface = ActiveSurface::SignIn;
+            self.reset_sign_in(SignInForm::new());
+            self.error_banner = None;
+            // The zero-account surface is Onboarding Welcome, not the v1 add form.
+            self.onboarding = None;
+            let _ = self.start_first_run_onboarding();
         } else if self.surface == ActiveSurface::SignIn
             && matches!(
                 &self.sign_in.mode,
@@ -299,45 +293,44 @@ impl AppState {
             }
         };
 
-        let was_empty = self.snapshot.accounts.is_empty();
-        let in_initial_onboarding = self.surface == ActiveSurface::SignIn
-            && matches!(
-                self.sign_in.mode,
-                SignInMode::Add {
-                    return_to_preferences: false
-                }
-            );
-        let in_sign_in_add = self.surface == ActiveSurface::SignIn
-            && matches!(self.sign_in.mode, SignInMode::Add { .. });
         let editing_missing = match &self.sign_in.mode {
             SignInMode::Edit { account_id } if self.surface == ActiveSurface::SignIn => {
                 !snapshot.accounts.iter().any(|a| &a.account_id == account_id)
             }
             _ => false,
         };
+        let onboarding_saving = self
+            .onboarding
+            .as_ref()
+            .is_some_and(|session| session.is_saving());
 
         let should_clear_banner = if snapshot.accounts.is_empty() {
-            !in_sign_in_add || self.error_banner.as_deref() == Some("Storage read failed")
-        } else if self.surface == ActiveSurface::SignIn
-            && !in_initial_onboarding
-            && !editing_missing
-        {
+            true
+        } else if self.surface == ActiveSurface::SignIn && !editing_missing {
             self.error_banner.as_deref() == Some("Storage read failed")
         } else {
             true
         };
 
-        if snapshot.accounts.is_empty() {
-            if in_sign_in_add {
-                self.sign_in.mode = SignInMode::Add {
-                    return_to_preferences: false,
-                };
-            } else {
-                self.reset_sign_in(SignInForm::new());
-            }
-            self.surface = ActiveSurface::SignIn;
-        } else if in_initial_onboarding && was_empty {
+        if onboarding_saving {
+            // A refresh during Saving must not navigate, change the step, or show Done.
+        } else if snapshot.accounts.is_empty() {
             self.reset_sign_in(SignInForm::new());
+            let needs_first_run = self
+                .onboarding
+                .as_ref()
+                .is_none_or(|session| session.mode != SessionMode::FirstRun);
+            if needs_first_run {
+                self.onboarding = None;
+            }
+            let _ = self.start_first_run_onboarding();
+        } else if self.surface == ActiveSurface::Onboarding
+            && self.onboarding.as_ref().is_some_and(|session| {
+                session.mode == SessionMode::FirstRun && session.step == Step::Welcome
+            })
+        {
+            // Accounts appeared while first run was still on Welcome: open the normal Inbox.
+            self.onboarding = None;
             self.surface = ActiveSurface::MailboxList;
         } else if editing_missing {
             self.reset_sign_in(SignInForm::new());
@@ -464,7 +457,7 @@ impl AppState {
         if should_clear_banner {
             self.error_banner = None;
         }
-        if self.snapshot.accounts.is_empty() {
+        if self.snapshot.accounts.is_empty() || self.surface == ActiveSurface::Onboarding {
             Task::none()
         } else {
             self.reload_mailbox_data_task()

@@ -18,9 +18,9 @@ use super::{boot_test_core, dummy_account};
 async fn drive_output_skipping_actions(task_val: iced::Task<Message>) -> Message {
     let mut stream = task::into_stream(task_val).expect("task must produce stream");
     loop {
-        match stream.next().await.expect("task stream must yield action") {
-            Action::Output(message) => return message,
-            _ => {}
+        if let Action::Output(message) = stream.next().await.expect("task stream must yield action")
+        {
+            return message;
         }
     }
 }
@@ -315,9 +315,9 @@ fn empty_states_single_compose_cta_and_account_removal_fallback() {
     assert_eq!(state.mailbox.floating_menu, None);
     assert_eq!(state.surface, ActiveSurface::MailboxList);
 
-    // Remove final account -> falls back cleanly to SignIn.
+    // Remove final account -> falls back cleanly to Onboarding Welcome.
     let _ = state.update(Message::CoreControl(CoreEvent::AccountRemoved(acct2_id)));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert_eq!(state.mailbox.floating_menu, None);
 
     // SyncStatusChanged with ManualPaused never traps user in skeleton.
@@ -514,19 +514,26 @@ fn thread_page_counts_resize_refetch_snapshot_pruning_and_popover_add_account() 
     let _ = state.update(Message::SnapshotLoaded(snap_seq, Ok(snap_only_2)));
     assert_eq!(state.mailbox.scope, MailboxScope::AllMailboxes);
 
-    // 4. + Add from AccountPopover (pointer & keyboard) returns to MailboxList on cancel and completion.
+    // 4. + Add from AccountPopover (pointer & keyboard) opens Onboarding Provider at 1/4;
+    // Back on Provider returns to Inbox with nothing saved.
     let _ = state.update(Message::AccountPopoverAddAccount);
-    assert_eq!(state.surface, ActiveSurface::SignIn);
-    let _ = state.update(Message::CancelSignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    assert!(state.onboarding.as_ref().is_some_and(|session| {
+        session.mode == crate::app::onboarding::SessionMode::AddAccount
+            && session.step == crate::app::onboarding::Step::Provider
+            && session.step_index() == 1
+            && session.total() == 4
+    }));
+    let _ = state.update(Message::OnboardingBack);
     assert_eq!(state.surface, ActiveSurface::MailboxList);
+    assert!(state.onboarding.is_none());
 
     let _ = state.update(Message::ToggleAccountPopover);
     // Accounts len is 1 -> items: [All (0), acct2 (1), + Add (2)].
     let _ = state.update(Message::FloatingMenuMove(2));
     let _ = state.update(Message::FloatingMenuActivate);
-    assert_eq!(state.surface, ActiveSurface::SignIn);
-    let add_seq = state.sign_in_seq;
-    let _ = state.update(Message::AddAccountCompleted(add_seq, Ok(acct1)));
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    let _ = state.update(Message::OnboardingBack);
     assert_eq!(state.surface, ActiveSurface::MailboxList);
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });

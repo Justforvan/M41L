@@ -10,14 +10,52 @@ use super::{CoreEvent, CoreHandle, RefreshSignal};
 use crate::credentials::CredentialSlot;
 use crate::domain::{
     AccountId, AccountPreferenceUpdate, AccountRemovalInspection, AccountSummary,
-    UpdateAccountConnectionRequest, validate_sender_identity_input,
-    validate_update_account_connection_request,
+    AddAccountRequest, UpdateAccountConnectionRequest, validate_account_request,
+    validate_sender_identity_input, validate_update_account_connection_request,
 };
 use crate::error::CoreError;
 use crate::net::ConnectionParams;
 use crate::store::UpdateAccountConnectionRecord;
 
+/// One IMAP or SMTP probe for an account that is not saved yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupProtocol {
+    Imap,
+    Smtp,
+}
+
 impl CoreHandle {
+    /// Validates the whole request, then probes exactly one protocol. Writes nothing.
+    pub async fn test_account_setup(
+        &self,
+        req: &AddAccountRequest,
+        protocol: SetupProtocol,
+    ) -> Result<(), CoreError> {
+        validate_account_request(req)?;
+        match protocol {
+            SetupProtocol::Imap => {
+                let params = ConnectionParams {
+                    host: req.imap_host.trim().to_owned(),
+                    port: req.imap_port,
+                    tls_mode: req.imap_tls_mode,
+                    username: req.imap_username.trim().to_owned(),
+                    password: req.imap_password.clone(),
+                };
+                self.imap.verify_connection(&params).await
+            }
+            SetupProtocol::Smtp => {
+                let params = ConnectionParams {
+                    host: req.smtp_host.trim().to_owned(),
+                    port: req.smtp_port,
+                    tls_mode: req.smtp_tls_mode,
+                    username: req.smtp_username.trim().to_owned(),
+                    password: req.smtp_password.clone(),
+                };
+                self.smtp.verify_connection(&params).await
+            }
+        }
+    }
+
     /// Loads persisted connection parameters and stored credentials for `account_id`, then runs
     /// live IMAP and SMTP TLS verification without mutating SQLite or the OS keyring.
     pub async fn test_account_connection(&self, account_id: &AccountId) -> Result<(), CoreError> {

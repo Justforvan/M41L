@@ -249,13 +249,12 @@ impl AppState {
         let seq_matches = seq == self.message_view.quick_reply.seq;
         if self.shutting_down || !seq_matches || self.surface != ActiveSurface::MessageView {
             let mut discard = Task::none();
-            if let Ok(draft) = result {
-                if draft.draft_id == minted_id
-                    && !self.message_view.quick_reply.user_edited
-                    && !self.quick_reply_create_is_live(&draft)
-                {
-                    discard = self.spawn_quick_reply_exit_discard(draft.draft_id);
-                }
+            if let Ok(draft) = result
+                && draft.draft_id == minted_id
+                && !self.message_view.quick_reply.user_edited
+                && !self.quick_reply_create_is_live(&draft)
+            {
+                discard = self.spawn_quick_reply_exit_discard(draft.draft_id);
             }
             if seq_matches {
                 // The row landed while another surface was open. Reset so returning can retry.
@@ -488,10 +487,10 @@ impl AppState {
                     }
                     return Task::none();
                 }
-                if let Some(leave) = leave {
-                    if self.surface == ActiveSurface::MessageView {
-                        return self.execute_quick_reply_leave(leave);
-                    }
+                if let Some(leave) = leave
+                    && self.surface == ActiveSurface::MessageView
+                {
+                    return self.execute_quick_reply_leave(leave);
                 }
                 Task::none()
             }
@@ -774,18 +773,14 @@ impl AppState {
             // so the in-flight create/discard resolves against a stale seq.
             return None;
         }
-        if state.draft.is_none() {
-            return None;
-        }
+        state.draft.as_ref()?;
         if state.dirty {
             state.pending_leave = Some(leave);
             let seq = state.save_seq;
             return Some(self.spawn_quick_reply_save(seq));
         }
         if discard_unedited && state.origin == QuickReplyOrigin::New && !state.user_edited {
-            let Some(draft_id) = state.draft_id().cloned() else {
-                return None;
-            };
+            let draft_id = state.draft_id().cloned()?;
             return Some(self.spawn_quick_reply_discard(draft_id, leave));
         }
         None

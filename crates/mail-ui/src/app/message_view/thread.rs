@@ -34,7 +34,8 @@ impl AppState {
         folder: StandardFolder,
         preserve_modal: bool,
     ) -> Task<Message> {
-        if self.shutting_down || (!preserve_modal && self.modal.is_some()) {
+        if self.shutting_down || (!preserve_modal && self.modal.is_some()) || self.onboarding_saving()
+        {
             return Task::none();
         }
         if self.surface == ActiveSurface::MessageView
@@ -415,13 +416,11 @@ impl AppState {
                 | ThreadTriageAction::MoveToTrash
                 | ThreadTriageAction::MarkNotJunk
         ) && !opens_modal;
-        if opens_modal || exits_immediately {
-            if let Some(task) = self.flush_quick_reply_before(
-                QuickReplyLeave::Triage(action),
-                exits_immediately,
-            ) {
-                return task;
-            }
+        if (opens_modal || exits_immediately)
+            && let Some(task) = self
+                .flush_quick_reply_before(QuickReplyLeave::Triage(action), exits_immediately)
+        {
+            return task;
         }
         if action == ThreadTriageAction::ExpungeFromTrash
             || (action == ThreadTriageAction::MoveToTrash && active_folder == StandardFolder::Trash)

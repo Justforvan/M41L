@@ -6,6 +6,7 @@
 
 mod mailbox;
 mod message_view;
+mod onboarding;
 mod preferences;
 mod sign_in;
 
@@ -18,6 +19,7 @@ use mail_core::domain::{
     AccountId, AttachmentId, DraftId, MessageId, ProviderKind, SenderIdentityId, StandardFolder,
     SyncInterval, ThreadId, TlsMode,
 };
+use mail_core::service::SetupProtocol;
 
 use super::mailbox_list::RowTriageControl;
 use super::modal::FocusTarget;
@@ -34,8 +36,60 @@ pub(crate) const SIGN_IN_IMAP_USER_ID: &str = "m41l-sign-in-imap-user";
 pub(crate) const SIGN_IN_SMTP_HOST_ID: &str = "m41l-sign-in-smtp-host";
 pub(crate) const SIGN_IN_SMTP_PORT_ID: &str = "m41l-sign-in-smtp-port";
 pub(crate) const SIGN_IN_SMTP_USER_ID: &str = "m41l-sign-in-smtp-user";
+pub(crate) const ONBOARDING_EMAIL_ID: &str = "m41l-onboarding-email";
+pub(crate) const ONBOARDING_PASSWORD_ID: &str = "m41l-onboarding-password";
+pub(crate) const ONBOARDING_IMAP_HOST_ID: &str = "m41l-onboarding-imap-host";
+pub(crate) const ONBOARDING_SMTP_HOST_ID: &str = "m41l-onboarding-smtp-host";
+pub(crate) const ONBOARDING_IMAP_PORT_ID: &str = "m41l-onboarding-imap-port";
+pub(crate) const ONBOARDING_SMTP_PORT_ID: &str = "m41l-onboarding-smtp-port";
+pub(crate) const ONBOARDING_IMAP_USER_ID: &str = "m41l-onboarding-imap-user";
+pub(crate) const ONBOARDING_SMTP_USER_ID: &str = "m41l-onboarding-smtp-user";
+pub(crate) const ONBOARDING_IMAP_PASSWORD_ID: &str = "m41l-onboarding-imap-password";
+pub(crate) const ONBOARDING_SMTP_PASSWORD_ID: &str = "m41l-onboarding-smtp-password";
 pub(crate) const MAILBOX_SEARCH_ID: &str = "m41l-mailbox-search";
 const SURFACE_BLUR_ID: &str = "m41l-surface-blur";
+
+/// Drops Iced widget focus so the surface focus model owns the next key event.
+pub(crate) fn blur_surface_focus() -> Task<Message> {
+    operation::focus(Id::new(SURFACE_BLUR_ID))
+}
+
+/// One visual-order keyboard stop on the Onboarding canvas or its help modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnboardingFocus {
+    Back,
+    ProviderHelp,
+    ProviderTile(ProviderKind),
+    ImapHost,
+    SmtpHost,
+    AdvancedToggle,
+    ShowTiles,
+    ImapPort,
+    SmtpPort,
+    ImapTls(TlsMode),
+    SmtpTls(TlsMode),
+    ImapUsername,
+    SmtpUsername,
+    ImapPassword,
+    SmtpPassword,
+    ImapEye,
+    SmtpEye,
+    Email,
+    Password,
+    PasswordHelp,
+    PasswordEye,
+    MismatchChip(ProviderKind),
+    Primary,
+    StatusRegion,
+    RowHelp(SetupProtocol),
+    EditDetails,
+    SaveHelp,
+    HelpClose,
+    HelpCopy,
+    HelpLink,
+    HelpDone,
+}
+
 
 /// One visual-order keyboard stop on the Sign In / Edit Account form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +184,7 @@ pub enum SurfaceFocus {
     Mailbox(MailboxFocus),
     MessageView(MessageViewFocus),
     Preferences(PreferencesFocus),
+    Onboarding(OnboardingFocus),
 }
 
 /// A rebuilt focus stop: its identity, activation message, and optional text widget id.
@@ -190,6 +245,7 @@ impl AppState {
             ActiveSurface::MailboxList => self.mailbox_focus_stops(),
             ActiveSurface::MessageView => self.message_view_focus_stops(),
             ActiveSurface::Preferences => self.preferences_focus_stops(),
+            ActiveSurface::Onboarding => self.onboarding_focus_stops(),
             ActiveSurface::Composer => Vec::new(),
         }
     }
@@ -238,6 +294,15 @@ impl AppState {
 
         let target = stops[index].target.clone();
         let text_id = stops[index].text_id.clone();
+        // Leaving the Email field reveals the advisory domain chip.
+        if matches!(
+            self.surface_focus,
+            Some(SurfaceFocus::Onboarding(OnboardingFocus::Email))
+        ) && let Some(session) = self.onboarding.as_mut()
+        {
+            session.email_touched = true;
+        }
+        self.mailbox.heading_focused = false;
         self.surface_focus = Some(target.clone());
         self.restored_focus = None;
         self.mirror_row_focus(&target);
@@ -259,7 +324,15 @@ impl AppState {
     }
 
     pub(crate) fn handle_surface_clear_focus(&mut self) -> Task<Message> {
+        if matches!(
+            self.surface_focus,
+            Some(SurfaceFocus::Onboarding(OnboardingFocus::Email))
+        ) && let Some(session) = self.onboarding.as_mut()
+        {
+            session.email_touched = true;
+        }
         self.surface_focus = None;
+        self.mailbox.heading_focused = false;
         self.mailbox.focused_thread_row = None;
         self.mailbox.focused_triage_control = None;
         self.mailbox.focused_draft_row = None;
@@ -270,10 +343,20 @@ impl AppState {
         Task::none()
     }
 
-    /// Layered Esc: modal, then floating menu, then active search before any focus cleanup.
+    /// Layered Esc: help modal, modal, floating menu, then active search before any focus cleanup.
     pub(crate) fn handle_surface_escape(&mut self) -> Task<Message> {
         if self.modal.is_some() {
             return self.handle_modal_dismissed();
+        }
+        if self.surface == ActiveSurface::Onboarding {
+            if self
+                .onboarding
+                .as_ref()
+                .is_some_and(|session| session.help.is_some())
+            {
+                return self.handle_onboarding_close_help();
+            }
+            return self.handle_onboarding_back();
         }
         if self.mailbox.floating_menu.is_some() {
             return self.handle_close_floating_menu();
@@ -303,6 +386,10 @@ impl AppState {
         };
         match stop.activate {
             Some(message) => self.update(message),
+            // Text and status stops keep Enter as the step's primary action on Onboarding.
+            None if self.surface == ActiveSurface::Onboarding => {
+                self.update(Message::OnboardingPrimaryPressed)
+            }
             None => Task::none(),
         }
     }

@@ -37,7 +37,6 @@ pub struct ProviderPreset {
     pub smtp_tls_mode: TlsMode,
     pub auto_saves_sent: bool,
     pub envelope_from_mode: EnvelopeFromMode,
-    pub require_icloud_smtp_domain: bool,
     pub folder_fallbacks: FolderFallbacks,
     pub hint: Option<&'static str>,
 }
@@ -57,7 +56,6 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
             smtp_tls_mode: TlsMode::RequiredStartTls,
             auto_saves_sent: true,
             envelope_from_mode: EnvelopeFromMode::SenderIdentity,
-            require_icloud_smtp_domain: true,
             folder_fallbacks: FolderFallbacks {
                 sent: "Sent Messages",
                 archive: "Archive",
@@ -78,7 +76,6 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
             smtp_tls_mode: TlsMode::ImplicitTls,
             auto_saves_sent: false,
             envelope_from_mode: EnvelopeFromMode::SenderIdentity,
-            require_icloud_smtp_domain: false,
             folder_fallbacks: FolderFallbacks {
                 sent: "Sent",
                 archive: "Archive",
@@ -99,7 +96,6 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
             smtp_tls_mode: TlsMode::RequiredStartTls,
             auto_saves_sent: true,
             envelope_from_mode: EnvelopeFromMode::SenderIdentity,
-            require_icloud_smtp_domain: false,
             folder_fallbacks: FolderFallbacks {
                 sent: "[Gmail]/Sent Mail",
                 archive: "[Gmail]/All Mail",
@@ -120,7 +116,6 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
             smtp_tls_mode: TlsMode::RequiredStartTls,
             auto_saves_sent: false,
             envelope_from_mode: EnvelopeFromMode::SenderIdentity,
-            require_icloud_smtp_domain: false,
             folder_fallbacks: FolderFallbacks {
                 sent: "Sent",
                 archive: "Archive",
@@ -153,7 +148,6 @@ mod tests {
         assert_eq!(icloud.smtp_tls_mode, TlsMode::RequiredStartTls);
         assert!(icloud.auto_saves_sent);
         assert_eq!(icloud.envelope_from_mode, EnvelopeFromMode::SenderIdentity);
-        assert!(icloud.require_icloud_smtp_domain);
         assert_eq!(
             icloud.folder_fallbacks,
             FolderFallbacks {
@@ -175,7 +169,6 @@ mod tests {
         assert_eq!(fastmail.smtp_tls_mode, TlsMode::ImplicitTls);
         assert!(!fastmail.auto_saves_sent);
         assert_eq!(fastmail.envelope_from_mode, EnvelopeFromMode::SenderIdentity);
-        assert!(!fastmail.require_icloud_smtp_domain);
         assert_eq!(
             fastmail.folder_fallbacks,
             FolderFallbacks {
@@ -197,7 +190,6 @@ mod tests {
         assert_eq!(gmail.smtp_tls_mode, TlsMode::RequiredStartTls);
         assert!(gmail.auto_saves_sent);
         assert_eq!(gmail.envelope_from_mode, EnvelopeFromMode::SenderIdentity);
-        assert!(!gmail.require_icloud_smtp_domain);
         assert_eq!(
             gmail.folder_fallbacks,
             FolderFallbacks {
@@ -219,7 +211,6 @@ mod tests {
         assert_eq!(custom.smtp_tls_mode, TlsMode::RequiredStartTls);
         assert!(!custom.auto_saves_sent);
         assert_eq!(custom.envelope_from_mode, EnvelopeFromMode::SenderIdentity);
-        assert!(!custom.require_icloud_smtp_domain);
         assert_eq!(
             custom.folder_fallbacks,
             FolderFallbacks {

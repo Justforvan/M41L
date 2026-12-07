@@ -2,7 +2,10 @@
 
 use rustls::pki_types::ServerName;
 
-use super::{AccountId, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval, TlsMode};
+use super::{
+    AccountId, AccountSummary, ProviderKind, SenderIdentityId, StandardFolder, SyncInterval,
+    TlsMode,
+};
 use crate::credentials::SecretString;
 use crate::error::CoreError;
 
@@ -235,7 +238,6 @@ pub fn validate_sender_identity_input(
 
 #[allow(clippy::too_many_arguments)]
 fn validate_connection_endpoints(
-    provider_kind: ProviderKind,
     display_name: &str,
     imap_host: &str,
     imap_port: u16,
@@ -277,16 +279,6 @@ fn validate_connection_endpoints(
         pw.validate()?;
     }
 
-    if provider_kind == ProviderKind::ICloud {
-        let valid_icloud_smtp = validate_email_address(smtp_user).is_ok()
-            && smtp_user.to_ascii_lowercase().ends_with("@icloud.com");
-        if !valid_icloud_smtp {
-            return Err(CoreError::Validation(
-                "iCloud SMTP username must end with @icloud.com",
-            ));
-        }
-    }
-
     Ok(())
 }
 
@@ -294,7 +286,6 @@ fn validate_connection_endpoints(
 pub fn validate_account_request(req: &AddAccountRequest) -> Result<(), CoreError> {
     validate_sender_identity_input(&req.display_name, &req.from_email)?;
     validate_connection_endpoints(
-        req.provider_kind,
         &req.display_name,
         &req.imap_host,
         req.imap_port,
@@ -312,7 +303,6 @@ pub fn validate_update_account_connection_request(
     req: &UpdateAccountConnectionRequest,
 ) -> Result<(), CoreError> {
     validate_connection_endpoints(
-        req.provider_kind,
         &req.display_name,
         &req.imap_host,
         req.imap_port,
@@ -323,4 +313,76 @@ pub fn validate_update_account_connection_request(
         &req.smtp_username,
         req.smtp_password.as_ref(),
     )
+}
+
+/// Builds the default Sender Identity display name from a login email's local part.
+///
+/// Drops everything from the first `+`, splits on `.`, `_`, and `-`, and uppercases tokens of
+/// two or more characters. A local part with no ASCII letters is kept verbatim.
+pub fn derive_display_name(email: &str) -> String {
+    let trimmed = email.trim();
+    let original_local = trimmed.split('@').next().unwrap_or("");
+    let token_source = original_local.split('+').next().unwrap_or("");
+
+    let mut name = token_source
+        .split(['.', '_', '-'])
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            let mut chars = token.chars();
+            match chars.next() {
+                Some(_) if chars.as_str().is_empty() => token.to_owned(),
+                Some(first) => {
+                    let mut out = String::new();
+                    out.push(first.to_ascii_uppercase());
+                    out.extend(chars);
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if !name.chars().any(|c| c.is_ascii_alphabetic()) {
+        name = original_local.to_owned();
+    }
+    name
+}
+
+/// Returns the `(display_name, from_email)` pair for a login email's default Sender Identity.
+pub fn derive_sender_identity(email: &str) -> (String, String) {
+    (derive_display_name(email), email.trim().to_owned())
+}
+
+/// Duplicate-account comparison key: trimmed and ASCII lowercased.
+pub fn normalize_account_address(address: &str) -> String {
+    address.trim().to_ascii_lowercase()
+}
+
+/// Returns `true` when `email` matches an existing Account's IMAP or SMTP login.
+///
+/// Sender Identities are deliberately excluded: an identity is not an Account login.
+pub fn is_duplicate_account(email: &str, accounts: &[AccountSummary]) -> bool {
+    let candidate = normalize_account_address(email);
+    accounts.iter().any(|account| {
+        normalize_account_address(&account.imap_username) == candidate
+            || normalize_account_address(&account.smtp_username) == candidate
+    })
+}
+
+/// Advisory hint for a valid consumer-domain address hosted by a different known preset.
+///
+/// Never blocks, marks a field invalid, or changes the provider by itself.
+pub fn consumer_domain_hint(email: &str) -> Option<ProviderKind> {
+    let trimmed = email.trim();
+    if validate_email_address(trimmed).is_err() {
+        return None;
+    }
+    let domain = trimmed.split('@').next_back()?.to_ascii_lowercase();
+    match domain.as_str() {
+        "icloud.com" => Some(ProviderKind::ICloud),
+        "fastmail.com" => Some(ProviderKind::Fastmail),
+        "gmail.com" => Some(ProviderKind::Gmail),
+        _ => None,
+    }
 }

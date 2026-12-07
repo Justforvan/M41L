@@ -11,8 +11,10 @@ use uuid::Uuid;
 
 pub use requests::{
     AccountPreferenceUpdate, AddAccountRequest, UpdateAccountConnectionRequest,
-    ValidatedRecipients, parse_recipient_lists, validate_account_request, validate_email_address,
-    validate_host, validate_sender_identity_input, validate_update_account_connection_request,
+    ValidatedRecipients, consumer_domain_hint, derive_display_name, derive_sender_identity,
+    is_duplicate_account, normalize_account_address, parse_recipient_lists,
+    validate_account_request, validate_email_address, validate_host,
+    validate_sender_identity_input, validate_update_account_connection_request,
 };
 
 /// Stable UUIDv7 identifier for a local mail account.

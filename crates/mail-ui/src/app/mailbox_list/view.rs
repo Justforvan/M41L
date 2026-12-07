@@ -87,6 +87,8 @@ impl AppState {
         })
         .style(move |_theme, status| header_trigger_style(folder_focused, status))
         .on_press(Message::ToggleFolderDropdown);
+        // Landing from Onboarding marks the folder heading as the focused element.
+        let folder_trigger = focus_ring(folder_trigger, self.mailbox.heading_focused);
 
         let is_syncing = self.is_active_scope_syncing();
 
@@ -282,11 +284,13 @@ impl AppState {
         }
 
         if self.mailbox_stream_skeleton_active() {
-            let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
-            if !is_syncing {
-                loading_col = loading_col.push(view_loading_status("Loading messages..."));
-            }
-            return loading_col.push(view_skeleton_rows()).into();
+            // AC-36: the syncing skeleton carries role=status and zero visible loading text.
+            return column![]
+                .spacing(tokens::SPACE_4)
+                .width(Fill)
+                .height(Fill)
+                .push(view_skeleton_rows())
+                .into();
         }
 
         if self.mailbox.page.total_count == 0 {
@@ -459,12 +463,12 @@ impl AppState {
 
     fn view_draft_stream_area(&self, icon_btn_size: f32, is_syncing: bool) -> Element<'_, Message> {
         if self.mailbox_stream_skeleton_active() {
-            let mut loading_col = column![].spacing(tokens::SPACE_4).width(Fill).height(Fill);
-            if !is_syncing {
-                loading_col =
-                    loading_col.push(view_loading_status("Loading drafts..."));
-            }
-            return loading_col.push(view_skeleton_rows()).into();
+            return column![]
+                .spacing(tokens::SPACE_4)
+                .width(Fill)
+                .height(Fill)
+                .push(view_skeleton_rows())
+                .into();
         }
 
         if self.mailbox.draft_page.total_count == 0 {

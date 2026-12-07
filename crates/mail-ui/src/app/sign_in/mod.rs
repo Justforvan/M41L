@@ -56,7 +56,8 @@ impl SignInForm {
         Self::new_add(false)
     }
 
-    /// Initializes Sign In for adding an additional account launched from Mailbox Preferences.
+    /// Retained v1 add form used by regression tests; the user-facing add flow is Onboarding.
+    #[cfg(test)]
     pub fn for_add_from_preferences() -> Self {
         Self::new_add(true)
     }
@@ -307,6 +308,7 @@ impl AppState {
         if self.sign_in.connecting || self.snapshot.accounts.is_empty() {
             return Task::none();
         }
+        self.onboarding = None;
         let return_to_preferences = matches!(
             self.sign_in.mode,
             SignInMode::Edit { .. }
@@ -344,6 +346,7 @@ impl AppState {
                         return_to_preferences: true
                     }
                 );
+                self.onboarding = None;
                 if self.snapshot.settings.default_account_id.is_none() {
                     self.snapshot.settings.default_account_id = Some(summary.account_id.clone());
                 }

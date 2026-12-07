@@ -7,6 +7,7 @@ mod focus;
 mod mailbox_list;
 mod message_view;
 mod modal;
+mod onboarding;
 mod outbox;
 mod preferences;
 mod sign_in;
@@ -34,7 +35,7 @@ use mail_core::domain::{
     ThreadDetail, ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
-use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal};
+use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal, SetupProtocol};
 use mail_render::document::EmailDocumentSession;
 use mail_render::links::MailtoTarget;
 
@@ -45,6 +46,7 @@ use self::focus::SurfaceFocus;
 use self::mailbox_list::MailboxListState;
 use self::message_view::{AttachmentActionError, BodyFetchError, MessageViewState, QuickReplyOrigin};
 use self::modal::{ConfirmationModal, FocusTarget};
+use self::onboarding::{EntrySurface, HelpLink, HelpTrigger, OnboardingSession};
 use self::preferences::{AccountRowStatus, IdentityDraft};
 use self::sign_in::SignInForm;
 use crate::theme::tokens;
@@ -63,6 +65,7 @@ pub(crate) enum TitleBarPressOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSurface {
     SignIn,
+    Onboarding,
     MailboxList,
     MessageView,
     Composer,
@@ -84,6 +87,7 @@ pub struct AppState {
     surface: ActiveSurface,
     sign_in: SignInForm,
     sign_in_seq: u64,
+    onboarding: Option<OnboardingSession>,
     error_banner: Option<String>,
     snapshot_seq: u64,
     shutting_down: bool,
@@ -157,6 +161,30 @@ pub enum Message {
     CancelSignIn,
     AddAccountCompleted(u64, Result<AccountSummary, String>),
     UpdateAccountCompleted(u64, Result<AccountSummary, String>),
+    OnboardingProviderSelected(ProviderKind),
+    OnboardingShowProviderTiles,
+    OnboardingCustomHostChanged(SetupProtocol, String),
+    OnboardingCustomPortChanged(SetupProtocol, String),
+    OnboardingCustomTlsSelected(SetupProtocol, TlsMode),
+    OnboardingCustomUsernameChanged(SetupProtocol, String),
+    OnboardingCustomPasswordChanged(SetupProtocol, SecretString),
+    OnboardingToggleAdvanced,
+    OnboardingToggleProtocolPasswordVisibility(SetupProtocol),
+    OnboardingEmailChanged(String),
+    OnboardingPasswordChanged(SecretString),
+    OnboardingTogglePasswordVisibility,
+    OnboardingMismatchChipPressed,
+    OnboardingPrimaryPressed,
+    OnboardingBack,
+    OnboardingEditDetails,
+    OnboardingOpenHelp(HelpTrigger),
+    OnboardingCloseHelp,
+    OnboardingCopyEmail,
+    OnboardingCopiedTimeout,
+    OnboardingOpenExternalLink(HelpLink),
+    OnboardingProtocolTested(u64, SetupProtocol, Result<(), CoreError>),
+    OnboardingSaveCompleted(u64, Result<AccountSummary, CoreError>),
+    OnboardingInboxPressed,
     OpenPreferences,
     BackToInbox,
     OpenAddAccount,
@@ -335,17 +363,25 @@ pub enum Message {
 impl AppState {
     /// Initializes `AppState` directly from the pre-loaded `CoreHandle` and initial SQLite snapshot.
     pub fn new(core: Arc<CoreHandle>, snapshot: AppSnapshot) -> (Self, Task<Message>) {
-        let surface = if snapshot.accounts.is_empty() {
-            ActiveSurface::SignIn
+        let first_run = snapshot.accounts.is_empty();
+        let surface = if first_run {
+            ActiveSurface::Onboarding
         } else {
             ActiveSurface::MailboxList
         };
+        let onboarding = first_run.then(|| {
+            OnboardingSession::new(
+                self::onboarding::SessionMode::FirstRun,
+                EntrySurface::ColdLaunch,
+            )
+        });
         let mut state = Self {
             core,
             snapshot,
             surface,
             sign_in: SignInForm::new(),
             sign_in_seq: 0,
+            onboarding,
             error_banner: None,
             snapshot_seq: 0,
             shutting_down: false,
@@ -384,6 +420,12 @@ impl AppState {
         } else {
             Task::none()
         };
+        // First run lands on the Welcome primary.
+        if state.surface == ActiveSurface::Onboarding {
+            state.surface_focus = Some(focus::SurfaceFocus::Onboarding(
+                focus::OnboardingFocus::Primary,
+            ));
+        }
         let window_task = window::oldest().map(Message::WindowIdResolved);
         (state, Task::batch([init_task, window_task]))
     }
@@ -465,6 +507,7 @@ impl AppState {
         }
         match self.surface {
             ActiveSurface::SignIn => self.sign_in.connecting,
+            ActiveSurface::Onboarding => false,
             ActiveSurface::MailboxList => {
                 self.is_active_scope_syncing() || self.is_mailbox_loading()
             }

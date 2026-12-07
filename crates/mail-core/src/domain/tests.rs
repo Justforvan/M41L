@@ -3,10 +3,11 @@ use serde::de::IntoDeserializer;
 use serde::de::value::Error as DeError;
 
 use super::{
-    AccountId, AddAccountRequest, ProviderKind, SenderIdentityId, TlsMode,
-    UpdateAccountConnectionRequest, parse_recipient_lists, validate_account_request,
-    validate_email_address, validate_host, validate_sender_identity_input,
-    validate_update_account_connection_request,
+    AccountId, AccountSummary, AddAccountRequest, EnvelopeFromMode, ProviderKind, SenderIdentityId,
+    SyncInterval, TlsMode, UpdateAccountConnectionRequest, consumer_domain_hint,
+    derive_display_name, derive_sender_identity, is_duplicate_account, normalize_account_address,
+    parse_recipient_lists, validate_account_request, validate_email_address, validate_host,
+    validate_sender_identity_input, validate_update_account_connection_request,
 };
 use crate::credentials::SecretString;
 use crate::error::CoreError;
@@ -52,33 +53,17 @@ fn id_deserialization_validates_uuids() {
 }
 
 #[test]
-fn icloud_smtp_username_requires_at_icloud_com() {
+fn icloud_custom_domain_login_is_accepted_locally() {
     let mut req = sample_icloud_request();
     assert!(validate_account_request(&req).is_ok());
 
+    // Provider choice wins: a custom-domain Apple ID login is not a local validation failure.
+    req.smtp_username = String::from("alice@custom.example");
+    req.imap_username = String::from("alice@custom.example");
+    assert!(validate_account_request(&req).is_ok());
+
     req.smtp_username = String::from("alice");
-    assert_eq!(
-        validate_account_request(&req),
-        Err(CoreError::Validation(
-            "iCloud SMTP username must end with @icloud.com"
-        ))
-    );
-
-    req.smtp_username = String::from("alice@example.com");
-    assert_eq!(
-        validate_account_request(&req),
-        Err(CoreError::Validation(
-            "iCloud SMTP username must end with @icloud.com"
-        ))
-    );
-
-    req.smtp_username = String::from("@icloud.com");
-    assert_eq!(
-        validate_account_request(&req),
-        Err(CoreError::Validation(
-            "iCloud SMTP username must end with @icloud.com"
-        ))
-    );
+    assert!(validate_account_request(&req).is_ok());
 }
 
 #[test]
@@ -263,14 +248,9 @@ fn validates_update_account_connection_and_sender_identity_inputs() {
         ))
     );
 
-    let mut bad_icloud = base.clone();
-    bad_icloud.smtp_username = String::from("alice@custom.example");
-    assert_eq!(
-        validate_update_account_connection_request(&bad_icloud),
-        Err(CoreError::Validation(
-            "iCloud SMTP username must end with @icloud.com"
-        ))
-    );
+    let mut custom_domain_icloud = base.clone();
+    custom_domain_icloud.smtp_username = String::from("alice@custom.example");
+    assert!(validate_update_account_connection_request(&custom_domain_icloud).is_ok());
 
     let mut bad_host = base.clone();
     bad_host.imap_host = String::from("bad host");
@@ -408,4 +388,118 @@ fn recipient_lists_keep_quoted_separators_and_reject_multiple_angle_addrs() {
         ),
         Err(CoreError::Validation("Invalid Cc"))
     );
+}
+
+fn sample_account(imap_username: &str, smtp_username: &str) -> AccountSummary {
+    AccountSummary {
+        account_id: AccountId::new_v7(),
+        display_name: String::from("Personal"),
+        provider_kind: ProviderKind::ICloud,
+        imap_host: String::from("imap.mail.me.com"),
+        imap_port: 993,
+        imap_tls_mode: TlsMode::ImplicitTls,
+        imap_username: String::from(imap_username),
+        smtp_host: String::from("smtp.mail.me.com"),
+        smtp_port: 587,
+        smtp_tls_mode: TlsMode::RequiredStartTls,
+        smtp_username: String::from(smtp_username),
+        auto_saves_sent: true,
+        envelope_from_mode: EnvelopeFromMode::SenderIdentity,
+        sync_interval: SyncInterval::Minutes5,
+        notifications_enabled: true,
+        sender_identities: Vec::new(),
+        folder_mappings: Vec::new(),
+        remote_folders: Vec::new(),
+        initial_sync_completed: true,
+    }
+}
+
+#[test]
+fn derive_display_name_table_and_identity_invariant() {
+    let cases = [
+        ("m41.hello@icloud.com", "M41 Hello"),
+        ("john+news@gmail.com", "John"),
+        ("x@fastmail.com", "x"),
+        ("4m41@domain.example", "4m41"),
+        ("+tag@domain.example", "+tag"),
+        ("  m41.hello@icloud.com  ", "M41 Hello"),
+        ("first.last_name-here@example.com", "First Last Name Here"),
+        ("a@example.com", "a"),
+    ];
+    for (email, expected) in cases {
+        assert_eq!(derive_display_name(email), expected, "email {email}");
+        let (name, from_email) = derive_sender_identity(email);
+        assert_eq!(name, expected);
+        assert_eq!(from_email, email.trim());
+        assert!(
+            validate_sender_identity_input(&name, &from_email).is_ok(),
+            "derived identity must validate for {email}"
+        );
+    }
+
+    // Every valid bare address derives a non-empty identity that passes the identity validator.
+    for local in ["a", "ab", "a.b", "a_b", "a-b", "4m41", "+tag", "x.y+news"] {
+        let email = format!("{local}@domain.example");
+        assert!(
+            validate_email_address(&email).is_ok(),
+            "{email} must be valid"
+        );
+        let (name, from_email) = derive_sender_identity(&email);
+        assert!(!name.trim().is_empty(), "{email} derived an empty name");
+        assert!(validate_sender_identity_input(&name, &from_email).is_ok());
+    }
+}
+
+#[test]
+fn duplicate_normalization_compares_login_usernames_only() {
+    assert_eq!(
+        normalize_account_address("  Alice@ICloud.COM "),
+        "alice@icloud.com"
+    );
+    let accounts = vec![
+        sample_account("alice@icloud.com", "alice@icloud.com"),
+        sample_account("bob@example.com", "bob-smtp@example.com"),
+    ];
+    assert!(is_duplicate_account(" ALICE@icloud.COM ", &accounts));
+    assert!(is_duplicate_account("bob-smtp@example.com", &accounts));
+    assert!(!is_duplicate_account("carol@example.com", &accounts));
+    assert!(!is_duplicate_account("alice@icloud.com", &[]));
+
+    // A Sender Identity match alone is not an Account login duplicate.
+    let mut identity_only = sample_account("login@example.com", "login@example.com");
+    identity_only.sender_identities.push(super::SenderIdentity {
+        identity_id: SenderIdentityId::new_v7(),
+        account_id: identity_only.account_id.clone(),
+        display_name: String::from("Support"),
+        email_address: String::from("support@m41domain.example"),
+        is_default: false,
+    });
+    assert!(!is_duplicate_account(
+        "support@m41domain.example",
+        std::slice::from_ref(&identity_only)
+    ));
+    assert!(is_duplicate_account(
+        "LOGIN@example.com",
+        &[sample_account("login@example.com", "login@example.com")]
+    ));
+}
+
+#[test]
+fn consumer_domain_hint_is_advisory_and_valid_email_only() {
+    assert_eq!(
+        consumer_domain_hint("user@icloud.com"),
+        Some(ProviderKind::ICloud)
+    );
+    assert_eq!(
+        consumer_domain_hint(" User@Fastmail.COM "),
+        Some(ProviderKind::Fastmail)
+    );
+    assert_eq!(
+        consumer_domain_hint("user@gmail.com"),
+        Some(ProviderKind::Gmail)
+    );
+    assert_eq!(consumer_domain_hint("user@custom.example"), None);
+    assert_eq!(consumer_domain_hint("user@m41domain.example"), None);
+    assert_eq!(consumer_domain_hint("not-an-email"), None);
+    assert_eq!(consumer_domain_hint(""), None);
 }

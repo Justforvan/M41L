@@ -550,11 +550,11 @@ mod tests {
         assert_eq!(parse_frame(b"\n"), Err(FrameError::Empty));
         assert_eq!(parse_frame(b"not json\n"), Err(FrameError::InvalidJson));
         assert_eq!(
-            parse_frame(br#"{"type":"unknown"}"#.iter().copied().chain([b'\n']).collect::<Vec<_>>().as_slice()),
+            parse_frame(br#"{"type":"unknown"}"#.iter().copied().chain(*b"\n").collect::<Vec<_>>().as_slice()),
             Err(FrameError::UnknownType)
         );
         assert_eq!(
-            parse_frame(br#"{"type":"open_thread","thread_id":"nope"}"#.iter().copied().chain([b'\n']).collect::<Vec<_>>().as_slice()),
+            parse_frame(br#"{"type":"open_thread","thread_id":"nope"}"#.iter().copied().chain(*b"\n").collect::<Vec<_>>().as_slice()),
             Err(FrameError::InvalidThreadId)
         );
         let too_long = vec![b'a'; MAX_FRAME_BYTES + 1];

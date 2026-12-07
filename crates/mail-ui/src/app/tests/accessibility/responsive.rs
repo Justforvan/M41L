@@ -54,6 +54,15 @@ fn folder_grid_and_hit_target_contract_matches_the_v1_floor() {
         11.0
     );
     assert_eq!(tokens::html_image_max_width(640.0), 540.0);
+
+    // Onboarding: the 440px canvas fits the 640px floor with 20px gutters, and the help modal
+    // shrinks to viewport minus 32px.
+    assert_eq!(tokens::CANVAS_MAX_AUTH, 440.0);
+    assert_eq!(tokens::fluid_gutter_x(640.0), 20.0);
+    let floor_canvas = 640.0 - 2.0 * tokens::fluid_gutter_x(640.0);
+    assert!(floor_canvas >= tokens::CANVAS_MAX_AUTH);
+    let floor_modal = 640.0 - 32.0;
+    assert!(tokens::MODAL_MAX_WIDTH <= floor_modal);
 }
 
 #[test]

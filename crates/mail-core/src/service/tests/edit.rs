@@ -183,7 +183,7 @@ async fn update_account_connection_blank_and_new_password_verification_validatio
         Err(CoreError::MissingCredentials { .. })
     ));
 
-    // Validation failure (iCloud non-@icloud.com smtp_username) blocks network/keyring/DB.
+    // Validation failure (blank IMAP username) blocks network/keyring/DB.
     let invalid_req = UpdateAccountConnectionRequest {
         account_id: added.account_id.clone(),
         provider_kind: ProviderKind::ICloud,
@@ -191,7 +191,7 @@ async fn update_account_connection_blank_and_new_password_verification_validatio
         imap_host: String::from("imap.mail.me.com"),
         imap_port: 993,
         imap_tls_mode: TlsMode::ImplicitTls,
-        imap_username: String::from("alice"),
+        imap_username: String::from("   "),
         imap_password: None,
         smtp_host: String::from("smtp.mail.me.com"),
         smtp_port: 587,
@@ -201,7 +201,7 @@ async fn update_account_connection_blank_and_new_password_verification_validatio
     };
     assert_eq!(
         core.update_account_connection(invalid_req).await.unwrap_err(),
-        CoreError::Validation("iCloud SMTP username must end with @icloud.com")
+        CoreError::Validation("IMAP username is required")
     );
     assert!(imap.calls().is_empty());
     assert!(smtp.calls().is_empty());

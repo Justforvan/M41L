@@ -7,7 +7,7 @@ use mail_core::domain::{MailboxScope, StandardFolder, ThreadListPage};
 
 use super::FloatingMenu;
 use crate::app::modal::FocusTarget;
-use crate::app::{ActiveSurface, AppState, Message, sign_in};
+use crate::app::{AppState, Message};
 
 impl AppState {
     pub(in crate::app) fn handle_toggle_folder_dropdown(&mut self) -> Task<Message> {
@@ -286,10 +286,8 @@ impl AppState {
         }
         self.restored_focus = None;
         self.inspecting_removal = None;
-        self.reset_sign_in(sign_in::SignInForm::new());
         self.error_banner = None;
-        self.surface = ActiveSurface::SignIn;
-        Task::none()
+        self.start_add_account_onboarding(crate::app::onboarding::EntrySurface::AvatarAdd)
     }
 
     pub(in crate::app) fn handle_compose_requested(&mut self) -> Task<Message> {

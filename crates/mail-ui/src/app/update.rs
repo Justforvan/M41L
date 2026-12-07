@@ -168,6 +168,56 @@ impl AppState {
             Message::UpdateAccountCompleted(seq, result) => {
                 self.handle_update_account_completed(seq, result)
             }
+            Message::OnboardingProviderSelected(kind) => {
+                self.handle_onboarding_provider_selected(kind)
+            }
+            Message::OnboardingShowProviderTiles => self.handle_onboarding_show_provider_tiles(),
+            Message::OnboardingCustomHostChanged(protocol, value) => {
+                self.handle_onboarding_custom_host_changed(protocol, value)
+            }
+            Message::OnboardingCustomPortChanged(protocol, value) => {
+                self.handle_onboarding_custom_port_changed(protocol, value)
+            }
+            Message::OnboardingCustomTlsSelected(protocol, mode) => {
+                self.handle_onboarding_custom_tls_selected(protocol, mode)
+            }
+            Message::OnboardingCustomUsernameChanged(protocol, value) => {
+                self.handle_onboarding_custom_username_changed(protocol, value)
+            }
+            Message::OnboardingCustomPasswordChanged(protocol, value) => {
+                self.handle_onboarding_custom_password_changed(protocol, value)
+            }
+            Message::OnboardingToggleAdvanced => self.handle_onboarding_toggle_advanced(),
+            Message::OnboardingToggleProtocolPasswordVisibility(protocol) => {
+                self.handle_onboarding_toggle_protocol_password_visibility(protocol)
+            }
+            Message::OnboardingEmailChanged(value) => self.handle_onboarding_email_changed(value),
+            Message::OnboardingPasswordChanged(value) => {
+                self.handle_onboarding_password_changed(value)
+            }
+            Message::OnboardingTogglePasswordVisibility => {
+                self.handle_onboarding_toggle_password_visibility()
+            }
+            Message::OnboardingMismatchChipPressed => {
+                self.handle_onboarding_mismatch_chip_pressed()
+            }
+            Message::OnboardingPrimaryPressed => self.handle_onboarding_primary_pressed(),
+            Message::OnboardingBack => self.handle_onboarding_back(),
+            Message::OnboardingEditDetails => self.handle_onboarding_edit_details(),
+            Message::OnboardingOpenHelp(trigger) => self.handle_onboarding_open_help(trigger),
+            Message::OnboardingCloseHelp => self.handle_onboarding_close_help(),
+            Message::OnboardingCopyEmail => self.handle_onboarding_copy_email(),
+            Message::OnboardingCopiedTimeout => self.handle_onboarding_copied_timeout(),
+            Message::OnboardingOpenExternalLink(link) => {
+                self.handle_onboarding_open_external_link(link)
+            }
+            Message::OnboardingProtocolTested(attempt, protocol, result) => {
+                self.handle_onboarding_protocol_tested(attempt, protocol, result)
+            }
+            Message::OnboardingSaveCompleted(attempt, result) => {
+                self.handle_onboarding_save_completed(attempt, result)
+            }
+            Message::OnboardingInboxPressed => self.handle_onboarding_inbox_pressed(),
             Message::OpenPreferences => {
                 if self.modal.is_some() {
                     return Task::none();

@@ -10,6 +10,7 @@ use mail_core::service::CoreEvent;
 
 use super::{boot_test_core, drive_output, dummy_account};
 use crate::app::modal::{ConfirmationModal, FocusTarget, ModalFocus};
+use crate::app::onboarding::{SessionMode, Step};
 use crate::app::preferences::AccountRowStatus;
 use crate::app::sign_in::SignInMode;
 use crate::app::{ActiveSurface, AppState, Message};
@@ -165,18 +166,18 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
     let reload_b_msg = drive_output(reload_after_b).await;
     let _ = state.update(reload_b_msg);
 
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    // AC-40: removing the last Account returns to Onboarding Welcome at 1/5.
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    let session = state.onboarding.as_ref().expect("first-run session");
+    assert_eq!(session.mode, SessionMode::FirstRun);
+    assert_eq!(session.step, Step::Welcome);
+    assert_eq!(session.step_index(), 1);
+    assert_eq!(session.total(), 5);
     assert!(state.modal.is_none());
     assert!(state.restored_focus.is_none());
     assert!(state.inspecting_removal.is_none());
     assert!(state.snapshot.accounts.is_empty());
     assert_eq!(state.snapshot.settings.default_account_id, None);
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: false
-        }
-    );
     assert!(state.sign_in.display_name.is_empty());
     assert!(state.account_statuses.is_empty());
     assert!(state.expanded_identities.is_empty());
@@ -184,22 +185,28 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
     assert!(creds.is_empty());
     drop(state.view());
 
-    // A second CoreEvent::AccountRemoved after already transitioning to empty SignIn must NOT
-    // wipe typed credentials, error_banner, or sign_in_seq.
-    let _ = state.update(Message::EmailChanged(String::from("fresh@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("typed-secret")));
-    let _ = state.update(Message::DisplayNameChanged(String::from("Fresh")));
-    state.error_banner = Some(String::from("Keep this error"));
-    let seq_before_dup = state.sign_in_seq;
+    // A repeated AccountRemoved keeps the same clean Welcome session.
+    let attempt_before = state
+        .onboarding
+        .as_ref()
+        .map(|session| session.connection_attempt_id);
     let _ = state.update(Message::CoreControl(CoreEvent::AccountRemoved(
         acct_b.account_id.clone(),
     )));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
-    assert_eq!(state.sign_in.email, "fresh@icloud.com");
-    assert_eq!(state.sign_in.password.expose_secret(), "typed-secret");
-    assert_eq!(state.sign_in.display_name, "Fresh");
-    assert_eq!(state.error_banner.as_deref(), Some("Keep this error"));
-    assert_eq!(state.sign_in_seq, seq_before_dup);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    assert!(
+        state
+            .onboarding
+            .as_ref()
+            .is_some_and(|session| session.step == Step::Welcome)
+    );
+    assert_eq!(
+        state
+            .onboarding
+            .as_ref()
+            .map(|session| session.connection_attempt_id),
+        attempt_before
+    );
 
     // CoreEvent::AccountRemoved during SignInMode::Edit (2 -> 1) resets SignInForm and returns to Preferences.
     let acct_x = dummy_account();
@@ -307,7 +314,7 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
             outbox_items: Vec::new(),
         }),
     ));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert!(state.modal.is_none());
     assert!(state.inspecting_removal.is_none());
     assert!(state.restored_focus.is_none());
@@ -334,13 +341,13 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
         seq_before_c,
         Ok(stale_snap_before_c),
     ));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert!(state.snapshot.accounts.is_empty());
     assert!(state.account_statuses.is_empty());
     assert!(state.expanded_identities.is_empty());
     let reload_c_msg = drive_output(reload_after_c).await;
     let _ = state.update(reload_c_msg);
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert!(state.snapshot.accounts.is_empty());
 
     core.shutdown().await.expect("shutdown");
@@ -348,8 +355,8 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
 }
 
 #[tokio::test]
-async fn one_to_zero_removal_during_add_account_preserves_in_progress_form() {
-    let (root, _paths, _creds, core) = boot_test_core("remove-during-add", Ok(()), Ok(())).await;
+async fn one_to_zero_removal_during_add_account_returns_welcome() {
+    let (root, _paths, creds, core) = boot_test_core("remove-during-add", Ok(()), Ok(())).await;
     let acct = dummy_account();
     let acct_id = acct.account_id.clone();
     let initial_snap = AppSnapshot {
@@ -358,57 +365,30 @@ async fn one_to_zero_removal_during_add_account_preserves_in_progress_form() {
             default_account_id: Some(acct_id.clone()),
             updated_at_ms: 1,
         },
-        accounts: vec![acct.clone()],
+        accounts: vec![acct],
         outbox_items: Vec::new(),
     };
     let (mut state, _) = AppState::new(Arc::clone(&core), initial_snap);
 
-    // 1) CoreEvent::AccountRemoved (1 -> 0) during SignInMode::Add { return_to_preferences: true }
-    //    flips return_to_preferences to false without wiping typed fields, error_banner, or sign_in_seq.
+    // Start the four-step Add Account flow at Provider, then lose the only Account.
     let _ = state.update(Message::OpenPreferences);
     let _ = state.update(Message::OpenAddAccount);
-    assert_eq!(state.surface, ActiveSurface::SignIn);
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: true
-        }
-    );
-    let _ = state.update(Message::EmailChanged(String::from("new@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("draft-secret")));
-    let _ = state.update(Message::DisplayNameChanged(String::from("Work Draft")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "work@m41domain.example",
-    )));
-    state.error_banner = Some(String::from("Auth rejected: imap.mail.me.com:993"));
-    let seq_before_event = state.sign_in_seq;
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    assert!(state.onboarding.as_ref().is_some_and(|session| {
+        session.mode == SessionMode::AddAccount && session.step == Step::Provider
+    }));
 
     let _ = state.update(Message::CoreControl(CoreEvent::AccountRemoved(acct_id)));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert!(state.snapshot.accounts.is_empty());
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: false
-        }
-    );
-    assert_eq!(state.sign_in.email, "new@icloud.com");
-    assert_eq!(state.sign_in.password.expose_secret(), "draft-secret");
-    assert_eq!(state.sign_in.display_name, "Work Draft");
-    assert_eq!(state.sign_in.from_email, "work@m41domain.example");
-    assert_eq!(
-        state.error_banner.as_deref(),
-        Some("Auth rejected: imap.mail.me.com:993")
-    );
-    assert_eq!(state.sign_in_seq, seq_before_event);
+    let session = state.onboarding.as_ref().expect("first-run session");
+    assert_eq!(session.mode, SessionMode::FirstRun);
+    assert_eq!(session.step, Step::Welcome);
+    assert_eq!(session.step_index(), 1);
+    assert!(creds.is_empty());
 
-    // 2) Empty SnapshotLoaded(Ok) arriving directly during SignInMode::Add { return_to_preferences: true }
-    //    also transitions return_to_preferences to false while preserving fields, auth banner, and sign_in_seq.
-    state.snapshot.accounts.push(acct);
-    state.sign_in.mode = SignInMode::Add {
-        return_to_preferences: true,
-    };
-    let seq_before_snap = state.sign_in_seq;
+    // An empty SnapshotLoaded(Ok) keeps the single Welcome session and clears the banner.
+    state.error_banner = Some(String::from("Storage read failed"));
     let _ = state.update(Message::SnapshotLoaded(
         state.snapshot_seq,
         Ok(AppSnapshot {
@@ -421,42 +401,13 @@ async fn one_to_zero_removal_during_add_account_preserves_in_progress_form() {
             outbox_items: Vec::new(),
         }),
     ));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
-    assert!(state.snapshot.accounts.is_empty());
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: false
-        }
-    );
-    assert_eq!(state.sign_in.email, "new@icloud.com");
-    assert_eq!(state.sign_in.password.expose_secret(), "draft-secret");
-    assert_eq!(state.sign_in.display_name, "Work Draft");
-    assert_eq!(state.sign_in.from_email, "work@m41domain.example");
-    assert_eq!(
-        state.error_banner.as_deref(),
-        Some("Auth rejected: imap.mail.me.com:993")
-    );
-    assert_eq!(state.sign_in_seq, seq_before_snap);
-
-    // Storage read failure banner still clears once an empty SnapshotLoaded(Ok) succeeds.
-    state.error_banner = Some(String::from("Storage read failed"));
-    let _ = state.update(Message::SnapshotLoaded(
-        state.snapshot_seq,
-        Ok(AppSnapshot {
-            settings: AppSettings {
-                global_notifications_enabled: true,
-                default_account_id: None,
-                updated_at_ms: 3,
-            },
-            accounts: Vec::new(),
-            outbox_items: Vec::new(),
-        }),
-    ));
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    assert!(state.onboarding.as_ref().is_some_and(|session| {
+        session.mode == SessionMode::FirstRun && session.step == Step::Welcome
+    }));
     assert_eq!(state.error_banner, None);
-    assert_eq!(state.sign_in.email, "new@icloud.com");
-    assert_eq!(state.sign_in_seq, seq_before_snap);
+    let _ = state.view();
 
     core.shutdown().await.expect("shutdown");
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(root);
 }

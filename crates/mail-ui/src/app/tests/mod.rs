@@ -8,6 +8,7 @@ mod message_view_attachments;
 mod message_view_html;
 mod modal;
 mod modal_trash;
+mod onboarding;
 mod notifications;
 mod outbox;
 mod preferences;
@@ -17,6 +18,7 @@ mod sign_in;
 mod triage_ui;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use iced::futures::StreamExt;
@@ -32,15 +34,25 @@ use mail_core::storage_paths::AppPaths;
 
 use super::Message;
 
-struct MockImap(StdMutex<Result<(), CoreError>>);
+struct MockImap {
+    result: StdMutex<Result<(), CoreError>>,
+    calls: AtomicUsize,
+}
 
 impl MockImap {
     fn new(res: Result<(), CoreError>) -> Self {
-        Self(StdMutex::new(res))
+        Self {
+            result: StdMutex::new(res),
+            calls: AtomicUsize::new(0),
+        }
     }
 
     fn set(&self, res: Result<(), CoreError>) {
-        *self.0.lock().expect("lock") = res;
+        *self.result.lock().expect("lock") = res;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 }
 
@@ -49,20 +61,31 @@ impl ImapBackend for MockImap {
         &'a self,
         _params: &'a ConnectionParams,
     ) -> BoxFuture<'a, Result<(), CoreError>> {
-        let res = self.0.lock().expect("lock").clone();
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let res = self.result.lock().expect("lock").clone();
         Box::pin(async move { res })
     }
 }
 
-struct MockSmtp(StdMutex<Result<(), CoreError>>);
+struct MockSmtp {
+    result: StdMutex<Result<(), CoreError>>,
+    calls: AtomicUsize,
+}
 
 impl MockSmtp {
     fn new(res: Result<(), CoreError>) -> Self {
-        Self(StdMutex::new(res))
+        Self {
+            result: StdMutex::new(res),
+            calls: AtomicUsize::new(0),
+        }
     }
 
     fn set(&self, res: Result<(), CoreError>) {
-        *self.0.lock().expect("lock") = res;
+        *self.result.lock().expect("lock") = res;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 }
 
@@ -71,7 +94,8 @@ impl SmtpBackend for MockSmtp {
         &'a self,
         _params: &'a ConnectionParams,
     ) -> BoxFuture<'a, Result<(), CoreError>> {
-        let res = self.0.lock().expect("lock").clone();
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let res = self.result.lock().expect("lock").clone();
         Box::pin(async move { res })
     }
 }
@@ -157,6 +181,12 @@ async fn drive_output(task_val: iced::Task<Message>) -> Message {
         Action::Output(msg) => msg,
         other => panic!("expected Action::Output, got {other:?}"),
     }
+}
+
+fn pending_sync_account() -> AccountSummary {
+    let mut account = dummy_account();
+    account.initial_sync_completed = false;
+    account
 }
 
 fn dummy_account() -> AccountSummary {

@@ -47,6 +47,14 @@ fn tab_cycles_forward_and_shift_tab_reverses_on_every_surface() {
             ActiveSurface::SignIn
         },
         {
+            state.surface = ActiveSurface::Onboarding;
+            state.onboarding = Some(crate::app::onboarding::OnboardingSession::new(
+                crate::app::onboarding::SessionMode::FirstRun,
+                crate::app::onboarding::EntrySurface::ColdLaunch,
+            ));
+            ActiveSurface::Onboarding
+        },
+        {
             state.surface = ActiveSurface::MailboxList;
             state.mailbox.page_loaded = true;
             state.mailbox.page = ThreadListPage {
@@ -127,7 +135,16 @@ fn enter_activation_matches_click_and_disabled_stops_are_skipped() {
     state.surface = ActiveSurface::Preferences;
     state.surface_focus = Some(SurfaceFocus::Preferences(PreferencesFocus::AddAccount));
     let _ = state.update(Message::SurfaceActivateFocus);
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    assert_eq!(
+        state.onboarding.as_ref().map(|session| session.mode),
+        Some(crate::app::onboarding::SessionMode::AddAccount)
+    );
+
+    // Leave Onboarding so the Sign In stop checks below run on their own surface.
+    state.onboarding = None;
+    state.surface = ActiveSurface::SignIn;
+    state.sign_in = SignInForm::new();
 
     // A disabled Connect stop is skipped; all Sign In stops disappear while connecting.
     state.sign_in.connecting = true;

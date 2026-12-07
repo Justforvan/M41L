@@ -9,8 +9,18 @@ use mail_core::service::CoreEvent;
 
 use super::{boot_controllable_test_core, drive_output, dummy_account};
 use crate::app::preferences::AccountRowStatus;
-use crate::app::sign_in::SignInMode;
+use crate::app::sign_in::{SignInForm, SignInMode};
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
+
+/// Opens the retained v1 add form the way the pre-6-1 `+` handler did.
+///
+/// The user-facing add path is now Onboarding; these tests keep the v1 form and its
+/// Preferences return path under regression.
+fn open_v1_add_form(state: &mut AppState) {
+    state.reset_sign_in(SignInForm::for_add_from_preferences());
+    state.error_banner = None;
+    state.surface = ActiveSurface::SignIn;
+}
 
 #[tokio::test]
 async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
@@ -51,10 +61,10 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
     assert_eq!(state.snapshot.accounts.len(), 1);
     let acct1_id = state.snapshot.accounts[0].account_id.clone();
 
-    // 2) Open Preferences -> `+` opens Add account -> background SnapshotLoaded keeps user on SignIn.
+    // 2) The retained v1 add form stays put across a background SnapshotLoaded.
     let _ = state.update(Message::OpenPreferences);
     assert_eq!(state.surface, ActiveSurface::Preferences);
-    let _ = state.update(Message::OpenAddAccount);
+    open_v1_add_form(&mut state);
     assert_eq!(state.surface, ActiveSurface::SignIn);
     assert_eq!(
         state.sign_in.mode,
@@ -80,7 +90,7 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
     assert!(state.sign_in.display_name.is_empty());
 
     // Add second account (Fastmail) from Preferences -> returns directly to Preferences with 2 accounts.
-    let _ = state.update(Message::OpenAddAccount);
+    open_v1_add_form(&mut state);
     let _ = state.update(Message::SelectPreset(ProviderKind::Fastmail));
     let _ = state.update(Message::EmailChanged(String::from("work@fastmail.example")));
     let _ = state.update(Message::PasswordChanged(SecretString::new("fast-pass")));
@@ -491,7 +501,7 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
     let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
     let old_edit_seq = state.sign_in_seq;
     let _ = state.update(Message::CancelSignIn);
-    let _ = state.update(Message::OpenAddAccount);
+    open_v1_add_form(&mut state);
     let active_add_seq = state.sign_in_seq;
     let count_before = state.snapshot.accounts.len();
     assert_eq!(
@@ -559,7 +569,7 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
     let acct1_id = state.snapshot.accounts[0].account_id.clone();
 
     let _ = state.update(Message::OpenPreferences);
-    let _ = state.update(Message::OpenAddAccount);
+    open_v1_add_form(&mut state);
     let _ = state.update(Message::SelectPreset(ProviderKind::Fastmail));
     let _ = state.update(Message::EmailChanged(String::from("work@fastmail.fm")));
     let _ = state.update(Message::PasswordChanged(SecretString::new("fast-pass")));
@@ -803,7 +813,11 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
             outbox_items: Vec::new(),
         }),
     ));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
+    assert!(state.onboarding.as_ref().is_some_and(|session| {
+        session.mode == crate::app::onboarding::SessionMode::FirstRun
+            && session.step == crate::app::onboarding::Step::Welcome
+    }));
     assert_eq!(
         state.sign_in.mode,
         SignInMode::Add {

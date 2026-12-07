@@ -430,6 +430,7 @@ impl AppState {
         .into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn labeled_input<'a>(
         &self,
         label: &'static str,
@@ -459,6 +460,7 @@ impl AppState {
         .into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn labeled_text_input<'a>(
         &self,
         value: &str,
@@ -476,6 +478,7 @@ impl AppState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn styled_text_input<'a>(
         &self,
         value: &str,

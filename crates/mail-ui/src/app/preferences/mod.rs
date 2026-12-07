@@ -16,6 +16,7 @@ use mail_core::domain::{
 
 use super::sign_in::SignInForm;
 use super::{ActiveSurface, AppState, Message, format_user_error};
+use crate::app::onboarding::EntrySurface;
 
 /// Inline connection test status displayed per account row in Mailbox Preferences.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,10 +260,8 @@ impl AppState {
         }
         self.restored_focus = None;
         self.inspecting_removal = None;
-        self.reset_sign_in(SignInForm::for_add_from_preferences());
         self.error_banner = None;
-        self.surface = ActiveSurface::SignIn;
-        Task::none()
+        self.start_add_account_onboarding(EntrySurface::PreferencesAdd)
     }
 
     pub(super) fn handle_open_edit_account(&mut self, account_id: AccountId) -> Task<Message> {

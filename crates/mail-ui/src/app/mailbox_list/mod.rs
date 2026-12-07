@@ -118,6 +118,8 @@ pub struct MailboxListState {
     pub focused_draft_row: Option<DraftId>,
     pub focused_draft_discard: bool,
     pub in_flight_triage: usize,
+    /// Landing from Onboarding shows the folder heading as the focused element.
+    pub heading_focused: bool,
 }
 
 impl Default for MailboxListState {
@@ -156,6 +158,7 @@ impl MailboxListState {
             focused_draft_row: None,
             focused_draft_discard: false,
             in_flight_triage: 0,
+            heading_focused: false,
         }
     }
 
@@ -254,6 +257,7 @@ impl MailboxListState {
         self.draft_page_seq = self.draft_page_seq.wrapping_add(1);
         self.counts_seq = self.counts_seq.wrapping_add(1);
         self.scroll_offset_y = 0.0;
+        self.heading_focused = false;
         self.clear_row_interactions();
     }
 
@@ -309,6 +313,12 @@ impl AppState {
             });
             !completed && !paused_or_missing
         })
+    }
+
+    /// Accessible status label for the syncing skeleton; it is never painted as text.
+    #[cfg(test)]
+    pub(crate) fn mailbox_skeleton_label(&self) -> Option<&'static str> {
+        self.mailbox_stream_skeleton_active().then_some("Loading")
     }
 
     /// Returns `true` when `All Clear` empty state is shown (which owns the single primary Compose CTA).

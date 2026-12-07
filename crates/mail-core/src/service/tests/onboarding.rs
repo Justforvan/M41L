@@ -60,12 +60,9 @@ async fn validation_failure_blocks_network_keyring_and_db_writes() {
         .expect("boot");
 
     let mut req = valid_icloud_request();
-    req.smtp_username = String::from("alice");
+    req.imap_username = String::from("   ");
     let err = core.add_account(req).await.expect_err("must fail validation");
-    assert_eq!(
-        err,
-        CoreError::Validation("iCloud SMTP username must end with @icloud.com")
-    );
+    assert_eq!(err, CoreError::Validation("IMAP username is required"));
     assert!(imap.calls().is_empty());
     assert!(smtp.calls().is_empty());
     assert!(creds.is_empty());

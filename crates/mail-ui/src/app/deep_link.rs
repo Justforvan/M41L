@@ -63,7 +63,7 @@ impl AppState {
         thread_id: ThreadId,
         folder: StandardFolder,
     ) -> Task<Message> {
-        if self.shutting_down {
+        if self.shutting_down || self.onboarding_saving() {
             return Task::none();
         }
         self.surface_focus = None;

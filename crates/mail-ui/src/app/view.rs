@@ -12,6 +12,7 @@ impl AppState {
     pub fn view(&self) -> Element<'_, Message> {
         let content = match self.surface {
             ActiveSurface::SignIn => self.view_sign_in(),
+            ActiveSurface::Onboarding => self.view_onboarding(),
             ActiveSurface::MailboxList => self.view_mailbox_list(),
             ActiveSurface::MessageView => self.view_message_view(),
             ActiveSurface::Composer => self.view_composer(),
@@ -30,6 +31,16 @@ impl AppState {
         // Scope modal scrim strictly below the custom title bar so window controls stay responsive.
         let surface_area: Element<'_, Message> = if let Some(modal) = &self.modal {
             stack![surface_base, self.view_modal_overlay(modal)]
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else if self.surface == ActiveSurface::Onboarding
+            && let Some(help) = self
+                .onboarding
+                .as_ref()
+                .and_then(|session| session.help.as_ref())
+        {
+            stack![surface_base, self.view_onboarding_help_overlay(help)]
                 .width(Fill)
                 .height(Fill)
                 .into()

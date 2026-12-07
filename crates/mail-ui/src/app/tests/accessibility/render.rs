@@ -11,7 +11,7 @@ use crate::app::tests::{boot_test_core, dummy_account};
 use crate::app::{ActiveSurface, AppState, Message};
 
 #[test]
-fn all_six_surfaces_render_at_640_without_panicking() {
+fn all_surfaces_render_at_640_without_panicking() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -25,7 +25,16 @@ fn all_six_surfaces_render_at_640_without_panicking() {
     let (mut state, _) = AppState::new(Arc::clone(&core), snap);
     let _ = state.update(Message::WindowResized(iced::Size::new(640.0, 480.0)));
 
-    // Sign In (initial and add-account modes).
+    // Onboarding first run.
+    state.onboarding = Some(crate::app::onboarding::OnboardingSession::new(
+        crate::app::onboarding::SessionMode::FirstRun,
+        crate::app::onboarding::EntrySurface::ColdLaunch,
+    ));
+    state.surface = ActiveSurface::Onboarding;
+    let _ = state.view();
+
+    // Sign In (edit form and retained v1 add form).
+    state.onboarding = None;
     state.surface = ActiveSurface::SignIn;
     state.sign_in = SignInForm::new();
     let _ = state.view();

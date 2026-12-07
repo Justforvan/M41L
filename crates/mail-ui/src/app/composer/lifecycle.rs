@@ -410,10 +410,8 @@ impl AppState {
         let Some(composer) = self.composer.as_ref() else {
             return Task::none();
         };
-        if composer.preparing {
-            if composer.origin == ComposerOrigin::New {
-                return self.leave_composer_to_return();
-            }
+        if composer.preparing && composer.origin == ComposerOrigin::New {
+            return self.leave_composer_to_return();
         }
         if composer.discarding || composer.sending {
             return Task::none();

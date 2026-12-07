@@ -433,7 +433,7 @@ fn message_view_handles_snapshot_loaded_account_removed_refresh_and_merge_modal(
     assert_eq!(state.surface, ActiveSurface::MailboxList);
     assert!(state.message_view.thread_id.is_none());
 
-    // Open thread on acct2, then SnapshotLoaded (1 -> 0) exits to SignIn and clears message_view.
+    // Open thread on acct2, then SnapshotLoaded (1 -> 0) exits to Onboarding and clears message_view.
     let tid2 = ThreadId::new_v7();
     let _ = state.update(Message::OpenThread {
         account_id: acct2_id.clone(),
@@ -447,7 +447,7 @@ fn message_view_handles_snapshot_loaded_account_removed_refresh_and_merge_modal(
     };
     let snap_seq2 = state.snapshot_seq;
     let _ = state.update(Message::SnapshotLoaded(snap_seq2, Ok(snap_empty)));
-    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert!(state.message_view.thread_id.is_none());
 
     // CoreEvent::AccountRemoved while viewing a thread on that account exits cleanly (2 -> 1).
@@ -636,6 +636,7 @@ fn message_view_triage_completion_open_unread_branches_non_disposal_scope_and_fe
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seed_thread_message(
     paths: &AppPaths,
     account_id: &AccountId,
@@ -644,6 +645,7 @@ fn seed_thread_message(
     folder: &str,
     subject: &str,
     from_address: &str,
+    #[allow(clippy::too_many_arguments)]
     is_unread: bool,
 ) {
     let conn = rusqlite::Connection::open(paths.db_path()).expect("open db");
