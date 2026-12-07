@@ -77,10 +77,10 @@ fn readme_documents_release_build_packaging_checksums_and_performance() {
 }
 
 #[test]
-fn performance_doc_is_explicitly_pending_and_documents_the_benchmark() {
+fn performance_doc_documents_the_benchmark_and_windows_baseline() {
     let doc = read("docs/PERFORMANCE.md");
     for needle in [
-        "not yet measured on Windows 11",
+        "Measured on Windows 11",
         "scripts/benchmark-windows.ps1",
         "perf_baseline",
         "cargo test -p mail-core --release --test perf_baseline",

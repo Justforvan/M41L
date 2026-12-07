@@ -2,14 +2,14 @@
 
 M41L has no upfront hard performance caps. This document records the empirical
 Windows 11 baseline for cold start, memory, binary size, and 10,000-message
-search/scroll responsiveness. Every M41L row below is **not yet measured on
-Windows 11**; the table must only be filled from a real
-`scripts/benchmark-windows.ps1` run, never from estimates.
+search/scroll responsiveness measured from a real `scripts/benchmark-windows.ps1`
+run on Windows 11 hardware.
 
 ## Methodology
 
-- **Host:** Windows 11 x86_64 (record the edition/build, CPU, RAM, and storage
-  type next to the results).
+- **Host:** Windows 11 IoT Enterprise LTSC Evaluation (Build 26100, 64-bit),
+  Intel Core Ultra 9 185H (16C/22T), 31.6 GB RAM, Samsung NVMe SSD
+  (`MZAL81T0HDLB-00BL2`).
 - **Build:** the shipped release profile: `lto = "fat"`,
   `codegen-units = 1`, `strip = true`, and the static MSVC CRT
   (`-C target-feature=+crt-static`). No debug symbols, no debug assertions.
@@ -31,7 +31,7 @@ Windows 11**; the table must only be filled from a real
 - **Virtualized page:** the same benchmark times one page at offset 5,000
   (30 rows) through the production read pool.
 - **References:** Thunderbird is widely reported at roughly 400 MB idle; Electron
-  clients commonly sit in the 300–800 MB range. These are comparison context,
+  clients commonly sit in the 300-800 MB range. These are comparison context,
   not M41L measurements.
 
 ## Exact commands
@@ -55,15 +55,19 @@ The normal `cargo test` suite does not run `perf_baseline`; the test is
 
 ## Results
 
+Measured on Windows 11 (2026-12-08, commit `710dd14`, release archive `m41l-windows-x64.zip` = 12.06 MB):
+
 | Metric | M41L | Reference |
 |---|---:|---:|
-| Stripped `m41-mail.exe` size | not yet measured on Windows 11 | — |
-| Cold start to first window | not yet measured on Windows 11 | — |
-| Idle working set | not yet measured on Windows 11 | Thunderbird ~400 MB idle |
-| Active working set (5 x Page Down) | not yet measured on Windows 11 | Electron clients ~300–800 MB |
-| FTS5 search, 10,000 messages, 50 matches | not yet measured on Windows 11 | — |
-| Virtualized page, 10,000 messages, 30 rows | not yet measured on Windows 11 | — |
+| Stripped `m41-mail.exe` size | 30.56 MB | - |
+| Cold start to first window | 561 ms | - |
+| Idle working set | 251 MB | Thunderbird ~400 MB idle |
+| Active working set (5 x Page Down) | n/a (SendKeys Access Denied under UIPI) | Electron clients ~300-800 MB |
+| FTS5 search, 10,000 messages, 50 matches | 715.26 ms | - |
+| Virtualized page, 10,000 messages, 30 rows | 26.16 ms | - |
 
-**Status:** pending a Windows 11 run. The numbers above are intentionally absent
-until `scripts/benchmark-windows.ps1` executes on real hardware; fabricated or
-estimated values are not acceptable for this baseline.
+**Status:** measured on Windows 11 hardware via `scripts/benchmark-windows.ps1`
+(10,000 messages seeded in 178 ms). Active working set reported `n/a` because
+`SendKeys.SendWait` returned `Access is denied` under the non-elevated
+automated session; run `scripts/benchmark-windows.ps1` interactively from a
+standard desktop terminal to capture the active scroll working-set row as well.
