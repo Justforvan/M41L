@@ -270,7 +270,10 @@ async fn disposal_exclusion_cross_account_orthogonal_filters_special_chars_and_u
     assert_eq!(all_starred_invoice.unread_count, 2);
     assert_eq!(all_starred_invoice.rows[0].subject, "Invoice #201");
     assert_eq!(all_starred_invoice.rows[1].subject, "Invoice #102");
-    assert_eq!(all_starred_invoice.rows[2].subject, "Invoice #101 -urgent \"quoted\"");
+    assert_eq!(
+        all_starred_invoice.rows[2].subject,
+        "Invoice #101 -urgent \"quoted\""
+    );
 
     let all_unread_starred_invoice = store
         .read_pool()
@@ -352,7 +355,10 @@ async fn disposal_exclusion_cross_account_orthogonal_filters_special_chars_and_u
             .await
             .unwrap_or_else(|e| panic!("query `{raw_query}` must not fail: {e:?}"));
         if let Some(subj) = expected_subject {
-            assert_eq!(page.total_count, 1, "query `{raw_query}` should match 1 thread");
+            assert_eq!(
+                page.total_count, 1,
+                "query `{raw_query}` should match 1 thread"
+            );
             assert_eq!(page.rows[0].subject, subj, "query `{raw_query}`");
         } else {
             assert_eq!(page.total_count, 0, "query `{raw_query}`");
@@ -376,7 +382,10 @@ async fn disposal_exclusion_cross_account_orthogonal_filters_special_chars_and_u
         })
         .await
         .expect("whitespace query");
-    assert!(whitespace_page.total_count >= 2, "whitespace-only query acts as unfiltered");
+    assert!(
+        whitespace_page.total_count >= 2,
+        "whitespace-only query acts as unfiltered"
+    );
 
     // HeadersOnly -> Cached upgrade updates messages_fts without duplicating rows.
     let before_upgrade = store

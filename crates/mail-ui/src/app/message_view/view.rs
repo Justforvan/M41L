@@ -137,9 +137,7 @@ impl AppState {
             "Reply",
             IconButtonStyle::Normal {
                 active: false,
-                focused: self.is_surface_focus(&SurfaceFocus::MessageView(
-                    MessageViewFocus::Reply,
-                )),
+                focused: self.is_surface_focus(&SurfaceFocus::MessageView(MessageViewFocus::Reply)),
             },
             (interactions_enabled && has_reply_source).then_some(Message::ReplyFromMessageView),
             tooltip::Position::Bottom,
@@ -151,9 +149,8 @@ impl AppState {
             "Reply All",
             IconButtonStyle::Normal {
                 active: false,
-                focused: self.is_surface_focus(&SurfaceFocus::MessageView(
-                    MessageViewFocus::ReplyAll,
-                )),
+                focused: self
+                    .is_surface_focus(&SurfaceFocus::MessageView(MessageViewFocus::ReplyAll)),
             },
             (interactions_enabled && has_reply_source).then_some(Message::ReplyAllFromMessageView),
             tooltip::Position::Bottom,
@@ -165,17 +162,15 @@ impl AppState {
             "Forward",
             IconButtonStyle::Normal {
                 active: false,
-                focused: self.is_surface_focus(&SurfaceFocus::MessageView(
-                    MessageViewFocus::Forward,
-                )),
+                focused: self
+                    .is_surface_focus(&SurfaceFocus::MessageView(MessageViewFocus::Forward)),
             },
             (interactions_enabled && has_messages).then_some(Message::ForwardFromMessageView),
             tooltip::Position::Bottom,
         ));
         for &ctrl in controls {
-            let focused = self.is_surface_focus(&SurfaceFocus::MessageView(
-                MessageViewFocus::Triage(ctrl),
-            ));
+            let focused =
+                self.is_surface_focus(&SurfaceFocus::MessageView(MessageViewFocus::Triage(ctrl)));
             actions = actions.push(build_header_triage_button(
                 ctrl,
                 self.message_view.folder,
@@ -200,9 +195,8 @@ impl AppState {
                 plain_label,
                 IconButtonStyle::Normal {
                     active: self.message_view.plain_text_mode,
-                    focused: self.is_surface_focus(&SurfaceFocus::MessageView(
-                        MessageViewFocus::PlainText,
-                    )),
+                    focused: self
+                        .is_surface_focus(&SurfaceFocus::MessageView(MessageViewFocus::PlainText)),
                 },
                 interactions_enabled.then_some(Message::TogglePlainTextMode),
                 tooltip::Position::Bottom,
@@ -378,11 +372,14 @@ impl AppState {
             );
         }
 
-        let timestamp = text(format_message_timestamp(&msg.received_at, msg.received_at_ms))
-            .size(tokens::LABEL_MD.size)
-            .line_height(tokens::LABEL_MD.line_height)
-            .font(tokens::LABEL_MD.font)
-            .color(tokens::INK_MUTED);
+        let timestamp = text(format_message_timestamp(
+            &msg.received_at,
+            msg.received_at_ms,
+        ))
+        .size(tokens::LABEL_MD.size)
+        .line_height(tokens::LABEL_MD.line_height)
+        .font(tokens::LABEL_MD.font)
+        .color(tokens::INK_MUTED);
 
         // Stack full timestamp beneath sender metadata on narrow snap windows to avoid clipping.
         let header_row = if self.window_width < 760.0 {
@@ -402,35 +399,38 @@ impl AppState {
 
         let body_el: Element<'a, Message> = match msg.body_state {
             MessageBodyState::Cached => {
-                let has_html = msg.raw_html.as_deref().is_some_and(|h| !h.trim().is_empty());
+                let has_html = msg
+                    .raw_html
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty());
                 if has_html {
                     if self.message_view.plain_text_mode {
                         let plain_text = msg
                             .raw_plain
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
-                            .or_else(|| match self.message_view.html_states.get(&msg.message_id) {
-                                Some(MessageHtmlState::Ready(prepared)) => {
-                                    Some(prepared.session.plain_fallback())
-                                }
-                                Some(MessageHtmlState::DegradedPlain(fallback)) => {
-                                    Some(fallback.as_str())
-                                }
-                                _ => None,
-                            })
+                            .or_else(
+                                || match self.message_view.html_states.get(&msg.message_id) {
+                                    Some(MessageHtmlState::Ready(prepared)) => {
+                                        Some(prepared.session.plain_fallback())
+                                    }
+                                    Some(MessageHtmlState::DegradedPlain(fallback)) => {
+                                        Some(fallback.as_str())
+                                    }
+                                    _ => None,
+                                },
+                            )
                             .unwrap_or(msg.body_plain.as_str());
                         view_selectable_plain_body(plain_text)
                     } else {
                         match self.message_view.html_states.get(&msg.message_id) {
                             Some(MessageHtmlState::Ready(prepared)) => {
-                                let has_blocked_remote = !prepared
-                                    .session
-                                    .remote_image_urls()
-                                    .is_empty()
-                                    && !self
-                                        .message_view
-                                        .allow_remote_images
-                                        .contains(&msg.message_id);
+                                let has_blocked_remote =
+                                    !prepared.session.remote_image_urls().is_empty()
+                                        && !self
+                                            .message_view
+                                            .allow_remote_images
+                                            .contains(&msg.message_id);
                                 if has_blocked_remote {
                                     let is_loading = self
                                         .message_view
@@ -447,10 +447,8 @@ impl AppState {
                                     )]
                                     .spacing(tokens::SPACE_3)
                                     .align_y(Alignment::Center);
-                                    if let Some(notice) = self
-                                        .message_view
-                                        .remote_image_notices
-                                        .get(&msg.message_id)
+                                    if let Some(notice) =
+                                        self.message_view.remote_image_notices.get(&msg.message_id)
                                     {
                                         controls_row = controls_row.push(
                                             text(*notice)
@@ -483,51 +481,51 @@ impl AppState {
                     view_selectable_plain_body(msg.body_plain.as_str())
                 }
             }
-            MessageBodyState::HeadersOnly => match self.message_view.body_statuses.get(&msg.message_id)
-            {
-                Some(MessageBodyFetchStatus::Offline) => container(view_info_banner_with_action(
-                    "Offline · Reconnect to load",
-                    icons::IconKind::Sync,
-                    "Retry",
-                    Message::FetchMessageBody {
-                        account_id: msg.account_id.clone(),
-                        message_id: msg.message_id.clone(),
-                    },
-                    button_size,
-                ))
-                .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
-                .width(Fill)
-                .into(),
-                Some(MessageBodyFetchStatus::Failed(err)) => {
-                    container(view_info_banner_with_action(
-                        err.as_str(),
-                        icons::IconKind::Sync,
-                        "Retry",
-                        Message::FetchMessageBody {
-                            account_id: msg.account_id.clone(),
-                            message_id: msg.message_id.clone(),
-                        },
-                        button_size,
-                    ))
-                    .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
-                    .width(Fill)
-                    .into()
+            MessageBodyState::HeadersOnly => {
+                match self.message_view.body_statuses.get(&msg.message_id) {
+                    Some(MessageBodyFetchStatus::Offline) => {
+                        container(view_info_banner_with_action(
+                            "Offline · Reconnect to load",
+                            icons::IconKind::Sync,
+                            "Retry",
+                            Message::FetchMessageBody {
+                                account_id: msg.account_id.clone(),
+                                message_id: msg.message_id.clone(),
+                            },
+                            button_size,
+                        ))
+                        .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
+                        .width(Fill)
+                        .into()
+                    }
+                    Some(MessageBodyFetchStatus::Failed(err)) => {
+                        container(view_info_banner_with_action(
+                            err.as_str(),
+                            icons::IconKind::Sync,
+                            "Retry",
+                            Message::FetchMessageBody {
+                                account_id: msg.account_id.clone(),
+                                message_id: msg.message_id.clone(),
+                            },
+                            button_size,
+                        ))
+                        .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
+                        .width(Fill)
+                        .into()
+                    }
+                    Some(MessageBodyFetchStatus::Fetching) | None => {
+                        view_body_skeleton_lines("Loading message body...")
+                    }
                 }
-                Some(MessageBodyFetchStatus::Fetching) | None => {
-                    view_body_skeleton_lines("Loading message body...")
-                }
-            },
+            }
         };
 
         let mut entry = column![header_row, body_el]
             .spacing(tokens::SPACE_4)
             .width(Fill);
         if !msg.attachments.is_empty() {
-            entry = entry.push(self.view_message_attachments(
-                msg,
-                interactions_enabled,
-                button_size,
-            ));
+            entry =
+                entry.push(self.view_message_attachments(msg, interactions_enabled, button_size));
         }
         entry.into()
     }
@@ -619,21 +617,20 @@ impl AppState {
             tooltip::Position::Top,
         );
 
-        let saved: Element<'_, Message> =
-            if quick.save_status == ComposerSaveStatus::Saved
-                && !quick.dirty
-                && !quick.preparing
-                && !quick.sending
-            {
-                text("Saved")
-                    .size(tokens::LABEL_MD.size)
-                    .line_height(tokens::LABEL_MD.line_height)
-                    .font(tokens::LABEL_MD.font)
-                    .color(tokens::INK_MUTED)
-                    .into()
-            } else {
-                space().into()
-            };
+        let saved: Element<'_, Message> = if quick.save_status == ComposerSaveStatus::Saved
+            && !quick.dirty
+            && !quick.preparing
+            && !quick.sending
+        {
+            text("Saved")
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::INK_MUTED)
+                .into()
+        } else {
+            space().into()
+        };
 
         let send_enabled = enabled
             && draft.is_some()
@@ -859,12 +856,9 @@ fn build_header_triage_button<'a>(
 /// Contextual loading status paired with calm skeleton placeholder lines.
 fn view_body_skeleton_lines<'a>(label: &'a str) -> Element<'a, Message> {
     container(
-        column![
-            view_loading_status(label),
-            view_body_skeleton_lines_only(),
-        ]
-        .spacing(tokens::SPACE_3)
-        .width(Fill),
+        column![view_loading_status(label), view_body_skeleton_lines_only(),]
+            .spacing(tokens::SPACE_3)
+            .width(Fill),
     )
     .max_width(tokens::CANVAS_PROSE_MAX_WIDTH)
     .width(Fill)

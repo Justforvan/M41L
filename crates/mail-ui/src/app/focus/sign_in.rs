@@ -22,7 +22,10 @@ impl AppState {
         let has_accounts = !self.snapshot.accounts.is_empty();
         let mut stops = Vec::new();
         if has_accounts {
-            stops.push(stop(SurfaceFocus::SignIn(SignInFocus::Back), Message::CancelSignIn));
+            stops.push(stop(
+                SurfaceFocus::SignIn(SignInFocus::Back),
+                Message::CancelSignIn,
+            ));
         }
         for kind in ALL_PROVIDERS {
             stops.push(stop(

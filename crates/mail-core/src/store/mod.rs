@@ -19,19 +19,20 @@ pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 
-pub use queries::{ConfirmedMove, NewAccountRecord, PendingOpRecord, UpdateAccountConnectionRecord};
-pub use queries::{CompleteOutboxSend, LocalSentAttachment};
 pub(crate) use queries::{
     AttachmentFetchTarget, DraftSeedSource, expected_draft_blob_path,
     expected_outbox_attachment_path, expected_outbox_eml_path, inspect_account_removal_sync,
-    load_account_summary_sync,
-    load_attachment_fetch_target_sync, load_attachment_fetch_targets_for_message_sync,
-    load_inline_cid_attachments_sync, load_local_draft_sync,
-    load_message_fetch_target_sync, load_non_inline_attachments_sync,
-    load_quick_reply_for_thread_sync, load_snapshot_sync,
-    load_thread_account_sync, load_thread_detail_sync, load_thread_messages_for_draft_seed_sync,
+    load_account_summary_sync, load_attachment_fetch_target_sync,
+    load_attachment_fetch_targets_for_message_sync, load_inline_cid_attachments_sync,
+    load_local_draft_sync, load_message_fetch_target_sync, load_non_inline_attachments_sync,
+    load_quick_reply_for_thread_sync, load_snapshot_sync, load_thread_account_sync,
+    load_thread_detail_sync, load_thread_messages_for_draft_seed_sync,
     query_account_unread_counts_sync, query_draft_list_page_sync, query_folder_counts_sync,
     query_thread_list_page_sync, resolve_display_body_plain,
+};
+pub use queries::{CompleteOutboxSend, LocalSentAttachment};
+pub use queries::{
+    ConfirmedMove, NewAccountRecord, PendingOpRecord, UpdateAccountConnectionRecord,
 };
 
 /// Current local SQLite schema version.
@@ -40,8 +41,7 @@ pub const LATEST_SCHEMA_VERSION: u32 = 6;
 pub(crate) const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
 pub(crate) const MIGRATION_0002_MAILBOX_SYNC: &str =
     include_str!("migrations/0002_mailbox_sync.sql");
-pub(crate) const MIGRATION_0003_PENDING_OPS: &str =
-    include_str!("migrations/0003_pending_ops.sql");
+pub(crate) const MIGRATION_0003_PENDING_OPS: &str = include_str!("migrations/0003_pending_ops.sql");
 pub(crate) const MIGRATION_0004_MESSAGES_FTS: &str =
     include_str!("migrations/0004_messages_fts.sql");
 pub(crate) const MIGRATION_0005_LOCAL_DRAFTS: &str =
@@ -171,7 +171,10 @@ impl ReadPool {
     /// Drains any in-flight reads, closes all connections, and blocks future reads before WAL truncation.
     pub(crate) async fn drain_and_close(&self) {
         self.closed.store(true, Ordering::Release);
-        let _permits = self.semaphore.acquire_many(self.max_connections as u32).await;
+        let _permits = self
+            .semaphore
+            .acquire_many(self.max_connections as u32)
+            .await;
         if let Ok(mut guard) = self.conns.lock() {
             guard.clear();
         }
@@ -265,22 +268,24 @@ impl SqliteStore {
         F: FnOnce(&mut SyncConnection) -> Result<T, CoreError> + Send + 'static,
     {
         self.writer
-            .call(move |conn| -> Result<Result<T, CoreError>, rusqlite::Error> {
-                conn.execute_batch("BEGIN IMMEDIATE;")?;
-                match f(conn) {
-                    Ok(value) => {
-                        if let Err(err) = conn.execute_batch("COMMIT;") {
-                            let _ = conn.execute_batch("ROLLBACK;");
-                            return Err(err);
+            .call(
+                move |conn| -> Result<Result<T, CoreError>, rusqlite::Error> {
+                    conn.execute_batch("BEGIN IMMEDIATE;")?;
+                    match f(conn) {
+                        Ok(value) => {
+                            if let Err(err) = conn.execute_batch("COMMIT;") {
+                                let _ = conn.execute_batch("ROLLBACK;");
+                                return Err(err);
+                            }
+                            Ok(Ok(value))
                         }
-                        Ok(Ok(value))
+                        Err(core_err) => {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                            Ok(Err(core_err))
+                        }
                     }
-                    Err(core_err) => {
-                        let _ = conn.execute_batch("ROLLBACK;");
-                        Ok(Err(core_err))
-                    }
-                }
-            })
+                },
+            )
             .await
             .map_err(map_tokio_rusqlite_err(op))?
     }

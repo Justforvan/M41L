@@ -22,7 +22,8 @@ fn folder_grid_and_hit_target_contract_matches_the_v1_floor() {
     let content_width = 764.0 - 2.0 * tokens::fluid_gutter_x(764.0) - tokens::SPACE_4;
     let band_width = content_width - 2.0 * tokens::SPACE_1 - tokens::SPACE_3;
     let boundary_lane = band_width * 2.0 / 5.0;
-    let desktop_needed = 4.0 * tokens::ICON_BUTTON_SIZE + 3.0 * tokens::SPACE_1 + 2.0 * tokens::SPACE_1;
+    let desktop_needed =
+        4.0 * tokens::ICON_BUTTON_SIZE + 3.0 * tokens::SPACE_1 + 2.0 * tokens::SPACE_1;
     assert!(
         boundary_lane >= desktop_needed,
         "764px lane {boundary_lane} must fit {desktop_needed}"

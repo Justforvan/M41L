@@ -67,11 +67,12 @@ impl SingleInstanceGuard {
             .collect();
 
         // SAFETY: `wide` is null-terminated; handle is closed cleanly if already owned or on Drop.
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.map_err(|err| {
-            SingleInstanceError::Win32 {
-                code: err.code().0 as u32,
-            }
-        })?;
+        let handle =
+            unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.map_err(|err| {
+                SingleInstanceError::Win32 {
+                    code: err.code().0 as u32,
+                }
+            })?;
 
         // SAFETY: `GetLastError` checks immediately whether `CreateMutexW` opened an existing object.
         let last_err = unsafe { GetLastError() };

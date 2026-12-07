@@ -130,7 +130,10 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         if let Some(row) = page.rows.first() {
             break row.thread_id.clone();
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for sync");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for sync"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
@@ -140,7 +143,10 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         .expect("detail")
         .expect("exists");
     assert_eq!(detail_before.messages.len(), 1);
-    assert_eq!(detail_before.messages[0].body_state, MessageBodyState::HeadersOnly);
+    assert_eq!(
+        detail_before.messages[0].body_state,
+        MessageBodyState::HeadersOnly
+    );
     let msg_id = detail_before.messages[0].message_id.clone();
 
     // Verify priority slot contention: holding the 1-permit priority slot blocks `fetch_body`
@@ -231,7 +237,10 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
     assert_eq!(cached_again.body_state, MessageBodyState::Cached);
     assert_eq!(cached_again.attachments.len(), 1);
     assert_eq!(cached_again.attachments[0].filename, "contract.pdf");
-    assert_eq!(imap.state.lock().expect("lock").session_opens, opens_after_first);
+    assert_eq!(
+        imap.state.lock().expect("lock").session_opens,
+        opens_after_first
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(root);
@@ -263,7 +272,9 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
                 is_starred: false,
                 bodystructure: String::new(),
                 header_bytes,
-                rfc822_bytes: b"From: Archive <archive@example.com>\r\nSubject: Offline old mail\r\n\r\nBody".to_vec(),
+                rfc822_bytes:
+                    b"From: Archive <archive@example.com>\r\nSubject: Offline old mail\r\n\r\nBody"
+                        .to_vec(),
             }],
         },
     );
@@ -312,7 +323,10 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         if let Some(row) = page.rows.first() {
             break row.thread_id.clone();
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for sync");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for sync"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
@@ -347,7 +361,10 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         .await
         .expect("detail")
         .expect("exists");
-    assert_eq!(detail_after.messages[0].body_state, MessageBodyState::HeadersOnly);
+    assert_eq!(
+        detail_after.messages[0].body_state,
+        MessageBodyState::HeadersOnly
+    );
 
     // Simulate UIDVALIDITY mismatch on server -> BodyUnavailableOffline and row stays HeadersOnly.
     imap.state
@@ -367,7 +384,10 @@ Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n"
         .await
         .expect("detail")
         .expect("exists");
-    assert_eq!(detail_after_uv.messages[0].body_state, MessageBodyState::HeadersOnly);
+    assert_eq!(
+        detail_after_uv.messages[0].body_state,
+        MessageBodyState::HeadersOnly
+    );
     imap.state
         .lock()
         .expect("lock")

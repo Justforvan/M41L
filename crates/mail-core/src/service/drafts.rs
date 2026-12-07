@@ -12,9 +12,7 @@ use crate::domain::{
     AccountId, AccountSummary, AttachmentId, DraftAttachment, DraftId, DraftKind, DraftListPage,
     DraftListQuery, DraftPrefill, LocalDraft, MessageId, SaveDraftRequest, ThreadId,
 };
-use crate::drafts::{
-    DraftSeed, compose_seed, forward_seed, match_identity, reply_seed,
-};
+use crate::drafts::{DraftSeed, compose_seed, forward_seed, match_identity, reply_seed};
 use crate::error::CoreError;
 use crate::store::{
     DraftSeedSource, expected_draft_blob_path, load_account_summary_sync, load_local_draft_sync,
@@ -30,13 +28,8 @@ impl CoreHandle {
         requested_account: Option<AccountId>,
         prefill: DraftPrefill,
     ) -> Result<LocalDraft, CoreError> {
-        self.create_draft_with_kind(
-            draft_id,
-            requested_account,
-            prefill,
-            DraftKind::Composer,
-        )
-        .await
+        self.create_draft_with_kind(draft_id, requested_account, prefill, DraftKind::Composer)
+            .await
     }
 
     async fn create_draft_with_kind(
@@ -53,8 +46,9 @@ impl CoreHandle {
             });
         }
 
-        let (account_id, seed, thread_id, attachment_source) =
-            self.build_draft_seed(requested_account.as_ref(), &prefill).await?;
+        let (account_id, seed, thread_id, attachment_source) = self
+            .build_draft_seed(requested_account.as_ref(), &prefill)
+            .await?;
         self.ensure_not_fenced(&account_id)?;
 
         let existing_id = draft_id.clone();
@@ -436,8 +430,7 @@ impl CoreHandle {
         let attachments = self
             .prepare_message_attachment_records(account_id, draft_id, message_id)
             .await?;
-        if draft.attachments.len() + attachments.len() > super::outbox::MAX_OUTBOUND_ATTACHMENTS
-        {
+        if draft.attachments.len() + attachments.len() > super::outbox::MAX_OUTBOUND_ATTACHMENTS {
             for att in &attachments {
                 self.remove_draft_blob_file(account_id, draft_id, &att.attachment_id)
                     .await;
@@ -590,15 +583,14 @@ impl CoreHandle {
                     .read("load_thread_for_draft", {
                         let acct = thread_account.clone();
                         let tid = thread_id.clone();
-                        move |conn| {
-                            load_thread_messages_for_draft_seed_sync(conn, &acct, &tid)
-                        }
+                        move |conn| load_thread_messages_for_draft_seed_sync(conn, &acct, &tid)
                     })
                     .await?;
-                let source = select_draft_source(&messages, source_message_id.as_ref(), matches!(
-                    prefill,
-                    DraftPrefill::Forward { .. }
-                ))
+                let source = select_draft_source(
+                    &messages,
+                    source_message_id.as_ref(),
+                    matches!(prefill, DraftPrefill::Forward { .. }),
+                )
                 .ok_or(CoreError::Validation("Message not found"))?;
 
                 let seed = match prefill {
@@ -637,7 +629,12 @@ impl CoreHandle {
             .settings
             .default_account_id
             .filter(|id| snapshot.accounts.iter().any(|acct| &acct.account_id == id))
-            .or_else(|| snapshot.accounts.first().map(|acct| acct.account_id.clone()))
+            .or_else(|| {
+                snapshot
+                    .accounts
+                    .first()
+                    .map(|acct| acct.account_id.clone())
+            })
             .ok_or(CoreError::Validation("No account available"))
     }
 
@@ -695,10 +692,9 @@ impl CoreHandle {
                 target.mime_type.clone()
             };
             let size_bytes = bytes.len() as u64;
-            if let Err(err) = super::outbox::check_outbound_attachment_caps(
-                records.len() + 1,
-                size_bytes,
-            ) {
+            if let Err(err) =
+                super::outbox::check_outbound_attachment_caps(records.len() + 1, size_bytes)
+            {
                 for att in &records {
                     self.remove_draft_blob_file(account_id, draft_id, &att.attachment_id)
                         .await;
@@ -746,7 +742,11 @@ impl CoreHandle {
         Ok(records)
     }
 
-    pub(super) async fn purge_draft_blobs_best_effort(&self, account_id: &AccountId, draft_id: &DraftId) {
+    pub(super) async fn purge_draft_blobs_best_effort(
+        &self,
+        account_id: &AccountId,
+        draft_id: &DraftId,
+    ) {
         let paths = self.paths.clone();
         let acct = account_id.clone();
         let did = draft_id.clone();

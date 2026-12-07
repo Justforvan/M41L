@@ -11,7 +11,10 @@ use crate::app::{AppState, Message};
 impl AppState {
     pub(super) fn mailbox_focus_stops(&self) -> Vec<FocusStop> {
         let mut stops = Vec::new();
-        stops.push(stop(SurfaceFocus::Mailbox(MailboxFocus::Logo), Message::LogoScrollToTop));
+        stops.push(stop(
+            SurfaceFocus::Mailbox(MailboxFocus::Logo),
+            Message::LogoScrollToTop,
+        ));
         stops.push(stop(
             SurfaceFocus::Mailbox(MailboxFocus::Folder),
             Message::ToggleFolderDropdown,
@@ -78,9 +81,7 @@ impl AppState {
         }
 
         if self.mailbox.active_total_count() == 0 {
-            if self.mailbox.folder != StandardFolder::Drafts
-                && self.mailbox.has_active_filters()
-            {
+            if self.mailbox.folder != StandardFolder::Drafts && self.mailbox.has_active_filters() {
                 stops.push(stop(
                     SurfaceFocus::Mailbox(MailboxFocus::Reset),
                     Message::ResetMailboxFilters,
@@ -121,7 +122,8 @@ impl AppState {
             }
         }
 
-        let total_pages = MailboxListState::total_pages_for(self.mailbox.active_total_count()).max(1);
+        let total_pages =
+            MailboxListState::total_pages_for(self.mailbox.active_total_count()).max(1);
         let current = self.mailbox.current_page.min(total_pages - 1);
         if current > 0 {
             stops.push(stop(

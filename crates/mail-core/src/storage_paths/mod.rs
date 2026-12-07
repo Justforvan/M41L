@@ -358,7 +358,12 @@ impl AppPaths {
         let account_dir = blobs_root.join(account_id.as_str());
         let message_dir = account_dir.join(message_id.as_str());
 
-        for dir in [self.root.as_path(), blobs_root.as_path(), account_dir.as_path(), message_dir.as_path()] {
+        for dir in [
+            self.root.as_path(),
+            blobs_root.as_path(),
+            account_dir.as_path(),
+            message_dir.as_path(),
+        ] {
             if check_non_reparse_dir(dir, "write_blob_atomic")?.is_none() {
                 fs::create_dir_all(dir)
                     .map_err(|err| CoreError::from_io("write_blob_atomic_mkdir", &err))?;

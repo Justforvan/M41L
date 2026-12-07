@@ -525,7 +525,9 @@ impl CoreHandle {
                         provider = provider_kind.as_db_str(),
                         "account_added"
                     );
-                    sync_supervisor.ensure_worker(summary.account_id.clone()).await;
+                    sync_supervisor
+                        .ensure_worker(summary.account_id.clone())
+                        .await;
                     let _ = refresh_tx.send(RefreshSignal::SnapshotChanged);
                     drop(edit_guard);
                     Ok(summary)

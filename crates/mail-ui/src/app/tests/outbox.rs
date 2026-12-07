@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mail_core::domain::{DraftId, DraftKind, LocalDraft, OutboxId, OutboxItem, OutboxState};
 
-use super::{boot_test_core, dummy_account, drive_output};
+use super::{boot_test_core, drive_output, dummy_account};
 use crate::app::modal::{ConfirmationAction, ConfirmationTone, FocusTarget, ModalFocus};
 use crate::app::{ActiveSurface, AppState, Message};
 
@@ -81,10 +81,7 @@ async fn outbox_banner_uses_the_oldest_failed_or_uncertain_item_and_hides_when_c
     );
     drop(state.view());
 
-    state.snapshot.outbox_items = vec![outbox_item(
-        &account.account_id,
-        OutboxState::Uncertain,
-    )];
+    state.snapshot.outbox_items = vec![outbox_item(&account.account_id, OutboxState::Uncertain)];
     assert!(state.oldest_unsent_outbox().is_some());
     drop(state.view());
 
@@ -98,7 +95,8 @@ async fn outbox_banner_uses_the_oldest_failed_or_uncertain_item_and_hides_when_c
 
 #[tokio::test]
 async fn uncertain_retry_opens_the_duplicate_guard_and_restores_focus_to_the_banner() {
-    let (root, _paths, _creds, core) = boot_test_core("outbox-uncertain-modal", Ok(()), Ok(())).await;
+    let (root, _paths, _creds, core) =
+        boot_test_core("outbox-uncertain-modal", Ok(()), Ok(())).await;
     let account = dummy_account();
     let mut snapshot = core.snapshot().await.expect("snap");
     snapshot.accounts = vec![account.clone()];
@@ -150,7 +148,10 @@ async fn uncertain_retry_opens_the_duplicate_guard_and_restores_focus_to_the_ban
     assert!(modal.error.is_some());
 
     let closed = state.update(Message::RetryOutboxCompleted(outbox_id.clone(), Ok(())));
-    assert!(closed.units() > 0, "a successful retry reloads the snapshot");
+    assert!(
+        closed.units() > 0,
+        "a successful retry reloads the snapshot"
+    );
     assert!(state.modal.is_none(), "a successful retry closes the guard");
 
     core.shutdown().await.expect("shutdown");
@@ -159,7 +160,8 @@ async fn uncertain_retry_opens_the_duplicate_guard_and_restores_focus_to_the_ban
 
 #[tokio::test]
 async fn failed_retry_runs_immediately_and_discard_completion_reloads() {
-    let (root, _paths, _creds, core) = boot_test_core("outbox-failed-actions", Ok(()), Ok(())).await;
+    let (root, _paths, _creds, core) =
+        boot_test_core("outbox-failed-actions", Ok(()), Ok(())).await;
     let account = dummy_account();
     let mut snapshot = core.snapshot().await.expect("snap");
     snapshot.accounts = vec![account.clone()];
@@ -169,13 +171,20 @@ async fn failed_retry_runs_immediately_and_discard_completion_reloads() {
 
     let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
     let retry_task = state.update(Message::RetryOutboxRequested(failed_id.clone()));
-    assert!(state.modal.is_none(), "Failed retry skips the duplicate guard");
+    assert!(
+        state.modal.is_none(),
+        "Failed retry skips the duplicate guard"
+    );
     assert!(
         state.oldest_unsent_outbox().is_none(),
         "the banner hides optimistically while the retry is in flight"
     );
     let second = state.update(Message::RetryOutboxRequested(failed_id.clone()));
-    assert_eq!(second.units(), 0, "a second retry during the first is refused");
+    assert_eq!(
+        second.units(),
+        0,
+        "a second retry during the first is refused"
+    );
     let completed = drive_output(retry_task).await;
     let Message::RetryOutboxCompleted(_, result) = completed else {
         panic!("expected retry completion, got {completed:?}");
@@ -259,8 +268,7 @@ async fn edit_completion_with_an_active_composer_keeps_the_current_composer() {
 
 #[tokio::test]
 async fn local_persist_failed_item_offers_edit_or_discard_not_retry() {
-    let (root, _paths, _creds, core) =
-        boot_test_core("outbox-local-persist", Ok(()), Ok(())).await;
+    let (root, _paths, _creds, core) = boot_test_core("outbox-local-persist", Ok(()), Ok(())).await;
     let account = dummy_account();
     let mut snapshot = core.snapshot().await.expect("snap");
     snapshot.accounts = vec![account.clone()];

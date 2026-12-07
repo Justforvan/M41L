@@ -21,7 +21,10 @@ fn extract_capability_code_handles_non_ascii_and_word_boundaries() {
     // Multi-byte UTF-8 crossing byte index 10 must never panic.
     assert_eq!(extract_capability_code("a001 OK [aééééé] ready"), None);
     assert_eq!(extract_capability_code("a001 OK [ééééééé] ready"), None);
-    assert_eq!(extract_capability_code("a001 OK [CAPABILITYX STARTTLS]"), None);
+    assert_eq!(
+        extract_capability_code("a001 OK [CAPABILITYX STARTTLS]"),
+        None
+    );
     assert_eq!(extract_capability_code("a001 OK [CAPABILITY]"), Some(""));
     assert_eq!(
         extract_capability_code("a001 OK [capability IMAP4rev1 STARTTLS]"),
@@ -50,7 +53,9 @@ async fn imap_starttls_downgrade_aborts_without_sending_credentials() {
             if line.to_ascii_uppercase().contains("CAPABILITY") {
                 let _ = reader
                     .get_mut()
-                    .write_all(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na001 OK CAPABILITY completed\r\n")
+                    .write_all(
+                        b"* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\na001 OK CAPABILITY completed\r\n",
+                    )
                     .await;
             }
             line.clear();
@@ -81,7 +86,10 @@ async fn imap_starttls_downgrade_aborts_without_sending_credentials() {
 
     let _ = server.await;
     let wire = captured.lock().await;
-    assert!(!wire.contains("LOGIN"), "client must never send LOGIN in cleartext");
+    assert!(
+        !wire.contains("LOGIN"),
+        "client must never send LOGIN in cleartext"
+    );
     assert!(
         !wire.contains("super-secret-password"),
         "client must never leak password in cleartext"
@@ -279,7 +287,9 @@ async fn untrusted_self_signed_tls_cert_is_rejected_for_imap_and_smtp() {
     let _ = smtp_srv.await;
 
     // 3. RequiredStartTls SMTP server with untrusted self-signed cert.
-    let starttls_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind starttls");
+    let starttls_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind starttls");
     let starttls_port = starttls_listener.local_addr().expect("addr").port();
     let smtp_starttls_acceptor = acceptor.clone();
     let starttls_srv = tokio::spawn(async move {
@@ -295,7 +305,10 @@ async fn untrusted_self_signed_tls_cert_is_rejected_for_imap_and_smtp() {
                     .write_all(b"250-localhost\r\n250 STARTTLS\r\n")
                     .await;
             } else if upper.starts_with("STARTTLS") {
-                let _ = reader.get_mut().write_all(b"220 Ready to start TLS\r\n").await;
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"220 Ready to start TLS\r\n")
+                    .await;
                 let _ = reader.get_mut().flush().await;
                 let raw = reader.into_inner();
                 let _ = smtp_starttls_acceptor.accept(raw).await;
@@ -326,7 +339,9 @@ async fn untrusted_self_signed_tls_cert_is_rejected_for_imap_and_smtp() {
     let _ = starttls_srv.await;
 
     // 4. RequiredStartTls IMAP server with untrusted self-signed cert.
-    let imap_stls_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind imap stls");
+    let imap_stls_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind imap stls");
     let imap_stls_port = imap_stls_listener.local_addr().expect("addr").port();
     let imap_stls_srv = tokio::spawn(async move {
         let (tcp, _) = imap_stls_listener.accept().await.expect("accept");
@@ -389,8 +404,14 @@ async fn imap_post_tls_paths_cover_implicit_starttls_greeting_logindisabled_and_
     let srv = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.expect("accept");
         let tls = acc.accept(tcp).await.expect("tls accept");
-        drive_mock_imap_post_tls(tls, Some("* OK ready\r\n"), "IMAP4rev1 AUTH=PLAIN", true, cap)
-            .await;
+        drive_mock_imap_post_tls(
+            tls,
+            Some("* OK ready\r\n"),
+            "IMAP4rev1 AUTH=PLAIN",
+            true,
+            cap,
+        )
+        .await;
     });
     backend
         .verify_connection(&ConnectionParams {

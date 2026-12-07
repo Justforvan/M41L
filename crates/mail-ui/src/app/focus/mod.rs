@@ -90,7 +90,6 @@ pub enum OnboardingFocus {
     HelpDone,
 }
 
-
 /// One visual-order keyboard stop on the Sign In / Edit Account form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInFocus {
@@ -398,9 +397,9 @@ impl AppState {
         let target = match self.restored_focus.as_ref()? {
             FocusTarget::FolderTrigger => SurfaceFocus::Mailbox(MailboxFocus::Folder),
             FocusTarget::AccountTrigger => SurfaceFocus::Mailbox(MailboxFocus::Account),
-            FocusTarget::RemoveAccountButton(account_id) => SurfaceFocus::Preferences(
-                PreferencesFocus::Remove(account_id.clone()),
-            ),
+            FocusTarget::RemoveAccountButton(account_id) => {
+                SurfaceFocus::Preferences(PreferencesFocus::Remove(account_id.clone()))
+            }
             FocusTarget::ThreadDeleteButton(thread_id) => SurfaceFocus::Mailbox(
                 MailboxFocus::RowTriage(thread_id.clone(), RowTriageControl::Delete),
             ),
@@ -474,7 +473,12 @@ pub(crate) fn map_surface_key_event(
     }
     // Esc must work even when a focused text input captured the key, so it precedes the
     // `status` check; every other binding waits for an uncaptured key.
-    if !repeat && matches!(key.as_ref(), keyboard::Key::Named(keyboard::key::Named::Escape)) {
+    if !repeat
+        && matches!(
+            key.as_ref(),
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+        )
+    {
         return Some(Message::SurfaceEscape);
     }
     if status != event::Status::Ignored {

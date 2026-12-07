@@ -41,11 +41,23 @@ pub(in crate::app) fn preset_button_style(
     };
 
     let (border_color, border_width, text_color) = if focused {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH, tokens::INK_PRIMARY)
+        (
+            tokens::PRIMARY,
+            tokens::FOCUS_RING_WIDTH,
+            tokens::INK_PRIMARY,
+        )
     } else if selected {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH, tokens::PRIMARY_STRONG)
+        (
+            tokens::PRIMARY,
+            tokens::FOCUS_RING_WIDTH,
+            tokens::PRIMARY_STRONG,
+        )
     } else {
-        (tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH, tokens::INK_PRIMARY)
+        (
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+            tokens::INK_PRIMARY,
+        )
     };
 
     button::Style {
@@ -131,7 +143,11 @@ pub(in crate::app) fn secondary_button_style(status: button::Status) -> button::
     }
 }
 
-pub(in crate::app) fn icon_button_style(active: bool, focused: bool, status: button::Status) -> button::Style {
+pub(in crate::app) fn icon_button_style(
+    active: bool,
+    focused: bool,
+    status: button::Status,
+) -> button::Style {
     let (background, border_color, border_width, text_color) = if active {
         (
             Some(Background::Color(tokens::PRIMARY_SOFT)),
@@ -213,12 +229,14 @@ pub(in crate::app) fn triage_icon_button_style(
     }
 }
 
-pub(in crate::app) fn danger_icon_button_style(focused: bool, status: button::Status) -> button::Style {
+pub(in crate::app) fn danger_icon_button_style(
+    focused: bool,
+    status: button::Status,
+) -> button::Style {
     let (background, text_color) = match status {
-        button::Status::Hovered | button::Status::Pressed => (
-            Some(Background::Color(tokens::DANGER_SOFT)),
-            tokens::DANGER,
-        ),
+        button::Status::Hovered | button::Status::Pressed => {
+            (Some(Background::Color(tokens::DANGER_SOFT)), tokens::DANGER)
+        }
         button::Status::Active => (None, tokens::DANGER),
         button::Status::Disabled => (None, tokens::INK_MUTED),
     };
@@ -241,7 +259,10 @@ pub(in crate::app) fn danger_icon_button_style(focused: bool, status: button::St
     }
 }
 
-pub(in crate::app) fn modal_cancel_button_style(focused: bool, status: button::Status) -> button::Style {
+pub(in crate::app) fn modal_cancel_button_style(
+    focused: bool,
+    status: button::Status,
+) -> button::Style {
     let mut style = secondary_button_style(status);
     if focused && status != button::Status::Disabled {
         style.border.color = tokens::PRIMARY;

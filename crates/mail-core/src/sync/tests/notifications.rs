@@ -210,13 +210,7 @@ async fn toasts_fire_only_for_new_unseen_inbox_mail_and_respect_mutes() {
 
     // A Junk message and two new Inbox messages arrive together: exactly two toasts.
     fixture.push_message("Junk", 1, Some("junk-new@example.com"), "Junk new");
-    fixture.push_named_message(
-        "INBOX",
-        2,
-        "inbox-new@example.com",
-        "Inbox new",
-        "Alice",
-    );
+    fixture.push_named_message("INBOX", 2, "inbox-new@example.com", "Inbox new", "Alice");
     fixture.push_named_message(
         "INBOX",
         3,
@@ -231,10 +225,7 @@ async fn toasts_fire_only_for_new_unseen_inbox_mail_and_respect_mutes() {
         .iter()
         .find(|toast| toast.subject == "Inbox new")
         .expect("first Inbox toast");
-    assert_eq!(
-        first.thread_id,
-        fixture.thread_for("inbox-new@example.com")
-    );
+    assert_eq!(first.thread_id, fixture.thread_for("inbox-new@example.com"));
     assert_eq!(first.sender_display_name, "Alice");
     let second = toasts
         .iter()
@@ -305,7 +296,12 @@ async fn global_mute_and_uidvalidity_reset_stay_silent() {
         .await
         .expect("global unmute");
     assert!(settings.global_notifications_enabled);
-    fixture.push_message("INBOX", 3, Some("global-unmuted@example.com"), "Global unmuted");
+    fixture.push_message(
+        "INBOX",
+        3,
+        Some("global-unmuted@example.com"),
+        "Global unmuted",
+    );
     fixture.sync().await;
     let toasts = fixture.recorder.take();
     assert_eq!(toasts.len(), 1);
@@ -324,7 +320,8 @@ async fn global_mute_and_uidvalidity_reset_stay_silent() {
 
 #[tokio::test]
 async fn notification_state_read_failure_suppresses_toasts_without_aborting_sync() {
-    let mut fixture = Fixture::boot("notify-state-read-failure", folders_with_inbox_and_junk()).await;
+    let mut fixture =
+        Fixture::boot("notify-state-read-failure", folders_with_inbox_and_junk()).await;
     assert!(fixture.recorder.take().is_empty());
 
     {

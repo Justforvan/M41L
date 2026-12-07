@@ -4,9 +4,7 @@ use std::time::Duration;
 use rusqlite::Connection as SyncConnection;
 
 use super::{StubImap, StubSmtp, valid_icloud_request};
-use crate::credentials::{
-    CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
-};
+use crate::credentials::{CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString};
 use crate::domain::{AccountId, ProviderKind, TlsMode, UpdateAccountConnectionRequest};
 use crate::error::{CoreError, StorageErrorKind};
 use crate::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -43,13 +41,19 @@ async fn test_account_connection_happy_path_missing_credentials_and_auth_or_tls_
     assert_eq!(imap_calls[0].port, 993);
     assert_eq!(imap_calls[0].tls_mode, TlsMode::ImplicitTls);
     assert_eq!(imap_calls[0].username, "alice");
-    assert_eq!(imap_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        imap_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
     assert_eq!(smtp_calls.len(), 1);
     assert_eq!(smtp_calls[0].host, "smtp.mail.me.com");
     assert_eq!(smtp_calls[0].port, 587);
     assert_eq!(smtp_calls[0].tls_mode, TlsMode::RequiredStartTls);
     assert_eq!(smtp_calls[0].username, "alice@icloud.com");
-    assert_eq!(smtp_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        smtp_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
     assert_eq!(core.snapshot().await.expect("after ok snap"), before_snap);
     assert_eq!(creds.len(), 2);
 
@@ -97,8 +101,14 @@ async fn test_account_connection_happy_path_missing_credentials_and_auth_or_tls_
             account_id: added.account_id.clone()
         }
     );
-    assert!(imap.calls().is_empty(), "missing smtp_pass must abort before IMAP probe");
-    assert!(smtp.calls().is_empty(), "missing smtp_pass must abort before SMTP probe");
+    assert!(
+        imap.calls().is_empty(),
+        "missing smtp_pass must abort before IMAP probe"
+    );
+    assert!(
+        smtp.calls().is_empty(),
+        "missing smtp_pass must abort before SMTP probe"
+    );
 
     creds
         .delete(&added.account_id, CredentialSlot::ImapPass)
@@ -169,7 +179,9 @@ async fn update_account_connection_blank_and_new_password_verification_validatio
         smtp_password: Some(SecretString::new("ghost-pass")),
     };
     assert_eq!(
-        core.update_account_connection(unknown_req).await.unwrap_err(),
+        core.update_account_connection(unknown_req)
+            .await
+            .unwrap_err(),
         CoreError::Validation("Account not found")
     );
     assert!(imap.calls().is_empty());
@@ -200,7 +212,9 @@ async fn update_account_connection_blank_and_new_password_verification_validatio
         smtp_password: None,
     };
     assert_eq!(
-        core.update_account_connection(invalid_req).await.unwrap_err(),
+        core.update_account_connection(invalid_req)
+            .await
+            .unwrap_err(),
         CoreError::Validation("IMAP username is required")
     );
     assert!(imap.calls().is_empty());
@@ -237,13 +251,19 @@ async fn update_account_connection_blank_and_new_password_verification_validatio
     assert_eq!(blank_imap_calls[0].port, 993);
     assert_eq!(blank_imap_calls[0].tls_mode, TlsMode::ImplicitTls);
     assert_eq!(blank_imap_calls[0].username, "alice-imap");
-    assert_eq!(blank_imap_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        blank_imap_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
     assert_eq!(blank_smtp_calls.len(), 1);
     assert_eq!(blank_smtp_calls[0].host, "smtp.mail.me.com");
     assert_eq!(blank_smtp_calls[0].port, 587);
     assert_eq!(blank_smtp_calls[0].tls_mode, TlsMode::RequiredStartTls);
     assert_eq!(blank_smtp_calls[0].username, "alice2@icloud.com");
-    assert_eq!(blank_smtp_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        blank_smtp_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
     assert_eq!(
         control_rx.recv().await,
         Some(CoreEvent::AccountUpdated(added.account_id.clone()))
@@ -400,7 +420,8 @@ async fn update_account_connection_blank_and_new_password_verification_validatio
 }
 
 #[tokio::test]
-async fn update_account_connection_restores_previous_secrets_on_partial_keyring_sqlite_or_cancel_failure() {
+async fn update_account_connection_restores_previous_secrets_on_partial_keyring_sqlite_or_cancel_failure()
+ {
     let root = std::env::temp_dir().join(format!("m41l-upd-rb-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     let creds = Arc::new(InMemoryCredentialStore::new());
@@ -464,7 +485,10 @@ async fn update_account_connection_restores_previous_secrets_on_partial_keyring_
             .expose_secret(),
         "abcd-efgh-ijkl-mnop"
     );
-    assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+    assert_eq!(
+        core.snapshot().await.expect("snap").accounts[0].display_name,
+        "M41"
+    );
 
     // 2) SQLite UPDATE failure restores BOTH previous secrets (never deleting them).
     {
@@ -559,14 +583,18 @@ async fn update_account_connection_restores_previous_secrets_on_partial_keyring_
             .expose_secret(),
         "abcd-efgh-ijkl-mnop"
     );
-    assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+    assert_eq!(
+        core.snapshot().await.expect("snap").accounts[0].display_name,
+        "M41"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
-async fn update_account_connection_recovers_missing_credentials_and_deletes_previously_missing_slot_on_db_rollback() {
+async fn update_account_connection_recovers_missing_credentials_and_deletes_previously_missing_slot_on_db_rollback()
+ {
     let root = std::env::temp_dir().join(format!("m41l-upd-missing-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     let creds = Arc::new(InMemoryCredentialStore::new());
@@ -681,9 +709,10 @@ async fn update_account_connection_single_slot_password_update_and_untouched_slo
     let imap = Arc::new(StubImap::ok());
     let smtp = Arc::new(StubSmtp::ok());
 
-    let core = CoreHandle::boot_with_ports(paths.clone(), creds.clone(), imap.clone(), smtp.clone())
-        .await
-        .expect("boot");
+    let core =
+        CoreHandle::boot_with_ports(paths.clone(), creds.clone(), imap.clone(), smtp.clone())
+            .await
+            .expect("boot");
     let added = core
         .add_account(valid_icloud_request())
         .await
@@ -711,7 +740,10 @@ async fn update_account_connection_single_slot_password_update_and_untouched_slo
     .await
     .expect("single-slot imap update");
     assert_eq!(imap.calls()[0].password.expose_secret(), "only-imap-new");
-    assert_eq!(smtp.calls()[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        smtp.calls()[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
     assert_eq!(
         creds
             .get(&acct_id, CredentialSlot::ImapPass)

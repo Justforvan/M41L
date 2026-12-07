@@ -298,7 +298,13 @@ impl AppPaths {
                 Ok(Some(_)) => {}
                 Ok(None) => continue,
                 Err(err) => {
-                    if matches!(err, CoreError::PathRejected { reason: "reparse_point", .. }) {
+                    if matches!(
+                        err,
+                        CoreError::PathRejected {
+                            reason: "reparse_point",
+                            ..
+                        }
+                    ) {
                         report.skipped_reparse_points += 1;
                     }
                     first_err.get_or_insert(err);
@@ -311,7 +317,13 @@ impl AppPaths {
                 Ok(Some(meta)) => meta,
                 Ok(None) => continue,
                 Err(err) => {
-                    if matches!(err, CoreError::PathRejected { reason: "reparse_point", .. }) {
+                    if matches!(
+                        err,
+                        CoreError::PathRejected {
+                            reason: "reparse_point",
+                            ..
+                        }
+                    ) {
                         report.skipped_reparse_points += 1;
                     }
                     first_err.get_or_insert(err);

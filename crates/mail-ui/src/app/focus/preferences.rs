@@ -2,9 +2,7 @@
 
 use mail_core::domain::{StandardFolder, SyncInterval};
 
-use super::{
-    FocusStop, PreferencesFocus, SurfaceFocus, identity_input_id, inert, stop,
-};
+use super::{FocusStop, PreferencesFocus, SurfaceFocus, identity_input_id, inert, stop};
 use crate::app::{AppState, Message};
 
 impl AppState {

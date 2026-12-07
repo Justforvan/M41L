@@ -60,7 +60,11 @@ impl AppState {
             .detail
             .as_ref()
             .and_then(|d| d.messages.iter().find(|m| m.message_id == message_id))
-            .and_then(|m| m.attachments.iter().find(|a| a.attachment_id == attachment_id))
+            .and_then(|m| {
+                m.attachments
+                    .iter()
+                    .find(|a| a.attachment_id == attachment_id)
+            })
             .is_some_and(|a| classify_attachment(&a.filename) == AttachmentSafety::SafeOpen);
         if !is_safe {
             return Task::none();
@@ -348,10 +352,7 @@ impl AppState {
         // Strictly omit `Open` on non-allowlisted attachments (zero `Open anyway` bypass).
         if !is_save_only {
             let open_focused = self.is_surface_focus(&SurfaceFocus::MessageView(
-                MessageViewFocus::AttachmentOpen(
-                    msg.message_id.clone(),
-                    att.attachment_id.clone(),
-                ),
+                MessageViewFocus::AttachmentOpen(msg.message_id.clone(), att.attachment_id.clone()),
             ));
             let open_btn = tooltip_icon_button(
                 icons::IconKind::Open,
@@ -373,14 +374,10 @@ impl AppState {
             actions_row = actions_row.push(open_btn);
         }
 
-        let top_row = row![
-            leading_icon,
-            container(meta_row).width(Fill),
-            actions_row,
-        ]
-        .spacing(tokens::SPACE_3)
-        .align_y(Alignment::Center)
-        .width(Fill);
+        let top_row = row![leading_icon, container(meta_row).width(Fill), actions_row,]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill);
 
         let mut body_col = column![top_row].spacing(tokens::SPACE_1).width(Fill);
 

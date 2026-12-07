@@ -14,9 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Notify;
 
 use super::AccountRemovalHook;
-use crate::credentials::{
-    CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
-};
+use crate::credentials::{CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString};
 use crate::domain::{AccountId, AddAccountRequest, ProviderKind, TlsMode};
 use crate::error::CoreError;
 use crate::net::{BoxFuture, ConnectionParams, ImapBackend, SmtpBackend};
@@ -187,11 +185,7 @@ impl CredentialStore for CountingCreds {
         self.inner.set(account_id, slot, secret)
     }
 
-    fn get(
-        &self,
-        account_id: &AccountId,
-        slot: CredentialSlot,
-    ) -> Result<SecretString, CoreError> {
+    fn get(&self, account_id: &AccountId, slot: CredentialSlot) -> Result<SecretString, CoreError> {
         self.inner.get(account_id, slot)
     }
 

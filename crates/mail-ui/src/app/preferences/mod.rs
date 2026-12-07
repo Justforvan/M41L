@@ -206,7 +206,10 @@ impl AppState {
         }
     }
 
-    pub(super) fn handle_set_global_notifications_enabled(&mut self, enabled: bool) -> Task<Message> {
+    pub(super) fn handle_set_global_notifications_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Task<Message> {
         if self.shutting_down || self.modal.is_some() {
             return Task::none();
         }
@@ -288,7 +291,10 @@ impl AppState {
         Task::none()
     }
 
-    pub(super) fn handle_test_account_connection(&mut self, account_id: AccountId) -> Task<Message> {
+    pub(super) fn handle_test_account_connection(
+        &mut self,
+        account_id: AccountId,
+    ) -> Task<Message> {
         if self.shutting_down
             || self.modal.is_some()
             || self.testing_accounts.contains_key(&account_id)
@@ -454,9 +460,7 @@ impl AppState {
                 {
                     *slot = summary;
                 }
-                if clear_draft
-                    && let Some(draft) = self.identity_drafts.get_mut(&account_id)
-                {
+                if clear_draft && let Some(draft) = self.identity_drafts.get_mut(&account_id) {
                     draft.display_name.clear();
                     draft.email_address.clear();
                     draft.error = None;

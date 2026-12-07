@@ -461,7 +461,11 @@ async fn append_lookup_failure_defers_without_appending_a_duplicate() {
         "a failed Sent lookup must not append a possible duplicate: {log:?}"
     );
     let conn = harness.db();
-    assert_eq!(pending_count(&conn), 1, "the op stays queued for the next sync");
+    assert_eq!(
+        pending_count(&conn),
+        1,
+        "the op stays queued for the next sync"
+    );
     assert!(
         harness
             .paths
@@ -504,18 +508,17 @@ async fn sync_sent_reconciliation_purges_the_uncertain_outbox_directory() {
                 '[\"to@example.com\"]', '[]', '[]', 'uncertain', NULL, 'smtp_timeout',
                 'sent.eml', '[]', '2026-12-06T00:00:00Z', 1000, '2026-12-06T00:00:00Z', 1000
              )",
-            rusqlite::params![
-                outbox_id.as_str(),
-                harness.acct_id.as_str(),
-                LOCAL_RFC_ID,
-            ],
+            rusqlite::params![outbox_id.as_str(), harness.acct_id.as_str(), LOCAL_RFC_ID,],
         )
         .expect("seed uncertain outbox row");
     }
     let eml_path = harness.paths.outbox_eml_path(&harness.acct_id, &outbox_id);
     std::fs::create_dir_all(eml_path.parent().unwrap()).expect("outbox dir");
-    std::fs::write(&eml_path, b"From: me@example.com\r\nSubject: x\r\n\r\nBody\r\n")
-        .expect("write eml");
+    std::fs::write(
+        &eml_path,
+        b"From: me@example.com\r\nSubject: x\r\n\r\nBody\r\n",
+    )
+    .expect("write eml");
     {
         let mut state = harness.imap.state.lock().unwrap();
         state

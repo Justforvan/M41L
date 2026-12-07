@@ -4,9 +4,7 @@ use std::time::Duration;
 use rusqlite::Connection as SyncConnection;
 
 use super::{StubImap, StubSmtp, valid_icloud_request};
-use crate::credentials::{
-    CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
-};
+use crate::credentials::{CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString};
 use crate::domain::{AccountId, AccountPreferenceUpdate, SenderIdentityId};
 use crate::error::CoreError;
 use crate::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -146,7 +144,10 @@ async fn update_account_preferences_runs_offline_with_zero_network_or_keyring_ca
         .await
         .expect("promote and delete offline");
     assert_eq!(after_promote_del.sender_identities.len(), 1);
-    assert_eq!(after_promote_del.sender_identities[0].identity_id, orig_ident);
+    assert_eq!(
+        after_promote_del.sender_identities[0].identity_id,
+        orig_ident
+    );
     assert!(after_promote_del.sender_identities[0].is_default);
     assert_eq!(
         control_rx.recv().await,
@@ -244,7 +245,10 @@ async fn update_account_preferences_mid_commit_cancellation_commits_and_delivers
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(core.store.try_lock().is_err(), "commit task should hold store lock");
+    assert!(
+        core.store.try_lock().is_err(),
+        "commit task should hold store lock"
+    );
 
     // Abort caller future mid-commit, then release the external SQLite lock.
     handle.abort();
@@ -262,7 +266,10 @@ async fn update_account_preferences_mid_commit_cancellation_commits_and_delivers
         snap.accounts[0].sender_identities[1].email_address,
         "support@m41domain.example"
     );
-    assert_eq!(control_rx.recv().await, Some(CoreEvent::AccountUpdated(acct_id)));
+    assert_eq!(
+        control_rx.recv().await,
+        Some(CoreEvent::AccountUpdated(acct_id))
+    );
     assert_eq!(
         refresh_rx.recv().await.expect("refresh"),
         RefreshSignal::SnapshotChanged
@@ -273,7 +280,8 @@ async fn update_account_preferences_mid_commit_cancellation_commits_and_delivers
 }
 
 #[tokio::test]
-async fn update_account_preferences_serialized_with_confirm_remove_account_never_emits_updated_after_removed() {
+async fn update_account_preferences_serialized_with_confirm_remove_account_never_emits_updated_after_removed()
+ {
     let root = std::env::temp_dir().join(format!("m41l-rm-pref-order-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     let creds = Arc::new(InMemoryCredentialStore::new());
@@ -294,7 +302,10 @@ async fn update_account_preferences_serialized_with_confirm_remove_account_never
     // (a) Preference write enters first (holds keyring_edit_lock -> store while SQLite writer waits
     // on external lock); concurrent confirm_remove_account waits on keyring_edit_lock so
     // AccountUpdated is always emitted strictly before AccountRemoved.
-    let acct1 = core.add_account(valid_icloud_request()).await.expect("add 1");
+    let acct1 = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("add 1");
     let lock_conn = SyncConnection::open(paths.db_path()).expect("open lock conn");
     lock_conn
         .execute_batch("BEGIN IMMEDIATE;")
@@ -320,14 +331,19 @@ async fn update_account_preferences_serialized_with_confirm_remove_account_never
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(core.store.try_lock().is_err(), "preference write must hold store");
+    assert!(
+        core.store.try_lock().is_err(),
+        "preference write must hold store"
+    );
 
     let core_rm = Arc::clone(&core);
     let acct1_rm = acct1.account_id.clone();
     let rm_task = tokio::spawn(async move { core_rm.confirm_remove_account(&acct1_rm).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    lock_conn.execute_batch("COMMIT;").expect("release external lock");
+    lock_conn
+        .execute_batch("COMMIT;")
+        .expect("release external lock");
     drop(lock_conn);
 
     pref_task
@@ -351,7 +367,10 @@ async fn update_account_preferences_serialized_with_confirm_remove_account_never
 
     // (b) confirm_remove_account queues first on keyring_edit_lock ahead of update_account_preferences:
     // removal commits first, preference update returns Account not found, and zero AccountUpdated fires.
-    let acct2 = core.add_account(valid_icloud_request()).await.expect("add 2");
+    let acct2 = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("add 2");
     let hold = core.keyring_edit_lock.lock().await;
 
     let core_rm2 = Arc::clone(&core);
@@ -384,7 +403,10 @@ async fn update_account_preferences_serialized_with_confirm_remove_account_never
         control_rx.recv().await,
         Some(CoreEvent::AccountRemoved(acct2.account_id))
     );
-    assert!(control_rx.try_recv().is_err(), "AccountUpdated must never follow AccountRemoved");
+    assert!(
+        control_rx.try_recv().is_err(),
+        "AccountUpdated must never follow AccountRemoved"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

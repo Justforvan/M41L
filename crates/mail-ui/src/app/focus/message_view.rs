@@ -1,7 +1,9 @@
 //! Message View stop builder.
 
 use mail_core::domain::StandardFolder;
-use mail_render::attachments::{AttachmentSafety, classify_attachment, sanitize_attachment_filename};
+use mail_render::attachments::{
+    AttachmentSafety, classify_attachment, sanitize_attachment_filename,
+};
 
 use super::{FocusStop, MessageViewFocus, SurfaceFocus, stop};
 use crate::app::mailbox_list::{RowTriageControl, triage_controls_for_folder};
@@ -80,15 +82,15 @@ impl AppState {
                 });
             if blocked_remote && !self.message_view.plain_text_mode {
                 stops.push(stop(
-                    SurfaceFocus::MessageView(MessageViewFocus::LoadImages(
-                        msg.message_id.clone(),
-                    )),
+                    SurfaceFocus::MessageView(MessageViewFocus::LoadImages(msg.message_id.clone())),
                     Message::LoadRemoteImages(msg.message_id.clone()),
                 ));
             }
             for attachment in &msg.attachments {
                 if matches!(
-                    self.message_view.attachment_states.get(&attachment.attachment_id),
+                    self.message_view
+                        .attachment_states
+                        .get(&attachment.attachment_id),
                     Some(AttachmentActionState::Busy)
                 ) {
                     continue;

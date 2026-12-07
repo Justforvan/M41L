@@ -71,7 +71,12 @@ impl CoreHandle {
             let guard = self.store.lock().await;
             if let Some(store) = guard.as_ref() {
                 let _ = store
-                    .cas_outbox_state(&item.account_id, outbox_id, OutboxState::Sending, item.state)
+                    .cas_outbox_state(
+                        &item.account_id,
+                        outbox_id,
+                        OutboxState::Sending,
+                        item.state,
+                    )
                     .await;
             }
         }
@@ -488,8 +493,7 @@ impl CoreHandle {
         self.purge_draft_blobs_best_effort(&req.account_id, &req.draft_id)
             .await;
 
-        if self.shut_down.load(Ordering::SeqCst)
-            || self.ensure_not_fenced(&req.account_id).is_err()
+        if self.shut_down.load(Ordering::SeqCst) || self.ensure_not_fenced(&req.account_id).is_err()
         {
             // The durable row survives for Story 4.4 crash-state recovery; never spawn a
             // worker after shutdown or after the account removal fence.

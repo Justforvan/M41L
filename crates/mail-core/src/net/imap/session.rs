@@ -31,11 +31,13 @@ pub(super) struct RustlsImapSession {
 
 impl RustlsImapSession {
     fn session_mut(&mut self) -> Result<&mut LiveSession, CoreError> {
-        self.session.as_mut().ok_or_else(|| CoreError::ConnectionFailed {
-            host: self.host.clone(),
-            port: self.port,
-            reason: "imap_session_closed",
-        })
+        self.session
+            .as_mut()
+            .ok_or_else(|| CoreError::ConnectionFailed {
+                host: self.host.clone(),
+                port: self.port,
+                reason: "imap_session_closed",
+            })
     }
 
     fn map_err(&self, reason: &'static str) -> CoreError {
@@ -423,9 +425,7 @@ impl ImapSyncSession for RustlsImapSession {
                         continue;
                     }
                     let (is_unread, is_starred) = parse_imap_flags(fetch.flags());
-                    let internal_date_ms = fetch
-                        .internal_date()
-                        .map(|dt| dt.timestamp_millis());
+                    let internal_date_ms = fetch.internal_date().map(|dt| dt.timestamp_millis());
                     let size_bytes = u64::from(fetch.size.unwrap_or(0));
                     // shortcut: stores imap_proto::BodyStructure Debug representation rather than JSON; serialize structured JSON in Story 3.4 if parsed directly instead of mail-parser RFC822
                     let bodystructure_json = fetch.bodystructure().map(|bs| format!("{bs:?}"));
@@ -491,11 +491,10 @@ impl ImapSyncSession for RustlsImapSession {
                         continue;
                     }
                     let (is_unread, is_starred) = parse_imap_flags(fetch.flags());
-                    let internal_date_ms = fetch
-                        .internal_date()
-                        .map(|dt| dt.timestamp_millis());
+                    let internal_date_ms = fetch.internal_date().map(|dt| dt.timestamp_millis());
                     let rfc822_bytes = raw_body.to_vec();
-                    let size_bytes = u64::from(fetch.size.unwrap_or(0)).max(rfc822_bytes.len() as u64);
+                    let size_bytes =
+                        u64::from(fetch.size.unwrap_or(0)).max(rfc822_bytes.len() as u64);
                     // shortcut: stores imap_proto::BodyStructure Debug representation rather than JSON; serialize structured JSON in Story 3.4 if parsed directly instead of mail-parser RFC822
                     let bodystructure_json = fetch.bodystructure().map(|bs| format!("{bs:?}"));
                     out.push(FetchedFullMessage {
@@ -528,11 +527,14 @@ impl ImapSyncSession for RustlsImapSession {
             let port = self.port;
             let cycle = max_duration.min(Duration::from_secs(MAX_IDLE_CYCLE_SECS));
 
-            let session = self.session.take().ok_or_else(|| CoreError::ConnectionFailed {
-                host: host.clone(),
-                port,
-                reason: "imap_session_closed",
-            })?;
+            let session = self
+                .session
+                .take()
+                .ok_or_else(|| CoreError::ConnectionFailed {
+                    host: host.clone(),
+                    port,
+                    reason: "imap_session_closed",
+                })?;
 
             let mut idle = session.idle();
             tokio::time::timeout(watchdog, idle.init())

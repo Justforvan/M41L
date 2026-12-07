@@ -981,7 +981,8 @@ async fn smtp_send_raw_stalled_server_maps_timeout_with_unknown_delivery() {
             password: SecretString::new("secret-pass"),
             envelope_from: String::from("bounce@example.test"),
             recipients: vec![String::from("to@example.test")],
-            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: stalled\r\n\r\nBody\r\n".to_vec(),
+            eml: b"From: a@example.test\r\nTo: to@example.test\r\nSubject: stalled\r\n\r\nBody\r\n"
+                .to_vec(),
         })
         .await
         .expect_err("stalled server must time out");
@@ -1087,10 +1088,7 @@ async fn smtp_send_raw_connection_drop_after_data_is_unknown_delivery() {
         let (tcp, _) = listener.accept().await.expect("accept");
         let tls = acc.accept(tcp).await.expect("tls accept");
         let mut reader = BufReader::new(tls);
-        let _ = reader
-            .get_mut()
-            .write_all(b"220 localhost ESMTP\r\n")
-            .await;
+        let _ = reader.get_mut().write_all(b"220 localhost ESMTP\r\n").await;
         let mut line = String::new();
         let mut in_data = false;
         while reader.read_line(&mut line).await.unwrap_or(0) > 0 {

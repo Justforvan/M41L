@@ -89,12 +89,24 @@ fn init_logging_configures_file_sink_clamps_restricted_crates_and_redacts_panics
     assert!(status.success(), "child test exited with failure: {status}");
 
     let log_text = std::fs::read_to_string(dir.join("m41-mail.log")).expect("read m41-mail.log");
-    assert!(log_text.contains("init_logging_smoke_ok"), "log: {log_text}");
+    assert!(
+        log_text.contains("init_logging_smoke_ok"),
+        "log: {log_text}"
+    );
     assert!(log_text.contains("RUSTLS_WARN_ALLOWED"), "log: {log_text}");
     assert!(log_text.contains("payload=[REDACTED]"), "log: {log_text}");
-    assert!(!log_text.contains("LEAK_"), "restricted target leaked: {log_text}");
-    assert!(!log_text.contains("secret_password"), "panic secret leaked: {log_text}");
-    assert!(!log_text.contains("alice@example.com"), "panic email leaked: {log_text}");
+    assert!(
+        !log_text.contains("LEAK_"),
+        "restricted target leaked: {log_text}"
+    );
+    assert!(
+        !log_text.contains("secret_password"),
+        "panic secret leaked: {log_text}"
+    );
+    assert!(
+        !log_text.contains("alice@example.com"),
+        "panic email leaked: {log_text}"
+    );
 
     assert!(
         log_text.contains("privacy_audit_probe"),

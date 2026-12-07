@@ -56,8 +56,14 @@ async fn v1_to_v2_migration_and_startup_orphan_blob_gc_run_cleanly() {
 
     // Pre-migration backup exists, orphan blobs were swept, account preserved.
     assert!(paths.db_backup_path().exists());
-    assert!(!orphan_blob.exists(), "orphan .bin must be swept on startup");
-    assert!(!orphan_part.exists(), "orphan .part must be swept on startup");
+    assert!(
+        !orphan_blob.exists(),
+        "orphan .bin must be swept on startup"
+    );
+    assert!(
+        !orphan_part.exists(),
+        "orphan .part must be swept on startup"
+    );
 
     let snap = core.snapshot().await.expect("snapshot");
     assert_eq!(snap.accounts.len(), 1);
@@ -337,7 +343,11 @@ async fn end_to_end_sync_ingests_windowed_messages_inline_blobs_and_merges_late_
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(merged_threads.len(), 1, "all 3 messages must share surviving thread_id");
+        assert_eq!(
+            merged_threads.len(),
+            1,
+            "all 3 messages must share surviving thread_id"
+        );
 
         let old_state: String = conn
             .query_row(
@@ -409,7 +419,10 @@ async fn end_to_end_sync_ingests_windowed_messages_inline_blobs_and_merges_late_
         )
         .await
         .expect_err("colliding override must be rejected");
-    assert_eq!(collision_err, CoreError::Validation("Folder already mapped"));
+    assert_eq!(
+        collision_err,
+        CoreError::Validation("Folder already mapped")
+    );
 
     // Valid Archive remap clears ArchiveOld rows and hot-reloads worker to sync ArchiveNew.
     core.update_account_preferences(
@@ -509,7 +522,8 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
         .expect("insert acct");
 
     // 1. Ingest HeadersOnly message (UID 50), then upgrade HeadersOnly -> Cached with attachment + inline blob.
-    let raw_hdr = b"From: a@example.com\r\nMessage-ID: <u50@example.com>\r\nSubject: UpgradeMe\r\n\r\n";
+    let raw_hdr =
+        b"From: a@example.com\r\nMessage-ID: <u50@example.com>\r\nSubject: UpgradeMe\r\n\r\n";
     let hdr_msg = parse_imap_message(
         &RawImapMessage {
             standard_folder: StandardFolder::Inbox,
@@ -562,7 +576,10 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
         .lookup_existing_messages_by_uid(&acct_id, "INBOX", 10, &[50])
         .await
         .expect("lookup");
-    assert_eq!(existing.get(&50), Some(&(original_msg_id.clone(), BodyState::HeadersOnly)));
+    assert_eq!(
+        existing.get(&50),
+        Some(&(original_msg_id.clone(), BodyState::HeadersOnly))
+    );
     let inline_uuid = full_msg.attachments[0].blob_uuid.clone().expect("uuid");
     paths
         .write_blob_atomic(
@@ -588,7 +605,10 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
             )
             .unwrap();
         assert_eq!(state, "Cached");
-        assert_eq!(att_count, 1, "HeadersOnly -> Cached upgrade must insert attachments");
+        assert_eq!(
+            att_count, 1,
+            "HeadersOnly -> Cached upgrade must insert attachments"
+        );
     }
 
     // 2. Thread aggregates exclude Trash when non-disposal message exists, and recompute on remap clear.
@@ -653,7 +673,11 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
         .purge_detached_folder_messages(&acct_id, "SentOld")
         .await
         .expect("purge detached SentOld");
-    assert_eq!(purged.len(), 1, "unrebound detached SentOld row must be purged");
+    assert_eq!(
+        purged.len(),
+        1,
+        "unrebound detached SentOld row must be purged"
+    );
     {
         let conn = SyncConnection::open(paths.db_path()).expect("open db");
         let (msg_count, is_starred): (i64, i64) = conn
@@ -663,7 +687,10 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(msg_count, 1, "surviving thread must recompute message_count");
+        assert_eq!(
+            msg_count, 1,
+            "surviving thread must recompute message_count"
+        );
         assert_eq!(is_starred, 0, "surviving thread must recompute is_starred");
     }
 
@@ -698,7 +725,10 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
             )
             .unwrap();
         assert_eq!(uv, 11);
-        assert_eq!(last_uid, None, "UIDVALIDITY reset to empty mailbox must clear last_synced_uid");
+        assert_eq!(
+            last_uid, None,
+            "UIDVALIDITY reset to empty mailbox must clear last_synced_uid"
+        );
     }
 
     store.shutdown().await.expect("shutdown");
@@ -744,7 +774,8 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
     let raw_desc_2 = b"From: b@example.com\r\nSubject: Re: Deep\r\nMessage-ID: <desc2@example.com>\r\nIn-Reply-To: <mid2@example.com>\r\nReferences: <root_100%@example.com> <mid2@example.com>\r\n\r\nDesc 2";
     // Decoy message with similar-looking ID that must NOT match unescaped LIKE wildcards.
     let raw_decoy = b"From: c@example.com\r\nSubject: Decoy\r\nMessage-ID: <decoy@example.com>\r\nReferences: <rootX100ZZ@example.com>\r\n\r\nDecoy";
-    let raw_root = b"From: r@example.com\r\nSubject: Deep\r\nMessage-ID: <root_100%@example.com>\r\n\r\nRoot";
+    let raw_root =
+        b"From: r@example.com\r\nSubject: Deep\r\nMessage-ID: <root_100%@example.com>\r\n\r\nRoot";
 
     let parse_msg = |sf: StandardFolder, remote: &str, uid: u32, raw: &[u8]| {
         parse_imap_message(
@@ -817,12 +848,16 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
 
     // Ingest late-arriving root: must merge desc1 + desc2 via references_json, NOT decoy.
     store
-        .ingest_parsed_messages(&acct_id, vec![parse_msg(StandardFolder::Inbox, "INBOX", 4, raw_root)])
+        .ingest_parsed_messages(
+            &acct_id,
+            vec![parse_msg(StandardFolder::Inbox, "INBOX", 4, raw_root)],
+        )
         .await
         .expect("ingest late root");
 
     // 2. Duplicate standalone root email in two mapped folders (INBOX + Archive) with identical rfc_message_id.
-    let raw_standalone = b"From: s@example.com\r\nSubject: Standalone\r\nMessage-ID: <solo@example.com>\r\n\r\nSolo";
+    let raw_standalone =
+        b"From: s@example.com\r\nSubject: Standalone\r\nMessage-ID: <solo@example.com>\r\n\r\nSolo";
     store
         .ingest_parsed_messages(
             &acct_id,
@@ -846,7 +881,11 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(merged_tids.len(), 1, "desc1, desc2, and late root must share one thread");
+        assert_eq!(
+            merged_tids.len(),
+            1,
+            "desc1, desc2, and late root must share one thread"
+        );
 
         let decoy_tid: String = conn
             .query_row(
@@ -861,7 +900,9 @@ async fn references_json_only_late_parent_merge_and_duplicate_root_rfc_message_i
         );
 
         let solo_tids: Vec<String> = conn
-            .prepare("SELECT DISTINCT thread_id FROM messages WHERE rfc_message_id = 'solo@example.com'")
+            .prepare(
+                "SELECT DISTINCT thread_id FROM messages WHERE rfc_message_id = 'solo@example.com'",
+            )
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
@@ -936,7 +977,8 @@ async fn quick_reply_thread_merge_demotes_older_draft_without_unique_index_failu
 
     let raw_a = b"From: a@example.com\r\nSubject: Re: Merge\r\nMessage-ID: <qr-a@example.com>\r\nReferences: <qr-root@example.com>\r\n\r\nA";
     let raw_b = b"From: b@example.com\r\nSubject: Re: Merge\r\nMessage-ID: <qr-b@example.com>\r\nReferences: <qr-root@example.com>\r\n\r\nB";
-    let raw_root = b"From: r@example.com\r\nSubject: Merge\r\nMessage-ID: <qr-root@example.com>\r\n\r\nRoot";
+    let raw_root =
+        b"From: r@example.com\r\nSubject: Merge\r\nMessage-ID: <qr-root@example.com>\r\n\r\nRoot";
     let parse_msg = |remote: &str, uid: u32, raw: &[u8]| {
         parse_imap_message(
             &RawImapMessage {

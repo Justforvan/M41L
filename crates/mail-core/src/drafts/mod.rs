@@ -166,8 +166,10 @@ pub(crate) fn match_identity(
     to_addrs: &[String],
     delivered_to: Option<&str>,
 ) -> Option<SenderIdentityId> {
-    let mut haystack: HashSet<String> =
-        to_addrs.iter().map(|addr| addr.to_ascii_lowercase()).collect();
+    let mut haystack: HashSet<String> = to_addrs
+        .iter()
+        .map(|addr| addr.to_ascii_lowercase())
+        .collect();
     if let Some(raw) = delivered_to {
         haystack.extend(
             split_address_list(raw)
@@ -219,19 +221,14 @@ pub(crate) fn reply_seed(
         let cc = dedup_case_insensitive(source.cc_addresses.iter().cloned());
         let to = strip_own_identities(to, identities);
         let mut cc = strip_own_identities(cc, identities);
-        let to_keys: HashSet<String> =
-            to.iter().map(|addr| addr.to_ascii_lowercase()).collect();
+        let to_keys: HashSet<String> = to.iter().map(|addr| addr.to_ascii_lowercase()).collect();
         cc.retain(|addr| !to_keys.contains(&addr.to_ascii_lowercase()));
         (to, cc)
     } else {
         (reply_targets.into_iter().take(1).collect(), Vec::new())
     };
 
-    let sender_identity_id = match_identity(
-        identities,
-        &to_addrs,
-        source.delivered_to.as_deref(),
-    );
+    let sender_identity_id = match_identity(identities, &to_addrs, source.delivered_to.as_deref());
 
     DraftSeed {
         sender_identity_id,
@@ -243,19 +240,13 @@ pub(crate) fn reply_seed(
             .rfc_message_id
             .as_deref()
             .and_then(normalize_message_id),
-        references_header: build_references(
-            &source.references,
-            source.rfc_message_id.as_deref(),
-        ),
+        references_header: build_references(&source.references, source.rfc_message_id.as_deref()),
         body_text: String::new(),
     }
 }
 
 /// Seeds a Forward draft with the plain forwarded header block and source body.
-pub(crate) fn forward_seed(
-    source: &DraftSeedSource,
-    identities: &[SenderIdentity],
-) -> DraftSeed {
+pub(crate) fn forward_seed(source: &DraftSeedSource, identities: &[SenderIdentity]) -> DraftSeed {
     DraftSeed {
         sender_identity_id: match_identity(identities, &[], source.delivered_to.as_deref()),
         subject: forward_subject(&source.subject),

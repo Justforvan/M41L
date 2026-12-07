@@ -345,8 +345,18 @@ fn browser_fallback_blocks_comment_and_hex_escape_css_bypasses_and_deep_nesting(
         r#"<p style="behavi\6fr: url(https://tracker.example/b.htc); pos\69tion: fixed; color: #111">Ok</p>"#,
     )
     .expect("native ok");
-    assert!(!native.sanitized_html.to_ascii_lowercase().contains("behavior"));
-    assert!(!native.sanitized_html.to_ascii_lowercase().contains("position"));
+    assert!(
+        !native
+            .sanitized_html
+            .to_ascii_lowercase()
+            .contains("behavior")
+    );
+    assert!(
+        !native
+            .sanitized_html
+            .to_ascii_lowercase()
+            .contains("position")
+    );
 
     // Deeply nested @media and parentheses (> MAX_CSS_DEPTH) terminate safely without stack overflow.
     let mut deep_media = String::from("<style>");

@@ -7,7 +7,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 
 use super::{
-    RedactingFields, SENSITIVE_FIELD_NAMES, RotatingLogWriter, build_env_filter,
+    RedactingFields, RotatingLogWriter, SENSITIVE_FIELD_NAMES, build_env_filter,
     install_redacted_panic_hook, is_sensitive_field,
 };
 
@@ -145,7 +145,10 @@ fn redacting_fields_hides_every_sensitive_value_and_preserves_ids() {
         output.contains("message_id=\"01937c00-0001-7000-8000-000000000002\""),
         "allowed message id was altered: {output}"
     );
-    assert!(output.contains("host=\"imap.example.test\""), "host missing: {output}");
+    assert!(
+        output.contains("host=\"imap.example.test\""),
+        "host missing: {output}"
+    );
     assert!(output.contains("port=993"), "port missing: {output}");
 }
 
@@ -173,7 +176,10 @@ fn redacting_fields_escapes_control_characters_in_messages() {
         );
     }
     for raw in ['\u{1b}', '\u{07}', '\u{08}', '\u{0c}', '\u{7f}', '\u{9b}'] {
-        assert!(!output.contains(raw), "raw control character leaked: {output}");
+        assert!(
+            !output.contains(raw),
+            "raw control character leaked: {output}"
+        );
     }
 }
 
@@ -224,7 +230,10 @@ fn redacting_fields_records_error_source_chain() {
 
     let output = String::from_utf8(capture.0.lock().expect("lock").clone()).expect("utf8");
     assert!(output.contains("error_probe"), "message missing: {output}");
-    assert!(output.contains("outer_failure"), "outer error missing: {output}");
+    assert!(
+        output.contains("outer_failure"),
+        "outer error missing: {output}"
+    );
     assert!(
         output.contains("error.sources=[\"root_cause\"]"),
         "error source chain missing: {output}"
@@ -336,9 +345,18 @@ fn env_filter_defaults_and_invalid_directives_clamp_safely() {
         });
 
         let output = String::from_utf8(capture.0.lock().expect("lock").clone()).expect("utf8");
-        assert!(output.contains("INFO_ALLOWED"), "missing INFO_ALLOWED for {candidate:?}: {output}");
-        assert!(output.contains("RUSTLS_WARN_ALLOWED"), "missing RUSTLS_WARN_ALLOWED for {candidate:?}: {output}");
-        assert!(!output.contains("LEAK_"), "unexpected leak for {candidate:?}: {output}");
+        assert!(
+            output.contains("INFO_ALLOWED"),
+            "missing INFO_ALLOWED for {candidate:?}: {output}"
+        );
+        assert!(
+            output.contains("RUSTLS_WARN_ALLOWED"),
+            "missing RUSTLS_WARN_ALLOWED for {candidate:?}: {output}"
+        );
+        assert!(
+            !output.contains("LEAK_"),
+            "unexpected leak for {candidate:?}: {output}"
+        );
     }
 }
 
@@ -413,7 +431,10 @@ fn rotating_log_preserves_utf8_boundaries_and_does_not_truncate_when_backup_lock
 
     let backup1 = dir_lock.join("m41-mail.log.1");
     let locked_backup = std::os::windows::fs::OpenOptionsExt::share_mode(
-        std::fs::OpenOptions::new().create(true).write(true).read(true),
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true),
         0,
     )
     .open(&backup1)
@@ -445,8 +466,18 @@ fn reopening_writer_preserves_existing_log_size_for_rotation() {
         dir.join("m41-mail.log.1").exists(),
         "reopened writer must account for existing m41-mail.log size before appending"
     );
-    assert_eq!(std::fs::metadata(dir.join("m41-mail.log.1")).expect("b1").len(), 100);
-    assert_eq!(std::fs::metadata(dir.join("m41-mail.log")).expect("active").len(), 41);
+    assert_eq!(
+        std::fs::metadata(dir.join("m41-mail.log.1"))
+            .expect("b1")
+            .len(),
+        100
+    );
+    assert_eq!(
+        std::fs::metadata(dir.join("m41-mail.log"))
+            .expect("active")
+            .len(),
+        41
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

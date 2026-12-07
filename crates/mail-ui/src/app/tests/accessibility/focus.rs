@@ -218,7 +218,10 @@ fn focused_helper_styles_keep_the_primary_ring() {
     let ring = focus_ring_style(true);
     assert_eq!(ring.border.color, tokens::PRIMARY);
     assert_eq!(ring.border.width, tokens::FOCUS_RING_WIDTH);
-    assert_eq!(focus_ring_style(false).border.color, iced::Color::TRANSPARENT);
+    assert_eq!(
+        focus_ring_style(false).border.color,
+        iced::Color::TRANSPARENT
+    );
 
     let icon = icon_button_style(false, true, button::Status::Active);
     assert_eq!(icon.border.color, tokens::PRIMARY);
@@ -332,9 +335,13 @@ fn tab_onto_row_triage_mirrors_fields_and_activates_triage() {
     // Start on the row stop and Tab forward into its first triage control.
     state.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::Row(thread_id.clone())));
     let _ = state.handle_surface_focus_move(1);
-    assert_eq!(state.surface_focus, Some(SurfaceFocus::Mailbox(
-        MailboxFocus::RowTriage(thread_id.clone(), RowTriageControl::ToggleRead)
-    )));
+    assert_eq!(
+        state.surface_focus,
+        Some(SurfaceFocus::Mailbox(MailboxFocus::RowTriage(
+            thread_id.clone(),
+            RowTriageControl::ToggleRead
+        )))
+    );
     assert_eq!(state.mailbox.focused_thread_row, Some(thread_id.clone()));
     assert_eq!(
         state.mailbox.focused_triage_control,
@@ -342,7 +349,11 @@ fn tab_onto_row_triage_mirrors_fields_and_activates_triage() {
     );
 
     let _ = state.update(Message::SurfaceActivateFocus);
-    assert_eq!(state.surface, ActiveSurface::MailboxList, "triage must not open the thread");
+    assert_eq!(
+        state.surface,
+        ActiveSurface::MailboxList,
+        "triage must not open the thread"
+    );
     assert!(
         !state.mailbox.page.rows[0].is_unread,
         "Enter marks the focused row read"
@@ -596,9 +607,8 @@ fn quick_reply_listener_mode_tracks_dock_focus_not_the_open_draft() {
     let snap = rt.block_on(core.snapshot()).expect("snap");
     let (mut state, _) = AppState::new(Arc::clone(&core), snap);
     state.surface = ActiveSurface::MessageView;
-    state.message_view.quick_reply.draft = Some(quick_reply_draft(
-        &mail_core::domain::AccountId::new_v7(),
-    ));
+    state.message_view.quick_reply.draft =
+        Some(quick_reply_draft(&mail_core::domain::AccountId::new_v7()));
 
     assert_eq!(
         state.surface_listener_mode(),

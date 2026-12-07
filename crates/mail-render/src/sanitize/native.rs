@@ -171,10 +171,7 @@ pub fn sanitize_native_html(raw_html: &str) -> Result<SanitizeNativeResult, Rend
 
     let sanitized_html = builder.clean(raw_html).to_string();
 
-    let remote_image_urls = remote_urls
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let remote_image_urls = remote_urls.lock().map(|g| g.clone()).unwrap_or_default();
     let stripped_css_remote_urls = css_remote_urls
         .lock()
         .map(|g| g.clone())

@@ -98,8 +98,15 @@ async fn trash_permanent_delete_modal_guards_sqlite_on_cancel_and_expunges_on_co
     assert_eq!(modal.confirm_label(), "Delete");
     assert_eq!(modal.focused, ModalFocus::Cancel);
     assert_eq!(modal.tone(), ConfirmationTone::Danger);
-    assert!(!modal.body().contains('\u{2014}'), "no em dashes in modal copy");
-    assert_eq!(modal.body().matches('.').count(), 1, "one terse safety sentence");
+    assert!(
+        !modal.body().contains('\u{2014}'),
+        "no em dashes in modal copy"
+    );
+    assert_eq!(
+        modal.body().matches('.').count(),
+        1,
+        "one terse safety sentence"
+    );
     drop(state.view());
 
     // Cancel closes modal with zero DB writes and restores focus to triggering Delete button.
@@ -149,7 +156,10 @@ async fn trash_permanent_delete_modal_guards_sqlite_on_cancel_and_expunges_on_co
         "Confirm must expunge the seeded Trash message and enqueue 1 pending_op"
     );
     let _ = state.update(msg);
-    assert!(state.modal.is_none(), "modal closes after expunge completes");
+    assert!(
+        state.modal.is_none(),
+        "modal closes after expunge completes"
+    );
     assert_eq!(state.mailbox.focused_thread_row, None);
     assert_eq!(state.mailbox.focused_triage_control, None);
     assert!(
@@ -171,7 +181,10 @@ async fn trash_permanent_delete_modal_guards_sqlite_on_cancel_and_expunges_on_co
         })
         .await
         .expect("query pending_ops");
-    assert_eq!(pending_expunge_count, 1, "durable expunge pending_op must exist");
+    assert_eq!(
+        pending_expunge_count, 1,
+        "durable expunge pending_op must exist"
+    );
 
     store.shutdown().await.expect("shutdown store");
     core.shutdown().await.expect("shutdown");
@@ -180,8 +193,7 @@ async fn trash_permanent_delete_modal_guards_sqlite_on_cancel_and_expunges_on_co
 
 #[tokio::test]
 async fn trash_modal_cancel_allows_immediate_arrow_navigation_and_error_shows_modal_error() {
-    let (root, _paths, _creds, core) =
-        boot_test_core("modal-trash-nav-err", Ok(()), Ok(())).await;
+    let (root, _paths, _creds, core) = boot_test_core("modal-trash-nav-err", Ok(()), Ok(())).await;
     let acct = core
         .add_account(AddAccountRequest {
             provider_kind: ProviderKind::Custom,

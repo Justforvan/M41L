@@ -140,10 +140,7 @@ impl Visit for RedactingVisitor<'_> {
                 .map(|source| format!("{source:?}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.write_field(
-                field,
-                &format_args!("{value} {name}.sources=[{rendered}]"),
-            );
+            self.write_field(field, &format_args!("{value} {name}.sources=[{rendered}]"));
         }
     }
 }

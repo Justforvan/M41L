@@ -12,7 +12,9 @@ mod view;
 use std::collections::{HashMap, HashSet};
 
 use iced::widget::Id;
-use mail_core::domain::{AccountId, AttachmentId, MessageId, StandardFolder, ThreadDetail, ThreadId};
+use mail_core::domain::{
+    AccountId, AttachmentId, MessageId, StandardFolder, ThreadDetail, ThreadId,
+};
 
 pub use self::attachments::{AttachmentActionError, AttachmentActionState};
 #[cfg(test)]

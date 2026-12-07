@@ -22,13 +22,9 @@ fn repo_root() -> PathBuf {
 
 fn read(relative: &str) -> String {
     let path = repo_root().join(relative);
-    fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()))
+    fs::read_to_string(&path).unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()))
 }
 
 fn assert_contains(haystack: &str, needle: &str, label: &str) {
-    assert!(
-        haystack.contains(needle),
-        "{label} must contain `{needle}`"
-    );
+    assert!(haystack.contains(needle), "{label} must contain `{needle}`");
 }

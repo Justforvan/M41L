@@ -33,10 +33,7 @@ use crate::storage_paths::AppPaths;
 use crate::store::{LATEST_SCHEMA_VERSION, MIGRATION_0001_INIT};
 
 fn temp_paths(tag: &str) -> (PathBuf, AppPaths) {
-    let root = std::env::temp_dir().join(format!(
-        "m41l-sync-test-{tag}-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("m41l-sync-test-{tag}-{}", uuid::Uuid::new_v4()));
     (root.clone(), AppPaths::from_root(root))
 }
 
@@ -103,7 +100,12 @@ impl MockImapState {
         let key = self.folder_key(dest)?;
         let folder = self.folders.get_mut(&key)?;
         let max_uid = folder.messages.iter().map(|m| m.uid).max().unwrap_or(0);
-        let next = self.uidnext.get(&key).copied().unwrap_or(0).max(max_uid + 1);
+        let next = self
+            .uidnext
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .max(max_uid + 1);
         self.uidnext.insert(key, next + 1);
         msg.uid = next;
         folder.messages.push(msg);
@@ -275,8 +277,10 @@ impl ImapSyncSession for MockImapSession {
             let key = self.selected_key()?;
             let mut g = self.state.lock().unwrap();
             let sign = if add { '+' } else { '-' };
-            g.ops_log
-                .push(format!("UID STORE {uid} {sign}FLAGS.SILENT ({})", flag.as_imap()));
+            g.ops_log.push(format!(
+                "UID STORE {uid} {sign}FLAGS.SILENT ({})",
+                flag.as_imap()
+            ));
             if g.reject_next_stores > 0 {
                 g.reject_next_stores -= 1;
                 return Err(mock_rejected());
@@ -382,7 +386,8 @@ impl ImapSyncSession for MockImapSession {
             let Some(quoted) = crate::net::imap_quoted_message_id(rfc_message_id) else {
                 return Ok(Vec::new());
             };
-            g.ops_log.push(format!("UID SEARCH HEADER Message-ID {quoted}"));
+            g.ops_log
+                .push(format!("UID SEARCH HEADER Message-ID {quoted}"));
             if g.fail_header_search {
                 return Err(mock_rejected());
             }
@@ -479,7 +484,9 @@ impl ImapSyncSession for MockImapSession {
         let state = Arc::clone(&self.state);
         let selected = self.selected.clone();
         Box::pin(async move {
-            let cutoff = Timestamp::now().as_millisecond().saturating_sub(SYNC_WINDOW_MS);
+            let cutoff = Timestamp::now()
+                .as_millisecond()
+                .saturating_sub(SYNC_WINDOW_MS);
             let g = state.lock().unwrap();
             let Some(name) = selected else {
                 return Ok(Vec::new());
@@ -623,7 +630,11 @@ impl CredentialStore for CountingMissingCredStore {
         Ok(())
     }
 
-    fn get(&self, account_id: &AccountId, _slot: CredentialSlot) -> Result<SecretString, CoreError> {
+    fn get(
+        &self,
+        account_id: &AccountId,
+        _slot: CredentialSlot,
+    ) -> Result<SecretString, CoreError> {
         self.get_calls.fetch_add(1, Ordering::SeqCst);
         Err(CoreError::MissingCredentials {
             account_id: account_id.clone(),
@@ -652,7 +663,6 @@ fn sample_add_request() -> AddAccountRequest {
         smtp_password: SecretString::new("secret-smtp"),
     }
 }
-
 
 mod append_replay;
 mod attachments;

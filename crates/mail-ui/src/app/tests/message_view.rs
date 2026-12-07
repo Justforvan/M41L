@@ -185,7 +185,14 @@ fn reading_view_triage_parity_trash_modal_and_manual_mark_unread_no_re_read() {
     let _ = state.update(Message::ReadingViewTriageRequested(
         ThreadTriageAction::SetRead(false),
     ));
-    assert!(state.message_view.detail.as_ref().expect("detail").is_unread);
+    assert!(
+        state
+            .message_view
+            .detail
+            .as_ref()
+            .expect("detail")
+            .is_unread
+    );
     assert!(state.message_view.auto_marked_read);
 
     // Reloading detail with is_unread = true must NOT flip it back to read.
@@ -200,13 +207,27 @@ fn reading_view_triage_parity_trash_modal_and_manual_mark_unread_no_re_read() {
             true,
         ))),
     ));
-    assert!(state.message_view.detail.as_ref().expect("detail").is_unread);
+    assert!(
+        state
+            .message_view
+            .detail
+            .as_ref()
+            .expect("detail")
+            .is_unread
+    );
 
     // Star toggles optimistically.
     let _ = state.update(Message::ReadingViewTriageRequested(
         ThreadTriageAction::SetStarred(true),
     ));
-    assert!(state.message_view.detail.as_ref().expect("detail").is_starred);
+    assert!(
+        state
+            .message_view
+            .detail
+            .as_ref()
+            .expect("detail")
+            .is_starred
+    );
 
     // Archive exits to MailboxList and removes the row optimistically.
     let _ = state.update(Message::ReadingViewTriageRequested(
@@ -498,13 +519,8 @@ fn message_view_triage_completion_open_unread_branches_non_disposal_scope_and_fe
     });
     assert_eq!(state.message_view.in_flight_triage, 1);
 
-    let mut two_msg_detail = sample_detail(
-        &acct_id,
-        &tid,
-        &mid_inbox,
-        MessageBodyState::Cached,
-        true,
-    );
+    let mut two_msg_detail =
+        sample_detail(&acct_id, &tid, &mid_inbox, MessageBodyState::Cached, true);
     two_msg_detail.messages.push(ThreadMessageDetail {
         message_id: mid_sent.clone(),
         account_id: acct_id.clone(),
@@ -529,10 +545,7 @@ fn message_view_triage_completion_open_unread_branches_non_disposal_scope_and_fe
     two_msg_detail.is_starred = true;
 
     let seq = state.message_view.detail_seq;
-    let _ = state.update(Message::ThreadDetailLoaded(
-        seq,
-        Ok(Some(two_msg_detail)),
-    ));
+    let _ = state.update(Message::ThreadDetailLoaded(seq, Ok(Some(two_msg_detail))));
     let detail = state.message_view.detail.as_ref().expect("detail");
     assert!(
         !detail.is_unread,
@@ -608,7 +621,14 @@ fn message_view_triage_completion_open_unread_branches_non_disposal_scope_and_fe
     ));
     assert!(state.message_view.auto_marked_read);
     assert_eq!(state.message_view.in_flight_triage, 1);
-    assert!(!state.message_view.detail.as_ref().expect("detail").is_unread);
+    assert!(
+        !state
+            .message_view
+            .detail
+            .as_ref()
+            .expect("detail")
+            .is_unread
+    );
 
     // 6. FetchMessageBody while already Fetching is deduplicated (no-op).
     assert_eq!(
@@ -645,8 +665,7 @@ fn seed_thread_message(
     folder: &str,
     subject: &str,
     from_address: &str,
-    #[allow(clippy::too_many_arguments)]
-    is_unread: bool,
+    #[allow(clippy::too_many_arguments)] is_unread: bool,
 ) {
     let conn = rusqlite::Connection::open(paths.db_path()).expect("open db");
     conn.execute(
@@ -663,9 +682,11 @@ fn seed_thread_message(
     )
     .expect("insert thread");
     let uid: i64 = conn
-        .query_row("SELECT COALESCE(MAX(uid), 0) + 1 FROM messages", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT COALESCE(MAX(uid), 0) + 1 FROM messages",
+            [],
+            |row| row.get(0),
+        )
         .expect("next uid");
     conn.execute(
         "INSERT INTO messages (
@@ -855,7 +876,10 @@ async fn quick_reply_dock_autosaves_back_flushes_and_never_touches_a_composer_dr
     let edit_task = state.update(Message::QuickReplyBodyAction(text_editor::Action::Edit(
         text_editor::Edit::Insert('H'),
     )));
-    assert!(edit_task.units() > 0, "typing must schedule a debounced save");
+    assert!(
+        edit_task.units() > 0,
+        "typing must schedule a debounced save"
+    );
     assert!(state.message_view.quick_reply.dirty);
     assert!(state.message_view.quick_reply.user_edited);
 
@@ -867,7 +891,10 @@ async fn quick_reply_dock_autosaves_back_flushes_and_never_touches_a_composer_dr
     let _ = state.update(saved);
     let quick = &state.message_view.quick_reply;
     assert!(!quick.dirty);
-    assert_eq!(quick.save_status, crate::app::composer::ComposerSaveStatus::Saved);
+    assert_eq!(
+        quick.save_status,
+        crate::app::composer::ComposerSaveStatus::Saved
+    );
     assert_eq!(draft_body(&paths, &quick_id).as_deref(), Some("H"));
 
     let composer_after = core
@@ -1026,9 +1053,17 @@ async fn drafts_quick_reply_row_opens_without_mark_read_and_focuses_the_dock() {
     assert_eq!(state.surface, ActiveSurface::MessageView);
     assert_eq!(state.message_view.folder, StandardFolder::Inbox);
     assert!(state.message_view.suppress_auto_mark_read);
-    assert_eq!(state.message_view.quick_reply.focus, Some(QuickReplyFocus::Body));
     assert_eq!(
-        state.message_view.quick_reply.draft.as_ref().map(|d| d.body_text.clone()),
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Body)
+    );
+    assert_eq!(
+        state
+            .message_view
+            .quick_reply
+            .draft
+            .as_ref()
+            .map(|d| d.body_text.clone()),
         Some(String::from("D"))
     );
     assert!(
@@ -1116,7 +1151,11 @@ async fn quick_reply_discards_an_unedited_row_on_leave_and_flushes_on_close() {
     let discarded = drive_output(back_task).await;
     let _ = state.update(discarded);
     assert_eq!(state.surface, ActiveSurface::MailboxList);
-    assert_eq!(count_drafts(&paths), 0, "unedited QuickReply must be discarded");
+    assert_eq!(
+        count_drafts(&paths),
+        0,
+        "unedited QuickReply must be discarded"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -1277,11 +1316,20 @@ async fn quick_reply_focus_and_merge_reload_keep_the_docked_edit() {
         .clone();
 
     let _ = state.update(Message::QuickReplyFocusMove(1));
-    assert_eq!(state.message_view.quick_reply.focus, Some(QuickReplyFocus::Body));
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Body)
+    );
     let _ = state.update(Message::QuickReplyFocusMove(1));
-    assert_eq!(state.message_view.quick_reply.focus, Some(QuickReplyFocus::Expand));
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Expand)
+    );
     let _ = state.update(Message::QuickReplyFocusMove(-1));
-    assert_eq!(state.message_view.quick_reply.focus, Some(QuickReplyFocus::Body));
+    assert_eq!(
+        state.message_view.quick_reply.focus,
+        Some(QuickReplyFocus::Body)
+    );
     let _ = state.update(Message::QuickReplyClearFocus);
     assert_eq!(state.message_view.quick_reply.focus, None);
 
@@ -1413,13 +1461,22 @@ async fn close_flushes_the_dirty_dock_even_when_the_composer_is_open() {
     let created = drive_output(create_task).await;
     let _ = state.update(created);
     assert_eq!(state.surface, ActiveSurface::Composer);
-    assert!(state.composer.as_ref().is_some_and(|composer| !composer.user_edited));
+    assert!(
+        state
+            .composer
+            .as_ref()
+            .is_some_and(|composer| !composer.user_edited)
+    );
 
     let close_task = state.update(Message::CloseRequested(window::Id::unique()));
     let out = drive_output(close_task).await;
     assert!(matches!(out, Message::ShutdownCompleted(_, Ok(_))));
     assert_eq!(draft_body(&paths, &quick_id).as_deref(), Some("K"));
-    assert_eq!(count_drafts(&paths), 1, "the unedited Composer is discarded");
+    assert_eq!(
+        count_drafts(&paths),
+        1,
+        "the unedited Composer is discarded"
+    );
 }
 
 #[tokio::test]
@@ -2703,12 +2760,10 @@ fn seed_dock_with_draft(state: &mut AppState) -> DraftId {
 
 #[tokio::test]
 async fn quick_reply_send_is_keyboard_reachable_and_busy_blocks_resurrection() {
-    let (root, _paths, core, mut state) =
-        state_with_account("ui-quick-reply-send-busy").await;
+    let (root, _paths, core, mut state) = state_with_account("ui-quick-reply-send-busy").await;
     let draft_id = seed_dock_with_draft(&mut state);
 
-    state.message_view.quick_reply.save_status =
-        crate::app::composer::ComposerSaveStatus::Saving;
+    state.message_view.quick_reply.save_status = crate::app::composer::ComposerSaveStatus::Saving;
     assert_eq!(
         state.update(Message::QuickReplySend).units(),
         0,
@@ -2734,10 +2789,7 @@ async fn quick_reply_send_is_keyboard_reachable_and_busy_blocks_resurrection() {
     assert_eq!(state.update(Message::QuickReplyExpand).units(), 0);
     assert_eq!(state.update(Message::BackFromMessageView).units(), 0);
     assert_eq!(state.surface, ActiveSurface::MessageView);
-    assert_eq!(
-        state.message_view.quick_reply.draft_id(),
-        Some(&draft_id)
-    );
+    assert_eq!(state.message_view.quick_reply.draft_id(), Some(&draft_id));
 
     let result = drive_output(task).await;
     let _ = state.update(result);
@@ -2754,8 +2806,7 @@ async fn quick_reply_send_is_keyboard_reachable_and_busy_blocks_resurrection() {
 
 #[tokio::test]
 async fn quick_reply_send_success_clears_the_dock_and_reloads() {
-    let (root, _paths, core, mut state) =
-        state_with_account("ui-quick-reply-send-ok").await;
+    let (root, _paths, core, mut state) = state_with_account("ui-quick-reply-send-ok").await;
     let draft_id = seed_dock_with_draft(&mut state);
     state.message_view.quick_reply.sending = true;
 
@@ -2821,11 +2872,7 @@ async fn reply_requires_a_received_source() {
     drop(state.view());
 
     let task = state.update(Message::ReplyFromMessageView);
-    assert_eq!(
-        task.units(),
-        0,
-        "Trash and Junk are not replyable sources"
-    );
+    assert_eq!(task.units(), 0, "Trash and Junk are not replyable sources");
     assert!(state.composer.is_none());
     assert_eq!(state.surface, ActiveSurface::MessageView);
 
@@ -2835,8 +2882,7 @@ async fn reply_requires_a_received_source() {
 
 #[tokio::test]
 async fn stale_quick_reply_send_completion_clears_without_reload() {
-    let (root, paths, core, mut state) =
-        state_with_account("ui-quick-reply-sent-stale").await;
+    let (root, paths, core, mut state) = state_with_account("ui-quick-reply-sent-stale").await;
     let account_id = state.active_account().expect("account").account_id.clone();
     let thread_id = ThreadId::new_v7();
     let message_id = MessageId::new_v7();
@@ -2884,8 +2930,7 @@ async fn stale_quick_reply_send_completion_clears_without_reload() {
 
 #[tokio::test]
 async fn quick_reply_expand_completion_does_not_replace_active_composer() {
-    let (root, paths, core, mut state) =
-        state_with_account("ui-quick-reply-expand-composer").await;
+    let (root, paths, core, mut state) = state_with_account("ui-quick-reply-expand-composer").await;
     let account_id = state.active_account().expect("account").account_id.clone();
     let thread_id = ThreadId::new_v7();
     let message_id = MessageId::new_v7();
@@ -2940,8 +2985,7 @@ async fn quick_reply_expand_completion_does_not_replace_active_composer() {
 
 #[tokio::test]
 async fn stale_quick_reply_discard_completion_skips_the_leave() {
-    let (root, paths, core, mut state) =
-        state_with_account("ui-quick-reply-discard-stale").await;
+    let (root, paths, core, mut state) = state_with_account("ui-quick-reply-discard-stale").await;
     let account_id = state.active_account().expect("account").account_id.clone();
     let thread_id = ThreadId::new_v7();
     let message_id = MessageId::new_v7();
@@ -3090,10 +3134,10 @@ async fn message_view_renders_centered_responsive_layouts_and_loading_states() {
     );
     html_detail.messages[0].raw_html = Some(String::from("<p>Hello</p>"));
     state.message_view.detail = Some(html_detail);
-    state
-        .message_view
-        .html_states
-        .insert(msg_id.clone(), crate::app::message_view::MessageHtmlState::Preparing);
+    state.message_view.html_states.insert(
+        msg_id.clone(),
+        crate::app::message_view::MessageHtmlState::Preparing,
+    );
     assert!(state.has_active_loading());
     let _ = state.view();
 

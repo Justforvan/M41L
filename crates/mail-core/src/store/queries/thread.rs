@@ -198,8 +198,8 @@ fn decode_thread_message_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Thr
     let raw_plain: Option<String> = row.get(15)?;
     let raw_html: Option<String> = row.get(16)?;
 
-    let body_state =
-        MessageBodyState::from_db_str(&body_state_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let body_state = MessageBodyState::from_db_str(&body_state_raw)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
     let body_plain = if body_state == MessageBodyState::Cached {
         resolve_display_body_plain(raw_plain.as_deref(), raw_html.as_deref())
     } else {
@@ -508,10 +508,8 @@ impl SqliteStore {
             recompute_thread_aggregates_sync(conn, &thread_id, now_ms)
                 .map_err(|err| CoreError::from_rusqlite("persist_fetched_body", &err))?;
 
-            let body_plain = resolve_display_body_plain(
-                parsed.raw_plain.as_deref(),
-                parsed.raw_html.as_deref(),
-            );
+            let body_plain =
+                resolve_display_body_plain(parsed.raw_plain.as_deref(), parsed.raw_html.as_deref());
             let attachments = parsed
                 .attachments
                 .iter()

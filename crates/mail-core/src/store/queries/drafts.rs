@@ -65,15 +65,13 @@ fn decode_local_draft_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalDraf
     let draft_id = DraftId::parse(&draft_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let account_id = AccountId::parse(&acct_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let thread_id = match thread_raw {
-        Some(raw) => {
-            Some(ThreadId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?)
-        }
+        Some(raw) => Some(ThreadId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?),
         None => None,
     };
     let sender_identity_id = match identity_raw {
-        Some(raw) => Some(
-            SenderIdentityId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
-        ),
+        Some(raw) => {
+            Some(SenderIdentityId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?)
+        }
         None => None,
     };
 
@@ -180,7 +178,10 @@ pub(super) fn insert_local_draft_row(
             draft.account_id.as_str(),
             draft.thread_id.as_ref().map(ThreadId::as_str),
             draft.draft_kind.as_db_str(),
-            draft.sender_identity_id.as_ref().map(SenderIdentityId::as_str),
+            draft
+                .sender_identity_id
+                .as_ref()
+                .map(SenderIdentityId::as_str),
             encode_json_string_list(&draft.to_addrs),
             encode_json_string_list(&draft.cc_addrs),
             encode_json_string_list(&draft.bcc_addrs),
@@ -219,7 +220,9 @@ fn query_draft_list_page_inner(
 
     let count_sql = format!("SELECT COUNT(*) FROM local_drafts d{scope_clause}");
     let total_raw: i64 =
-        conn.query_row(&count_sql, params_from_iter(bind_params.iter()), |row| row.get(0))?;
+        conn.query_row(&count_sql, params_from_iter(bind_params.iter()), |row| {
+            row.get(0)
+        })?;
     let total_count = u64::try_from(total_raw).unwrap_or(0);
 
     if total_count == 0 || query.limit == 0 {
@@ -271,22 +274,20 @@ fn query_draft_list_page_inner(
             let thread_folder_raw: Option<String> = row.get(10)?;
             let thread_folder = match thread_folder_raw {
                 Some(raw) => Some(
-                    StandardFolder::from_db_str(&raw)
-                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    StandardFolder::from_db_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
                 ),
                 None => None,
             };
             let attachments = decode_attachments_json(&attachments_json);
             Ok(DraftSummary {
-                draft_id: DraftId::parse(&draft_raw)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                draft_id: DraftId::parse(&draft_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
                 account_id: AccountId::parse(&acct_raw)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?,
                 account_display_name: row.get(2)?,
                 thread_id: match thread_raw {
-                    Some(raw) => Some(
-                        ThreadId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    ),
+                    Some(raw) => {
+                        Some(ThreadId::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?)
+                    }
                     None => None,
                 },
                 thread_folder,
@@ -313,7 +314,8 @@ fn query_draft_list_page_inner(
 pub(crate) fn list_referenced_draft_blobs_sync(
     conn: &SyncConnection,
 ) -> rusqlite::Result<Option<HashSet<(String, String, String)>>> {
-    let mut stmt = conn.prepare("SELECT account_id, draft_id, attachments_json FROM local_drafts")?;
+    let mut stmt =
+        conn.prepare("SELECT account_id, draft_id, attachments_json FROM local_drafts")?;
     let mut out = HashSet::new();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -324,7 +326,11 @@ pub(crate) fn list_referenced_draft_blobs_sync(
             return Ok(None);
         };
         for att in attachments {
-            out.insert((account.clone(), draft.clone(), att.attachment_id.as_str().to_owned()));
+            out.insert((
+                account.clone(),
+                draft.clone(),
+                att.attachment_id.as_str().to_owned(),
+            ));
         }
     }
     Ok(Some(out))
@@ -355,10 +361,8 @@ pub(crate) fn load_thread_messages_for_draft_seed_sync(
             let raw_plain: Option<String> = row.get(12)?;
             let raw_html: Option<String> = row.get(13)?;
             let snippet: String = row.get(14)?;
-            let body_plain = crate::store::resolve_display_body_plain(
-                raw_plain.as_deref(),
-                raw_html.as_deref(),
-            );
+            let body_plain =
+                crate::store::resolve_display_body_plain(raw_plain.as_deref(), raw_html.as_deref());
             Ok(DraftSeedSource {
                 message_id: MessageId::parse(&mid_raw)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -406,7 +410,10 @@ impl SqliteStore {
         &self,
     ) -> Result<Option<HashSet<(String, String, String)>>, CoreError> {
         self.read_pool
-            .read("list_referenced_draft_blobs", list_referenced_draft_blobs_sync)
+            .read(
+                "list_referenced_draft_blobs",
+                list_referenced_draft_blobs_sync,
+            )
             .await
     }
 
@@ -437,11 +444,10 @@ impl SqliteStore {
             }
             if let Err(err) = insert_local_draft_row(conn, &draft) {
                 // A concurrent writer may have won the partial unique index. Return its row.
-                if let Some(existing) =
-                    load_quick_reply_inner(conn, &draft.account_id, thread_id).map_err(|load_err| {
-                        CoreError::from_rusqlite("get_or_create_local_quick_reply_draft", &load_err)
-                    })?
-                {
+                if let Some(existing) = load_quick_reply_inner(conn, &draft.account_id, thread_id)
+                    .map_err(|load_err| {
+                    CoreError::from_rusqlite("get_or_create_local_quick_reply_draft", &load_err)
+                })? {
                     return Ok(existing);
                 }
                 return Err(CoreError::from_rusqlite(
@@ -471,9 +477,7 @@ impl SqliteStore {
                             updated_at_ms = ?2 WHERE draft_id = ?3",
                     params![now.to_string(), now.as_millisecond(), id.as_str()],
                 )
-                .map_err(|err| {
-                    CoreError::from_rusqlite("promote_quick_reply_to_composer", &err)
-                })?;
+                .map_err(|err| CoreError::from_rusqlite("promote_quick_reply_to_composer", &err))?;
             }
             load_local_draft_inner(conn, &id)
                 .map_err(|err| CoreError::from_rusqlite("promote_quick_reply_to_composer", &err))?
@@ -492,10 +496,7 @@ impl SqliteStore {
     }
 
     /// Idempotently updates mutable draft fields and returns the saved row, rejecting account mismatch.
-    pub async fn save_local_draft(
-        &self,
-        req: SaveDraftRequest,
-    ) -> Result<LocalDraft, CoreError> {
+    pub async fn save_local_draft(&self, req: SaveDraftRequest) -> Result<LocalDraft, CoreError> {
         self.write_immediate_core("save_local_draft", move |conn| {
             let existing_account: Option<String> = conn
                 .query_row(

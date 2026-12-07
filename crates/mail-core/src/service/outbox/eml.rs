@@ -129,10 +129,7 @@ mod tests {
     #[test]
     fn outbound_attachment_caps_allow_the_limit_and_reject_either_excess() {
         assert_eq!(
-            check_outbound_attachment_caps(
-                MAX_OUTBOUND_ATTACHMENTS,
-                MAX_OUTBOUND_ATTACHMENT_BYTES
-            ),
+            check_outbound_attachment_caps(MAX_OUTBOUND_ATTACHMENTS, MAX_OUTBOUND_ATTACHMENT_BYTES),
             Ok(())
         );
         assert_eq!(

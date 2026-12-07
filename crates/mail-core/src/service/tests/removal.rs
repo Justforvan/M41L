@@ -7,9 +7,7 @@ use rusqlite::Connection as SyncConnection;
 use tokio::sync::Notify;
 
 use super::{PausingHook, StubImap, StubSmtp, valid_icloud_request};
-use crate::credentials::{
-    CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
-};
+use crate::credentials::{CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString};
 use crate::domain::{
     AccountId, AccountPreferenceUpdate, DraftId, DraftPrefill, OutboxId, ProviderKind,
     SaveDraftRequest, TlsMode, UpdateAccountConnectionRequest,
@@ -106,8 +104,14 @@ async fn confirm_remove_account_executes_strict_five_step_barrier_in_order() {
                     |r| r.get(0),
                 )
                 .expect("count identities");
-            assert_eq!(acct_count, 0, "SQLite account must be deleted before Step 3");
-            assert_eq!(ident_count, 0, "sender_identities must cascade before Step 3");
+            assert_eq!(
+                acct_count, 0,
+                "SQLite account must be deleted before Step 3"
+            );
+            assert_eq!(
+                ident_count, 0,
+                "sender_identities must cascade before Step 3"
+            );
             assert!(
                 self.paths.blobs_dir().join(account_id.as_str()).exists(),
                 "blob dirs must still exist during Step 3 before Step 4"
@@ -188,14 +192,30 @@ async fn confirm_remove_account_executes_strict_five_step_barrier_in_order() {
         vec!["1:hook", "3:cred:imap_pass", "3:cred:smtp_pass"]
     );
     for dir in paths.account_blob_dirs(&acct_a.account_id) {
-        assert!(!dir.exists(), "A blob dir {} must be purged in Step 4", dir.display());
+        assert!(
+            !dir.exists(),
+            "A blob dir {} must be purged in Step 4",
+            dir.display()
+        );
     }
     for dir in paths.account_blob_dirs(&acct_b.account_id) {
         assert!(dir.join("keep.eml").exists(), "B blob dir must stay intact");
     }
-    assert!(inner_creds.get(&acct_a.account_id, CredentialSlot::ImapPass).is_err());
-    assert!(inner_creds.get(&acct_a.account_id, CredentialSlot::SmtpPass).is_err());
-    assert!(inner_creds.get(&acct_b.account_id, CredentialSlot::ImapPass).is_ok());
+    assert!(
+        inner_creds
+            .get(&acct_a.account_id, CredentialSlot::ImapPass)
+            .is_err()
+    );
+    assert!(
+        inner_creds
+            .get(&acct_a.account_id, CredentialSlot::SmtpPass)
+            .is_err()
+    );
+    assert!(
+        inner_creds
+            .get(&acct_b.account_id, CredentialSlot::ImapPass)
+            .is_ok()
+    );
 
     // Step 5 events delivered cleanly.
     assert_eq!(
@@ -218,7 +238,8 @@ async fn confirm_remove_account_executes_strict_five_step_barrier_in_order() {
 }
 
 #[tokio::test]
-async fn confirm_remove_account_is_idempotent_with_missing_creds_missing_blobs_and_partial_cred_error() {
+async fn confirm_remove_account_is_idempotent_with_missing_creds_missing_blobs_and_partial_cred_error()
+ {
     let root = std::env::temp_dir().join(format!("m41l-rm-idemp-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
 
@@ -278,7 +299,10 @@ async fn confirm_remove_account_is_idempotent_with_missing_creds_missing_blobs_a
     assert_eq!(control_rx.recv().await, Some(CoreEvent::SnapshotReady));
 
     // (a) Account with already-missing CredMan slots (NoEntry) and missing blob directories.
-    let acct1 = core.add_account(valid_icloud_request()).await.expect("add 1");
+    let acct1 = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("add 1");
     creds
         .inner
         .delete(&acct1.account_id, CredentialSlot::ImapPass)
@@ -297,14 +321,25 @@ async fn confirm_remove_account_is_idempotent_with_missing_creds_missing_blobs_a
     assert!(core.snapshot().await.expect("snap").accounts.is_empty());
 
     // (b) Even if imap_pass deletion errors, smtp_pass deletion still executes and AccountRemoved fires.
-    let acct2 = core.add_account(valid_icloud_request()).await.expect("add 2");
+    let acct2 = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("add 2");
     creds.fail_imap_delete.store(true, Ordering::SeqCst);
     creds.smtp_deleted.store(false, Ordering::SeqCst);
     core.confirm_remove_account(&acct2.account_id)
         .await
         .expect("removal completes despite imap delete warning");
-    assert!(creds.smtp_deleted.load(Ordering::SeqCst), "smtp_pass delete must still be attempted");
-    assert!(creds.inner.get(&acct2.account_id, CredentialSlot::SmtpPass).is_err());
+    assert!(
+        creds.smtp_deleted.load(Ordering::SeqCst),
+        "smtp_pass delete must still be attempted"
+    );
+    assert!(
+        creds
+            .inner
+            .get(&acct2.account_id, CredentialSlot::SmtpPass)
+            .is_err()
+    );
     assert_eq!(
         control_rx.recv().await,
         Some(CoreEvent::AccountRemoved(acct2.account_id))
@@ -405,8 +440,14 @@ async fn confirm_remove_account_sqlite_failure_unfences_and_skips_steps_3_to_5()
     );
 
     // Step 1 ran and Step 2 failure unfenced before invoking resume_account.
-    assert_eq!(*stopped.lock().expect("lock"), vec![acct.account_id.clone()]);
-    assert_eq!(*resumed.lock().expect("lock"), vec![acct.account_id.clone()]);
+    assert_eq!(
+        *stopped.lock().expect("lock"),
+        vec![acct.account_id.clone()]
+    );
+    assert_eq!(
+        *resumed.lock().expect("lock"),
+        vec![acct.account_id.clone()]
+    );
 
     // Steps 3-5 must NOT run: CredMan secrets and blob dirs untouched, no AccountRemoved event.
     assert_eq!(
@@ -426,8 +467,14 @@ async fn confirm_remove_account_sqlite_failure_unfences_and_skips_steps_3_to_5()
     for dir in paths.account_blob_dirs(&acct.account_id) {
         assert!(dir.join("keep.eml").exists(), "blob must remain untouched");
     }
-    assert!(control_rx.try_recv().is_err(), "AccountRemoved must not be emitted");
-    assert!(refresh_rx.try_recv().is_err(), "SnapshotChanged must not be emitted");
+    assert!(
+        control_rx.try_recv().is_err(),
+        "AccountRemoved must not be emitted"
+    );
+    assert!(
+        refresh_rx.try_recv().is_err(),
+        "SnapshotChanged must not be emitted"
+    );
 
     // Account must be unfenced after Step 2 failure so normal commands still work.
     let insp = core
@@ -463,7 +510,10 @@ async fn confirm_remove_account_fences_all_account_commands_during_step_1() {
         .expect("boot"),
     );
 
-    let acct_a = core.add_account(valid_icloud_request()).await.expect("add A");
+    let acct_a = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("add A");
     let mut req_b = valid_icloud_request();
     req_b.display_name = String::from("Sibling");
     req_b.from_email = String::from("sibling@m41domain.example");
@@ -585,10 +635,8 @@ async fn confirm_remove_account_fences_all_account_commands_during_step_1() {
         .unwrap_err(),
         CoreError::Validation("Account removal in progress")
     );
-    let counts_before = fenced_draft_and_outbox_counts(
-        core.paths().db_path().as_path(),
-        &acct_a.account_id,
-    );
+    let counts_before =
+        fenced_draft_and_outbox_counts(core.paths().db_path().as_path(), &acct_a.account_id);
     assert_eq!(
         core.send_draft(draft_request(draft_id.clone()))
             .await
@@ -723,7 +771,10 @@ async fn confirm_remove_account_completes_on_caller_cancel_and_serializes_with_s
         control_rx.recv().await,
         Some(CoreEvent::AccountRemoved(acct.account_id.clone()))
     );
-    assert!(creds.is_empty(), "credentials must be deleted with zero orphans");
+    assert!(
+        creds.is_empty(),
+        "credentials must be deleted with zero orphans"
+    );
     for dir in paths.account_blob_dirs(&acct.account_id) {
         assert!(!dir.exists(), "blob dirs must be purged");
     }
@@ -759,11 +810,15 @@ async fn confirm_remove_account_completes_on_caller_cancel_and_serializes_with_s
 
     let reopened_rm = Arc::clone(&reopened);
     let probe_id = AccountId::new_v7();
-    let queued_rm = tokio::spawn(async move { reopened_rm.confirm_remove_account(&probe_id).await });
+    let queued_rm =
+        tokio::spawn(async move { reopened_rm.confirm_remove_account(&probe_id).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     drop(hold);
 
-    sd_task.await.expect("join final sd").expect("final shutdown");
+    sd_task
+        .await
+        .expect("join final sd")
+        .expect("final shutdown");
     assert_eq!(
         queued_rm.await.expect("join queued rm").unwrap_err(),
         CoreError::Runtime {
@@ -821,9 +876,18 @@ async fn confirm_remove_account_logs_junction_rejection_without_losing_account_r
         .await
         .expect("removal completes and logs PathRejected without losing AccountRemoved");
 
-    assert!(sentinel.exists(), "sentinel behind junction must never be deleted");
-    assert!(!draft_dir.exists(), "real sibling draft_blobs must be purged");
-    assert!(!outbox_dir.exists(), "real sibling outbox_blobs must be purged");
+    assert!(
+        sentinel.exists(),
+        "sentinel behind junction must never be deleted"
+    );
+    assert!(
+        !draft_dir.exists(),
+        "real sibling draft_blobs must be purged"
+    );
+    assert!(
+        !outbox_dir.exists(),
+        "real sibling outbox_blobs must be purged"
+    );
     assert!(creds.is_empty());
     assert!(core.snapshot().await.expect("snap").accounts.is_empty());
     assert_eq!(
@@ -836,10 +900,7 @@ async fn confirm_remove_account_logs_junction_rejection_without_losing_account_r
     let _ = std::fs::remove_dir_all(&root);
 }
 
-fn fenced_draft_and_outbox_counts(
-    db_path: &std::path::Path,
-    account_id: &AccountId,
-) -> (i64, i64) {
+fn fenced_draft_and_outbox_counts(db_path: &std::path::Path, account_id: &AccountId) -> (i64, i64) {
     let conn = SyncConnection::open(db_path).expect("open counts db");
     let drafts = conn
         .query_row(

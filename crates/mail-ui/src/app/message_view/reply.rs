@@ -28,9 +28,7 @@ impl AppState {
         &mut self,
         reply_all: bool,
     ) -> Task<Message> {
-        if self.surface != ActiveSurface::MessageView
-            || self.shutting_down
-            || self.modal.is_some()
+        if self.surface != ActiveSurface::MessageView || self.shutting_down || self.modal.is_some()
         {
             return Task::none();
         }
@@ -67,9 +65,7 @@ impl AppState {
     }
 
     pub(in crate::app) fn handle_forward_from_message_view(&mut self) -> Task<Message> {
-        if self.surface != ActiveSurface::MessageView
-            || self.shutting_down
-            || self.modal.is_some()
+        if self.surface != ActiveSurface::MessageView || self.shutting_down || self.modal.is_some()
         {
             return Task::none();
         }

@@ -333,12 +333,7 @@ impl StandardFolder {
     ];
 
     /// The four user-remappable folders (`Inbox` is fixed to `"INBOX"`).
-    pub const REMAPPABLE_FOLDERS: [Self; 4] = [
-        Self::Sent,
-        Self::Archive,
-        Self::Trash,
-        Self::Junk,
-    ];
+    pub const REMAPPABLE_FOLDERS: [Self; 4] = [Self::Sent, Self::Archive, Self::Trash, Self::Junk];
 
     /// Returns `true` for disposal folders (`Trash`, `Junk`) whose thread aggregates stay isolated.
     pub const fn is_disposal(self) -> bool {

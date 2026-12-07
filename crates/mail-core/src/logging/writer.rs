@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use tracing_subscriber::fmt::MakeWriter;
 
-use super::{MAX_LOG_FILES, MAX_LOG_FILE_BYTES};
+use super::{MAX_LOG_FILE_BYTES, MAX_LOG_FILES};
 use crate::error::CoreError;
 
 const LOG_FILE_NAME: &str = "m41-mail.log";
@@ -140,7 +140,11 @@ impl RotatingState {
             while end > 0 && (buf[end] & 0xC0) == 0x80 {
                 end -= 1;
             }
-            if end == 0 { &buf[..max_bytes] } else { &buf[..end] }
+            if end == 0 {
+                &buf[..max_bytes]
+            } else {
+                &buf[..end]
+            }
         } else {
             buf
         };
@@ -153,12 +157,7 @@ impl RotatingState {
 
         if self.file.is_none() {
             let active = self.dir.join(&self.base_name);
-            self.file = Some(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(active)?,
-            );
+            self.file = Some(OpenOptions::new().create(true).append(true).open(active)?);
         }
 
         if let Some(file) = self.file.as_mut() {

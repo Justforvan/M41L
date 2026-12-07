@@ -241,19 +241,13 @@ async fn local_draft_insert_save_list_scope_and_discard_round_trip() {
     let scoped_counts = store
         .read_pool()
         .read("draft_counts_scoped", move |conn| {
-            crate::store::query_folder_counts_sync(
-                conn,
-                &MailboxScope::Account(scoped_acct),
-            )
+            crate::store::query_folder_counts_sync(conn, &MailboxScope::Account(scoped_acct))
         })
         .await
         .expect("scoped counts");
     assert_eq!(scoped_counts.drafts, 2);
 
-    let deleted = store
-        .delete_local_draft(&draft_a_id)
-        .await
-        .expect("delete");
+    let deleted = store.delete_local_draft(&draft_a_id).await.expect("delete");
     assert_eq!(deleted, Some(acct_a));
     assert!(
         store
@@ -292,7 +286,10 @@ async fn local_draft_thread_detach_and_attachment_record_updates_work() {
 
     let draft = new_draft(&acct, Some(thread.clone()));
     let draft_id = draft.draft_id.clone();
-    store.insert_local_draft(draft.clone()).await.expect("insert");
+    store
+        .insert_local_draft(draft.clone())
+        .await
+        .expect("insert");
 
     let attachment = DraftAttachment {
         attachment_id: AttachmentId::new_v7(),

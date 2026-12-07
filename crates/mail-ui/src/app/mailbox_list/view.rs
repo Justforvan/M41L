@@ -38,14 +38,18 @@ impl AppState {
             });
 
         let logo_btn = tooltip(
-            button(container(logo_svg).center_x(icon_btn_size).center_y(icon_btn_size))
-                .width(icon_btn_size)
-                .height(icon_btn_size)
-                .padding(0)
-                .style(move |_theme, status| {
-                    header_trigger_style(self.mailbox_focused(&MailboxFocus::Logo), status)
-                })
-                .on_press(Message::LogoScrollToTop),
+            button(
+                container(logo_svg)
+                    .center_x(icon_btn_size)
+                    .center_y(icon_btn_size),
+            )
+            .width(icon_btn_size)
+            .height(icon_btn_size)
+            .padding(0)
+            .style(move |_theme, status| {
+                header_trigger_style(self.mailbox_focused(&MailboxFocus::Logo), status)
+            })
+            .on_press(Message::LogoScrollToTop),
             text("Scroll to top")
                 .size(tokens::LABEL_MD.size)
                 .line_height(tokens::LABEL_MD.line_height)
@@ -241,15 +245,12 @@ impl AppState {
         let main_area = self.view_mailbox_stream_area(icon_btn_size, is_syncing);
         body = body.push(main_area).width(Fill).height(Fill);
 
-        let base = container(body)
-            .width(Fill)
-            .height(Fill)
-            .padding(Padding {
-                top: tokens::CANVAS_GUTTER_TOP,
-                bottom: tokens::SPACE_6,
-                left: gutter_x,
-                right: gutter_x,
-            });
+        let base = container(body).width(Fill).height(Fill).padding(Padding {
+            top: tokens::CANVAS_GUTTER_TOP,
+            bottom: tokens::SPACE_6,
+            left: gutter_x,
+            right: gutter_x,
+        });
 
         if let Some(menu) = self.mailbox.floating_menu {
             stack![base, self.view_floating_menu_overlay(menu)]
@@ -408,8 +409,8 @@ impl AppState {
                 )) if id == &row_item.thread_id
             );
             let is_hovered = self.mailbox.hovered_thread.as_ref() == Some(&row_item.thread_id);
-            let is_focused =
-                surface_row || self.mailbox.focused_thread_row.as_ref() == Some(&row_item.thread_id);
+            let is_focused = surface_row
+                || self.mailbox.focused_thread_row.as_ref() == Some(&row_item.thread_id);
             let focused_control = match &self.surface_focus {
                 Some(SurfaceFocus::Mailbox(MailboxFocus::RowTriage(id, control)))
                     if id == &row_item.thread_id =>
@@ -693,8 +694,8 @@ impl AppState {
 
     fn view_search_and_filter_bar(&self) -> Element<'_, Message> {
         let has_raw_query = !self.mailbox.search_query.is_empty();
-        let narrow = self.window_width.is_finite()
-            && self.window_width <= tokens::NARROW_SNAP_BREAKPOINT;
+        let narrow =
+            self.window_width.is_finite() && self.window_width <= tokens::NARROW_SNAP_BREAKPOINT;
         let control_h = tokens::control_height(self.window_width);
         let vertical = tokens::tap_padding(self.window_width, 10.0, tokens::BODY_MD.line_height.0);
         let trailing_padding = if has_raw_query {
@@ -977,7 +978,11 @@ pub(crate) fn filter_chip_style(
 fn compose_pill_button<'a>(height: f32, focused: bool) -> Element<'a, Message> {
     let btn = button(
         row![
-            icons::icon(icons::IconKind::Compose, icons::ICON_SIZE_SM, tokens::ON_PRIMARY),
+            icons::icon(
+                icons::IconKind::Compose,
+                icons::ICON_SIZE_SM,
+                tokens::ON_PRIMARY
+            ),
             text("Compose")
                 .size(tokens::LABEL_LG.size)
                 .line_height(tokens::LABEL_LG.line_height)

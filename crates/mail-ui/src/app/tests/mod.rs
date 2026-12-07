@@ -8,8 +8,8 @@ mod message_view_attachments;
 mod message_view_html;
 mod modal;
 mod modal_trash;
-mod onboarding;
 mod notifications;
+mod onboarding;
 mod outbox;
 mod preferences;
 mod removal;
@@ -104,7 +104,12 @@ async fn boot_test_core(
     label: &str,
     imap: Result<(), CoreError>,
     smtp: Result<(), CoreError>,
-) -> (PathBuf, AppPaths, Arc<InMemoryCredentialStore>, Arc<CoreHandle>) {
+) -> (
+    PathBuf,
+    AppPaths,
+    Arc<InMemoryCredentialStore>,
+    Arc<CoreHandle>,
+) {
     let (root, paths, creds, _imap, _smtp, core) =
         boot_controllable_test_core(label, imap, smtp).await;
     (root, paths, creds, core)
@@ -244,7 +249,12 @@ fn preferences_sync_and_folder_mapping_state_transitions_and_views_work() {
 
     let mut acct1 = dummy_account();
     acct1.display_name = String::from("Alpha");
-    acct1.remote_folders = vec![String::from("Sent"), String::from("Archive"), String::from("Trash"), String::from("Junk")];
+    acct1.remote_folders = vec![
+        String::from("Sent"),
+        String::from("Archive"),
+        String::from("Trash"),
+        String::from("Junk"),
+    ];
     let mut acct2 = dummy_account();
     acct2.display_name = String::from("Beta");
     let acct1_id = acct1.account_id.clone();
@@ -327,14 +337,21 @@ fn app_title_is_m41l_and_frameless_titlebar_controls_and_close_routing_work() {
     assert!(state.window_maximized);
     let _ = state.view();
     let resize_while_max = state.update(Message::WindowDragResize(window::Direction::East));
-    assert_eq!(resize_while_max.units(), 0, "drag_resize ignored while maximized");
+    assert_eq!(
+        resize_while_max.units(),
+        0,
+        "drag_resize ignored while maximized"
+    );
 
     let _ = state.update(Message::WindowMaximizedState(false));
     assert!(!state.window_maximized);
 
     // Double-click detection within 350ms toggles maximize; slower clicks drag.
     let t0 = Instant::now();
-    assert_eq!(state.handle_title_bar_pressed_at(t0), TitleBarPressOutcome::Drag);
+    assert_eq!(
+        state.handle_title_bar_pressed_at(t0),
+        TitleBarPressOutcome::Drag
+    );
     assert_eq!(
         state.handle_title_bar_pressed_at(t0 + Duration::from_millis(200)),
         TitleBarPressOutcome::ToggleMaximize
@@ -364,10 +381,17 @@ fn app_title_is_m41l_and_frameless_titlebar_controls_and_close_routing_work() {
     // TitleBarClose with known window_id MUST route through graceful CloseRequested shutdown path.
     state.window_id = Some(win_id);
     let close_task = state.update(Message::TitleBarClose);
-    assert!(state.shutting_down, "TitleBarClose must initiate graceful shutdown");
+    assert!(
+        state.shutting_down,
+        "TitleBarClose must initiate graceful shutdown"
+    );
     assert!(close_task.units() > 0);
     let dup_close = state.update(Message::TitleBarClose);
-    assert_eq!(dup_close.units(), 0, "second TitleBarClose while shutting down is ignored");
+    assert_eq!(
+        dup_close.units(),
+        0,
+        "second TitleBarClose while shutting down is ignored"
+    );
 
     // Sign-in edit mode connecting ("Saving...") renders cleanly without panic.
     state.shutting_down = false;

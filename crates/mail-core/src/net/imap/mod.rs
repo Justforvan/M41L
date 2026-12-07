@@ -12,13 +12,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use session::RustlsImapSession;
 use super::{
-    BoxFuture, ConnectionParams, DEFAULT_COMMAND_WATCHDOG, DEFAULT_VERIFY_TIMEOUT,
-    ImapBackend, ImapSyncSession, build_tls_client_config,
+    BoxFuture, ConnectionParams, DEFAULT_COMMAND_WATCHDOG, DEFAULT_VERIFY_TIMEOUT, ImapBackend,
+    ImapSyncSession, build_tls_client_config,
 };
 use crate::domain::TlsMode;
 use crate::error::CoreError;
+use session::RustlsImapSession;
 
 const MAX_PRE_TLS_LINE_BYTES: usize = 8192;
 const MAX_PRE_TLS_LINES: usize = 64;
@@ -77,12 +77,11 @@ impl RustlsImapBackend {
     ) -> Result<async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>, CoreError> {
         let host = params.host.clone();
         let port = params.port;
-        let server_name =
-            ServerName::try_from(host.clone()).map_err(|_| CoreError::TlsError {
-                host: host.clone(),
-                port,
-                reason: "invalid_sni_host",
-            })?;
+        let server_name = ServerName::try_from(host.clone()).map_err(|_| CoreError::TlsError {
+            host: host.clone(),
+            port,
+            reason: "invalid_sni_host",
+        })?;
 
         let tls_config = self.client_tls_config()?;
         let tcp = TcpStream::connect((host.as_str(), port))

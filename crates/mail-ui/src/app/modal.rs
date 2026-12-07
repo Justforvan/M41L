@@ -543,15 +543,14 @@ impl AppState {
         &'a self,
         modal: &'a ConfirmationModal,
     ) -> Element<'a, Message> {
-        let scrim = container(
-            center(opaque(self.view_confirmation_modal(modal))).padding(tokens::SPACE_4),
-        )
-        .width(Fill)
-        .height(Fill)
-        .style(|_theme| container::Style {
-            background: Some(Background::Color(tokens::SCRIM)),
-            ..container::Style::default()
-        });
+        let scrim =
+            container(center(opaque(self.view_confirmation_modal(modal))).padding(tokens::SPACE_4))
+                .width(Fill)
+                .height(Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(tokens::SCRIM)),
+                    ..container::Style::default()
+                });
 
         // Absorb wheel scrolling over the backdrop so underlying Preferences cannot scroll.
         let scrim_area = mouse_area(scrim).on_scroll(|_| Message::ModalScrollIgnored);

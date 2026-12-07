@@ -393,7 +393,7 @@ async fn selecting_custom_preset_auto_expands_servers_without_affecting_other_pr
 
 #[tokio::test]
 async fn active_account_preferences_retention_preset_field_preservation_servers_overrides_and_password_redaction()
-{
+ {
     // Message::PasswordChanged Debug must redact raw secret.
     let pw_msg = Message::PasswordChanged(SecretString::new("top-secret-pw"));
     let debug_str = format!("{pw_msg:?}");

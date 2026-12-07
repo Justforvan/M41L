@@ -103,7 +103,8 @@ async fn v4_to_latest_creates_local_drafts_backup_indexes_and_fk_semantics() {
         conn.execute_batch(MIGRATION_0002_MAILBOX_SYNC).expect("v2");
         conn.execute_batch(MIGRATION_0003_PENDING_OPS).expect("v3");
         conn.execute_batch(MIGRATION_0004_MESSAGES_FTS).expect("v4");
-        conn.execute_batch("PRAGMA user_version = 4;").expect("ver 4");
+        conn.execute_batch("PRAGMA user_version = 4;")
+            .expect("ver 4");
 
         insert_test_account(&conn, acct.as_str()).expect("account");
         conn.execute(
@@ -125,7 +126,9 @@ async fn v4_to_latest_creates_local_drafts_backup_indexes_and_fk_semantics() {
         .expect("thread");
     }
 
-    let store = SqliteStore::open(paths.clone()).await.expect("migrate to latest");
+    let store = SqliteStore::open(paths.clone())
+        .await
+        .expect("migrate to latest");
     assert!(
         paths.db_backup_path().exists(),
         "v4 -> latest migration must create a pre-migration backup"
@@ -273,7 +276,8 @@ async fn v5_to_v6_adds_outbox_items_and_rebuilds_pending_ops() {
         conn.execute_batch(MIGRATION_0003_PENDING_OPS).expect("v3");
         conn.execute_batch(MIGRATION_0004_MESSAGES_FTS).expect("v4");
         conn.execute_batch(MIGRATION_0005_LOCAL_DRAFTS).expect("v5");
-        conn.execute_batch("PRAGMA user_version = 5;").expect("ver 5");
+        conn.execute_batch("PRAGMA user_version = 5;")
+            .expect("ver 5");
 
         insert_test_account(&conn, acct.as_str()).expect("account");
         conn.execute(
@@ -427,14 +431,12 @@ async fn v5_to_v6_adds_outbox_items_and_rebuilds_pending_ops() {
 
 fn table_columns(conn: &SyncConnection, table: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
-    stmt.query_map([], |row| row.get::<_, String>(1))?
-        .collect()
+    stmt.query_map([], |row| row.get::<_, String>(1))?.collect()
 }
 
 fn table_indexes(conn: &SyncConnection, table: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA index_list({table});"))?;
-    stmt.query_map([], |row| row.get::<_, String>(1))?
-        .collect()
+    stmt.query_map([], |row| row.get::<_, String>(1))?.collect()
 }
 
 #[tokio::test]
@@ -493,7 +495,9 @@ async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
     let legacy_preserved: String = store
         .read_pool()
         .read("check_legacy", |conn| {
-            conn.query_row("SELECT body FROM legacy_note WHERE id = 1", [], |r| r.get(0))
+            conn.query_row("SELECT body FROM legacy_note WHERE id = 1", [], |r| {
+                r.get(0)
+            })
         })
         .await
         .expect("query legacy table");
@@ -538,7 +542,9 @@ async fn read_pool_rolls_back_dangling_transaction_after_closure_error() {
     let acct_id = AccountId::new_v7();
     let acct_str = acct_id.as_str().to_owned();
     store
-        .write_immediate("seed_account", move |conn| insert_test_account(conn, &acct_str))
+        .write_immediate("seed_account", move |conn| {
+            insert_test_account(conn, &acct_str)
+        })
         .await
         .expect("seed account");
 
@@ -563,7 +569,10 @@ async fn read_pool_rolls_back_dangling_transaction_after_closure_error() {
         .read("check_autocommit", |conn| Ok(conn.is_autocommit()))
         .await
         .expect("autocommit check succeeds");
-    assert!(autocommit, "returned pooled connection must be back in autocommit mode");
+    assert!(
+        autocommit,
+        "returned pooled connection must be back in autocommit mode"
+    );
 
     let snapshot = pool
         .read("post_error_snapshot", load_snapshot_sync)
@@ -640,7 +649,9 @@ async fn shutdown_checkpoints_wal_truncate_and_purges_tmp() {
     let acct_id = AccountId::new_v7().to_string();
 
     store
-        .write_immediate("write_wal_frame", move |conn| insert_test_account(conn, &acct_id))
+        .write_immediate("write_wal_frame", move |conn| {
+            insert_test_account(conn, &acct_id)
+        })
         .await
         .expect("insert account");
 
@@ -668,7 +679,10 @@ async fn shutdown_checkpoints_wal_truncate_and_purges_tmp() {
         );
     }
     assert!(!stale.exists(), "unlocked tmp file must be deleted");
-    assert!(locked.exists(), "exclusively locked file is skipped cleanly");
+    assert!(
+        locked.exists(),
+        "exclusively locked file is skipped cleanly"
+    );
 
     drop(locked_handle);
     let _ = File::open(&locked);
@@ -816,9 +830,15 @@ async fn load_snapshot_decodes_populated_accounts_identities_and_defaults() {
         .await
         .expect("seed snapshot rows");
 
-    let snapshot = store.load_snapshot().await.expect("load populated snapshot");
+    let snapshot = store
+        .load_snapshot()
+        .await
+        .expect("load populated snapshot");
     assert!(!snapshot.settings.global_notifications_enabled);
-    assert_eq!(snapshot.settings.default_account_id, Some(acct_fastmail.clone()));
+    assert_eq!(
+        snapshot.settings.default_account_id,
+        Some(acct_fastmail.clone())
+    );
     assert_eq!(snapshot.settings.updated_at_ms, 5000);
     assert_eq!(snapshot.accounts.len(), 4);
 
@@ -853,7 +873,10 @@ async fn load_snapshot_decodes_populated_accounts_identities_and_defaults() {
     assert_eq!(snapshot.accounts[2].sync_interval, SyncInterval::Minutes30);
     assert_eq!(snapshot.accounts[3].provider_kind, ProviderKind::Custom);
     assert_eq!(snapshot.accounts[3].imap_port, 1993);
-    assert_eq!(snapshot.accounts[3].imap_tls_mode, TlsMode::RequiredStartTls);
+    assert_eq!(
+        snapshot.accounts[3].imap_tls_mode,
+        TlsMode::RequiredStartTls
+    );
     assert_eq!(snapshot.accounts[3].smtp_port, 2587);
     assert_eq!(snapshot.accounts[3].smtp_tls_mode, TlsMode::ImplicitTls);
     assert_eq!(snapshot.accounts[3].sync_interval, SyncInterval::Manual);
@@ -865,11 +888,15 @@ async fn load_snapshot_decodes_populated_accounts_identities_and_defaults() {
 #[tokio::test]
 async fn open_rejects_future_schema_version_and_reopens_v1_without_overwriting_backup() {
     let (root, paths) = temp_paths("schema-ver");
-    let store = SqliteStore::open(paths.clone()).await.expect("open clean v1");
+    let store = SqliteStore::open(paths.clone())
+        .await
+        .expect("open clean v1");
     let acct_id = AccountId::new_v7().to_string();
     let acct_clone = acct_id.clone();
     store
-        .write_immediate("seed_row", move |conn| insert_test_account(conn, &acct_clone))
+        .write_immediate("seed_row", move |conn| {
+            insert_test_account(conn, &acct_clone)
+        })
         .await
         .expect("seed account");
     store.shutdown().await.expect("shutdown v1");
@@ -881,7 +908,10 @@ async fn open_rejects_future_schema_version_and_reopens_v1_without_overwriting_b
         std::fs::read(paths.db_backup_path()).expect("read sentinel backup"),
         b"sentinel-v0-backup"
     );
-    let snap = reopened.load_snapshot().await.expect("load reopened snapshot");
+    let snap = reopened
+        .load_snapshot()
+        .await
+        .expect("load reopened snapshot");
     assert_eq!(snap.accounts.len(), 1);
     assert_eq!(snap.accounts[0].account_id.as_str(), acct_id);
     reopened.shutdown().await.expect("shutdown reopened");
@@ -946,7 +976,9 @@ async fn write_immediate_rolls_back_when_commit_fails_and_read_pool_drains_on_sh
 
     store.shutdown().await.expect("shutdown drains read pool");
     let post_shutdown = pool
-        .read("after_shutdown", |conn| conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)))
+        .read("after_shutdown", |conn| {
+            conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+        })
         .await
         .expect_err("closed read pool rejects new reads");
     assert_eq!(
@@ -1068,7 +1100,9 @@ async fn pre_migration_checkpoints_wal_frames_into_backup() {
         "seed must leave uncheckpointed frames in m41.db-wal before open"
     );
 
-    let store = SqliteStore::open(paths.clone()).await.expect("open and migrate");
+    let store = SqliteStore::open(paths.clone())
+        .await
+        .expect("open and migrate");
     let bak_conn = SyncConnection::open_with_flags(
         paths.db_backup_path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

@@ -123,15 +123,17 @@ fn ime_events_and_text_stops_never_activate() {
         .enable_all()
         .build()
         .expect("rt");
-    let (root, _paths, _creds, core) =
-        rt.block_on(boot_test_core("surface-ime", Ok(()), Ok(())));
+    let (root, _paths, _creds, core) = rt.block_on(boot_test_core("surface-ime", Ok(()), Ok(())));
     let snap = rt.block_on(core.snapshot()).expect("snap");
     let (mut state, _) = AppState::new(Arc::clone(&core), snap);
     state.surface = ActiveSurface::SignIn;
     state.surface_focus = Some(SurfaceFocus::SignIn(SignInFocus::Email));
     let task = state.update(Message::SurfaceActivateFocus);
     assert_eq!(task.units(), 0, "text stop activation is a no-op");
-    assert!(!state.sign_in.connecting, "no submit fired during composition");
+    assert!(
+        !state.sign_in.connecting,
+        "no submit fired during composition"
+    );
 
     rt.block_on(async { core.shutdown().await.expect("shutdown") });
     let _ = std::fs::remove_dir_all(root);

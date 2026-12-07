@@ -19,8 +19,8 @@ fn tree_contains_no_private_agent_or_planning_files() {
     let mut stack = vec![root.clone()];
 
     while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
+        let entries =
+            fs::read_dir(&dir).unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
         for entry in entries {
             let entry = entry.unwrap_or_else(|err| panic!("bad entry in {}: {err}", dir.display()));
             let name = entry.file_name().to_string_lossy().into_owned();

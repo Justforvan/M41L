@@ -176,10 +176,7 @@ impl AppState {
                 {
                     acct.initial_sync_completed = true;
                 }
-                Task::batch([
-                    self.reload_snapshot_task(),
-                    self.reload_mailbox_data_task(),
-                ])
+                Task::batch([self.reload_snapshot_task(), self.reload_mailbox_data_task()])
             }
             CoreEvent::FocusRequested => {
                 if self.shutting_down {
@@ -304,9 +301,10 @@ impl AppState {
         };
 
         let editing_missing = match &self.sign_in.mode {
-            SignInMode::Edit { account_id } if self.surface == ActiveSurface::SignIn => {
-                !snapshot.accounts.iter().any(|a| &a.account_id == account_id)
-            }
+            SignInMode::Edit { account_id } if self.surface == ActiveSurface::SignIn => !snapshot
+                .accounts
+                .iter()
+                .any(|a| &a.account_id == account_id),
             _ => false,
         };
         let onboarding_saving = self

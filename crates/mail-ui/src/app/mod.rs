@@ -30,9 +30,9 @@ use mail_core::credentials::SecretString;
 use mail_core::domain::{
     AccountId, AccountRemovalInspection, AccountSummary, AccountUnreadCount, AppSettings,
     AppSnapshot, AttachmentId, DraftAttachment, DraftId, DraftListPage, FetchedBodyDetail,
-    FolderCounts, LocalDraft, MailboxScope, MessageId, OutboxId, ProviderKind,
-    SaveDraftRequest, SenderIdentityId, StandardFolder, SyncConnectivity, SyncInterval, SyncStatus,
-    ThreadDetail, ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
+    FolderCounts, LocalDraft, MailboxScope, MessageId, OutboxId, ProviderKind, SaveDraftRequest,
+    SenderIdentityId, StandardFolder, SyncConnectivity, SyncInterval, SyncStatus, ThreadDetail,
+    ThreadId, ThreadListPage, ThreadTriageAction, TlsMode, TriageOutcome,
 };
 use mail_core::error::CoreError;
 use mail_core::service::{CoreEvent, CoreHandle, RefreshSignal, SetupProtocol};
@@ -44,7 +44,9 @@ use self::composer::{ComposerField, ComposerOrigin, ComposerState, composer_save
 use self::events::{CoreSubKey, core_event_stream};
 use self::focus::SurfaceFocus;
 use self::mailbox_list::MailboxListState;
-use self::message_view::{AttachmentActionError, BodyFetchError, MessageViewState, QuickReplyOrigin};
+use self::message_view::{
+    AttachmentActionError, BodyFetchError, MessageViewState, QuickReplyOrigin,
+};
 use self::modal::{ConfirmationModal, FocusTarget};
 use self::onboarding::{EntrySurface, HelpLink, HelpTrigger, OnboardingSession};
 use self::preferences::{AccountRowStatus, IdentityDraft};
@@ -447,10 +449,9 @@ impl AppState {
 
     /// Classifies a title bar press as a window drag or a double-click maximize toggle.
     pub(crate) fn handle_title_bar_pressed_at(&mut self, now: Instant) -> TitleBarPressOutcome {
-        if self
-            .last_titlebar_press
-            .is_some_and(|prev| now.saturating_duration_since(prev) <= TITLE_BAR_DOUBLE_CLICK_WINDOW)
-        {
+        if self.last_titlebar_press.is_some_and(|prev| {
+            now.saturating_duration_since(prev) <= TITLE_BAR_DOUBLE_CLICK_WINDOW
+        }) {
             self.last_titlebar_press = None;
             TitleBarPressOutcome::ToggleMaximize
         } else {
@@ -488,7 +489,10 @@ impl AppState {
                 Some(message_view::MessageBodyFetchStatus::Fetching) | None
             ),
             mail_core::domain::MessageBodyState::Cached => {
-                let has_html = msg.raw_html.as_deref().is_some_and(|h| !h.trim().is_empty());
+                let has_html = msg
+                    .raw_html
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty());
                 has_html
                     && !self.message_view.plain_text_mode
                     && matches!(

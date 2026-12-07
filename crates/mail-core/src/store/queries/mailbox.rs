@@ -58,7 +58,10 @@ fn build_thread_agg_cte(query: &ThreadListQuery, fts_match: Option<&str>) -> (St
     let scope_clause = match &query.scope {
         MailboxScope::AllMailboxes => String::new(),
         MailboxScope::Account(account_id) => {
-            let p_acct = push_param(&mut bind_params, Value::Text(account_id.as_str().to_owned()));
+            let p_acct = push_param(
+                &mut bind_params,
+                Value::Text(account_id.as_str().to_owned()),
+            );
             format!("m.account_id = {p_acct} AND ")
         }
     };
@@ -242,7 +245,11 @@ pub(crate) fn query_folder_counts_sync(
                 )?;
                 let mut rows = stmt.query([])?;
                 while let Some(row) = rows.next()? {
-                    apply_folder_count(&mut counts, &row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+                    apply_folder_count(
+                        &mut counts,
+                        &row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                    );
                 }
                 conn.query_row("SELECT COUNT(*) FROM local_drafts", [], |row| {
                     row.get::<_, i64>(0)
@@ -257,7 +264,11 @@ pub(crate) fn query_folder_counts_sync(
                 )?;
                 let mut rows = stmt.query(params![account_id.as_str()])?;
                 while let Some(row) = rows.next()? {
-                    apply_folder_count(&mut counts, &row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+                    apply_folder_count(
+                        &mut counts,
+                        &row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                    );
                 }
                 conn.query_row(
                     "SELECT COUNT(*) FROM local_drafts WHERE account_id = ?1",
@@ -313,7 +324,8 @@ pub(crate) fn query_account_unread_counts_sync(
             let aid_raw: String = row.get(0)?;
             let unread_raw: i64 = row.get(1)?;
             Ok(AccountUnreadCount {
-                account_id: AccountId::parse(&aid_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                account_id: AccountId::parse(&aid_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
                 unread_threads: u64::try_from(unread_raw).unwrap_or(0),
             })
         })?

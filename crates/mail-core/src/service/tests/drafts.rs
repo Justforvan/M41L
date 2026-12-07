@@ -11,10 +11,7 @@ use crate::service::CoreHandle;
 use crate::storage_paths::AppPaths;
 
 fn temp_paths(label: &str) -> (std::path::PathBuf, AppPaths) {
-    let root = std::env::temp_dir().join(format!(
-        "m41l-drafts-{label}-{}",
-        AccountId::new_v7()
-    ));
+    let root = std::env::temp_dir().join(format!("m41l-drafts-{label}-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     (root, paths)
 }
@@ -272,7 +269,10 @@ async fn quick_reply_seeds_from_the_newest_visible_received_message() {
 #[tokio::test]
 async fn compose_prefill_is_blank_with_default_identity_and_requires_an_account() {
     let (root, _paths, core) = boot("compose-seed").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let default_identity = account
         .sender_identities
         .iter()
@@ -314,7 +314,10 @@ async fn compose_prefill_is_blank_with_default_identity_and_requires_an_account(
 #[tokio::test]
 async fn create_draft_rejects_existing_id_without_touching_existing_blobs() {
     let (root, paths, core) = boot("create-existing-id").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let draft_id = DraftId::new_v7();
     core.create_draft(
@@ -361,7 +364,10 @@ async fn create_draft_rejects_existing_id_without_touching_existing_blobs() {
 #[tokio::test]
 async fn add_draft_attachment_from_path_persists_metadata_and_bytes() {
     let (root, paths, core) = boot("attach-from-path").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let draft_id = DraftId::new_v7();
     core.create_draft(
@@ -402,7 +408,10 @@ async fn add_draft_attachment_from_path_persists_metadata_and_bytes() {
 #[tokio::test]
 async fn add_draft_attachments_from_message_appends_every_cached_attachment() {
     let (root, paths, core) = boot("draft-add-from-message").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let (_thread_id, message_id) = seed_thread_with_message(
         &core,
@@ -419,8 +428,18 @@ async fn add_draft_attachments_from_message_appends_every_cached_attachment() {
     let first_id = AttachmentId::new_v7();
     let second_id = AttachmentId::new_v7();
     for (attachment_id, filename, bytes, mime_type) in [
-        (&first_id, "first.txt", b"first-bytes".as_slice(), "text/plain"),
-        (&second_id, "second.pdf", b"second-bytes".as_slice(), "application/pdf"),
+        (
+            &first_id,
+            "first.txt",
+            b"first-bytes".as_slice(),
+            "text/plain",
+        ),
+        (
+            &second_id,
+            "second.pdf",
+            b"second-bytes".as_slice(),
+            "application/pdf",
+        ),
     ] {
         paths
             .write_blob_atomic(&account_id, &message_id, attachment_id.as_str(), bytes)
@@ -488,7 +507,10 @@ async fn add_draft_attachments_from_message_appends_every_cached_attachment() {
 #[tokio::test]
 async fn add_draft_attachments_from_message_sweeps_prepared_blobs_on_offline_failure() {
     let (root, paths, core) = boot("draft-add-from-message-offline").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     // Cached first, then RemoteOnly without remote coordinates so the second fetch fails.
     let (_thread_id, message_id) = seed_thread_with_message(
@@ -571,7 +593,10 @@ async fn add_draft_attachments_from_message_sweeps_prepared_blobs_on_offline_fai
 #[tokio::test]
 async fn boot_gc_keeps_referenced_draft_attachment_blob() {
     let (root, paths, core) = boot("draft-gc-bridge").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let draft_id = DraftId::new_v7();
     core.create_draft(
@@ -587,7 +612,10 @@ async fn boot_gc_keeps_referenced_draft_attachment_blob() {
     core.shutdown().await.expect("shutdown");
 
     let second = boot_at(paths.clone()).await;
-    assert!(blob_path.exists(), "startup GC must keep referenced draft blobs");
+    assert!(
+        blob_path.exists(),
+        "startup GC must keep referenced draft blobs"
+    );
     let loaded = second
         .load_draft(&draft_id)
         .await
@@ -602,7 +630,10 @@ async fn boot_gc_keeps_referenced_draft_attachment_blob() {
 #[tokio::test]
 async fn boot_gc_skips_sweep_when_draft_attachments_json_is_corrupt() {
     let (root, paths, core) = boot("draft-gc-corrupt").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let draft_id = DraftId::new_v7();
     core.create_draft(
@@ -638,7 +669,10 @@ async fn boot_gc_skips_sweep_when_draft_attachments_json_is_corrupt() {
 #[tokio::test]
 async fn reply_reply_all_forward_save_list_and_discard_follow_the_draft_contract() {
     let (root, paths, core) = boot("reply-flow").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let own_address = account.sender_identities[0].email_address.clone();
     let to_json = format!("[\"{own_address}\", \"team@example.com\"]");
@@ -739,7 +773,11 @@ async fn reply_reply_all_forward_save_list_and_discard_follow_the_draft_contract
         .expect("forward draft");
     assert_eq!(forward.subject, "Fwd: Reply subject");
     assert!(forward.body_text.starts_with("Forwarded message\n"));
-    assert!(forward.body_text.contains("From: Alice <alice@example.com>"));
+    assert!(
+        forward
+            .body_text
+            .contains("From: Alice <alice@example.com>")
+    );
     assert!(forward.body_text.contains("Source plain body."));
 
     let mailto_id = DraftId::new_v7();
@@ -794,7 +832,10 @@ async fn reply_reply_all_forward_save_list_and_discard_follow_the_draft_contract
 #[tokio::test]
 async fn reply_skips_newer_sent_message_and_forward_uses_latest_source() {
     let (root, _paths, core) = boot("reply-sent-selection").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let own_address = account.sender_identities[0].email_address.clone();
     let to_json = format!("[\"{own_address}\", \"team@example.com\"]");
@@ -947,7 +988,10 @@ async fn reply_skips_newer_sent_message_and_forward_uses_latest_source() {
 #[tokio::test]
 async fn forward_draft_reload_reports_missing_draft_blob() {
     let (root, paths, core) = boot("forward-missing-draft-blob").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let (thread_id, message_id) = seed_thread_with_message(
         &core,
@@ -1014,7 +1058,10 @@ async fn forward_draft_reload_reports_missing_draft_blob() {
         .expect("load draft")
         .expect("draft row");
     assert_eq!(loaded.attachments.len(), 1);
-    assert_eq!(loaded.attachments[0].attachment_id, attachment.attachment_id);
+    assert_eq!(
+        loaded.attachments[0].attachment_id,
+        attachment.attachment_id
+    );
     assert!(!loaded.attachments[0].blob_available);
 
     core.discard_draft(&draft_id).await.expect("discard");
@@ -1025,19 +1072,13 @@ async fn forward_draft_reload_reports_missing_draft_blob() {
 #[tokio::test]
 async fn forward_copies_cached_attachments_and_fails_cleanly_when_remote_only_is_offline() {
     let (root, paths, core) = boot("forward-attachments").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
-    let (thread_id, message_id) = seed_thread_with_message(
-        &core,
-        &account_id,
-        "Cached",
-        None,
-        "[]",
-        "[]",
-        true,
-        true,
-    )
-    .await;
+    let (thread_id, message_id) =
+        seed_thread_with_message(&core, &account_id, "Cached", None, "[]", "[]", true, true).await;
 
     let cached_attachment_id = AttachmentId::new_v7();
     let blob_uuid = cached_attachment_id.as_str().to_owned();
@@ -1088,36 +1129,16 @@ async fn forward_copies_cached_attachments_and_fails_cleanly_when_remote_only_is
         .expect("load")
         .expect("draft");
     assert!(loaded.attachments[0].blob_available);
-    assert!(
-        paths.draft_blob_exists(
-            &account_id,
-            &draft_id,
-            &draft.attachments[0].attachment_id
-        )
-    );
+    assert!(paths.draft_blob_exists(&account_id, &draft_id, &draft.attachments[0].attachment_id));
     core.remove_draft_attachment(&draft_id, &draft.attachments[0].attachment_id)
         .await
         .expect("remove draft attachment");
-    assert!(
-        !paths.draft_blob_exists(
-            &account_id,
-            &draft_id,
-            &draft.attachments[0].attachment_id
-        )
-    );
+    assert!(!paths.draft_blob_exists(&account_id, &draft_id, &draft.attachments[0].attachment_id));
 
     // A separate thread whose only attachment is RemoteOnly without remote coordinates.
-    let (offline_thread, offline_message) = seed_thread_with_message(
-        &core,
-        &account_id,
-        "Offline",
-        None,
-        "[]",
-        "[]",
-        true,
-        false,
-    )
-    .await;
+    let (offline_thread, offline_message) =
+        seed_thread_with_message(&core, &account_id, "Offline", None, "[]", "[]", true, false)
+            .await;
     let offline_att = AttachmentId::new_v7();
     let acct = account_id.as_str().to_owned();
     let mid = offline_message.as_str().to_owned();
@@ -1163,7 +1184,10 @@ async fn forward_copies_cached_attachments_and_fails_cleanly_when_remote_only_is
         })
         .await
         .expect("list");
-    assert_eq!(page.total_count, 1, "failed forward must leave no draft row");
+    assert_eq!(
+        page.total_count, 1,
+        "failed forward must leave no draft row"
+    );
     assert!(
         !paths.draft_blob_dir(&account_id, &failed_id).exists(),
         "failed forward must sweep its draft blobs"
@@ -1179,7 +1203,10 @@ async fn forward_copies_cached_attachments_and_fails_cleanly_when_remote_only_is
 #[tokio::test]
 async fn quick_reply_seeds_reply_headers_stays_isolated_and_promotes() {
     let (root, _paths, core) = boot("quick-reply-service").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let default_identity = account
         .sender_identities
@@ -1346,7 +1373,11 @@ async fn quick_reply_seeds_reply_headers_stays_isolated_and_promotes() {
         .await
         .expect("list drafts");
     assert_eq!(page.total_count, 2);
-    assert!(page.rows.iter().all(|row| row.draft_kind == DraftKind::Composer));
+    assert!(
+        page.rows
+            .iter()
+            .all(|row| row.draft_kind == DraftKind::Composer)
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -1355,7 +1386,10 @@ async fn quick_reply_seeds_reply_headers_stays_isolated_and_promotes() {
 #[tokio::test]
 async fn quick_reply_requires_a_received_message_and_existing_thread() {
     let (root, _paths, core) = boot("quick-reply-no-source").await;
-    let account = core.add_account(valid_icloud_request()).await.expect("account");
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
     let account_id = account.account_id.clone();
     let thread_id = ThreadId::new_v7();
     let message_id = MessageId::new_v7();

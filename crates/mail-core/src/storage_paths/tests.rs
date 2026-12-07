@@ -15,10 +15,7 @@ use crate::domain::{AccountId, AttachmentId, DraftId, OutboxId};
 use crate::error::CoreError;
 
 fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "m41l-test-{label}-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let dir = std::env::temp_dir().join(format!("m41l-test-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -39,7 +36,9 @@ fn create_junction(link: &std::path::Path, target: &std::path::Path) {
 fn protected_ntfs_dacl_restricts_trustees_to_user_system_and_admins() {
     let root = unique_temp_dir("dacl");
     let paths = AppPaths::from_root(root.join("m41-mail"));
-    paths.ensure_protected_dirs().expect("ensure protected dirs");
+    paths
+        .ensure_protected_dirs()
+        .expect("ensure protected dirs");
 
     for dir in [
         paths.root(),
@@ -127,7 +126,10 @@ fn purge_tmp_dir_handles_locked_files_and_skips_junctions() {
     assert_eq!(report.skipped_reparse_points, 1);
     assert!(!removable.exists());
     assert!(locked_path.exists());
-    assert!(preserved.exists(), "junction target file must remain intact");
+    assert!(
+        preserved.exists(),
+        "junction target file must remain intact"
+    );
 
     drop(locked_handle);
     let _ = std::fs::remove_dir(&child_junction);
@@ -181,12 +183,17 @@ fn purge_tmp_dir_rejects_junction_at_app_root_and_preserves_external_sentinel() 
             reason: "reparse_point",
         }
     );
-    assert!(sentinel.exists(), "external tmp/sentinel.txt must remain intact");
+    assert!(
+        sentinel.exists(),
+        "external tmp/sentinel.txt must remain intact"
+    );
 
     // Missing self.root succeeds as a clean no-op.
     let missing_paths = AppPaths::from_root(root.join("does-not-exist"));
     assert_eq!(
-        missing_paths.purge_tmp_dir().expect("missing root is no-op"),
+        missing_paths
+            .purge_tmp_dir()
+            .expect("missing root is no-op"),
         PurgeReport::default()
     );
 
@@ -316,7 +323,9 @@ fn purge_tmp_dir_rejects_regular_file_and_skips_access_denied_entries() {
         .expect("mark delete-pending via FileDispositionInfo");
     }
 
-    let report = paths.purge_tmp_dir().expect("purge skips access-denied entries");
+    let report = paths
+        .purge_tmp_dir()
+        .expect("purge skips access-denied entries");
     assert_eq!(report.skipped_locked, 1);
 
     drop(held_delete_handle);
@@ -353,7 +362,10 @@ fn purge_account_blobs_handles_missing_dirs_normal_files_locked_files_and_siblin
     }
 
     // Hold an exclusive lock on one file inside draft_blobs/<target>/.
-    let locked_file = paths.draft_blobs_dir().join(target.as_str()).join("open.bin");
+    let locked_file = paths
+        .draft_blobs_dir()
+        .join(target.as_str())
+        .join("open.bin");
     let locked_handle = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -463,8 +475,14 @@ fn purge_account_blobs_never_follows_junction_at_or_inside_account_dir() {
         }
     );
     assert!(sentinel_a.exists(), "sentinel behind junction must survive");
-    assert!(!draft_dir.exists(), "real sibling draft_blobs/<id> must still be purged");
-    assert!(!outbox_dir.exists(), "real sibling outbox_blobs/<id> must still be purged");
+    assert!(
+        !draft_dir.exists(),
+        "real sibling draft_blobs/<id> must still be purged"
+    );
+    assert!(
+        !outbox_dir.exists(),
+        "real sibling outbox_blobs/<id> must still be purged"
+    );
 
     let _ = std::fs::remove_dir(&junc_blobs);
     let _ = std::fs::remove_dir_all(&root_a);
@@ -503,7 +521,10 @@ fn purge_account_blobs_never_follows_junction_at_or_inside_account_dir() {
     assert!(!normal_file.exists());
     assert!(!draft_b.exists());
     assert!(!outbox_b.exists());
-    assert!(sentinel_b.exists(), "sentinel behind child junction must survive");
+    assert!(
+        sentinel_b.exists(),
+        "sentinel behind child junction must survive"
+    );
 
     let _ = std::fs::remove_dir(&child_junc);
     let _ = std::fs::remove_dir_all(&root_b);
@@ -542,9 +563,18 @@ fn purge_account_blobs_never_follows_junction_at_or_inside_account_dir() {
             reason: "reparse_point",
         }
     );
-    assert!(sentinel_c.exists(), "sentinel behind blobs/ junction must survive");
-    assert!(!draft_c.exists(), "real sibling draft_blobs/<id> must still be purged");
-    assert!(!outbox_c.exists(), "real sibling outbox_blobs/<id> must still be purged");
+    assert!(
+        sentinel_c.exists(),
+        "sentinel behind blobs/ junction must survive"
+    );
+    assert!(
+        !draft_c.exists(),
+        "real sibling draft_blobs/<id> must still be purged"
+    );
+    assert!(
+        !outbox_c.exists(),
+        "real sibling outbox_blobs/<id> must still be purged"
+    );
 
     let _ = std::fs::remove_dir(paths_c.blobs_dir());
     let _ = std::fs::remove_dir_all(&root_c);
@@ -571,7 +601,10 @@ fn purge_account_blobs_never_follows_junction_at_or_inside_account_dir() {
             reason: "reparse_point",
         }
     );
-    assert!(sentinel_d.exists(), "sentinel behind root junction must survive");
+    assert!(
+        sentinel_d.exists(),
+        "sentinel behind root junction must survive"
+    );
 
     let _ = std::fs::remove_dir(&junc_root);
     let _ = std::fs::remove_dir_all(&root_d);
@@ -623,8 +656,14 @@ fn purge_account_blobs_records_skipped_locked_for_locked_nested_dirs_and_purges_
         "expected exactly 1 locked remove_dir + 1 locked read_dir, got {}",
         report.skipped_locked
     );
-    assert!(!unlocked_sibling.exists(), "unlocked sibling blob must be purged");
-    assert!(!draft_acct.exists(), "unlocked sibling draft_blobs dir must be purged");
+    assert!(
+        !unlocked_sibling.exists(),
+        "unlocked sibling blob must be purged"
+    );
+    assert!(
+        !draft_acct.exists(),
+        "unlocked sibling draft_blobs dir must be purged"
+    );
     assert!(locked_remove_dir.exists());
     assert!(locked_read_dir.join("child.eml").exists());
 
@@ -753,8 +792,14 @@ fn gc_orphan_blobs_preserves_referenced_bin_and_sweeps_orphans_and_part_files() 
     assert!(kept_path.exists(), "referenced .bin blob must be preserved");
     assert_eq!(std::fs::read(&kept_path).expect("read kept"), b"valid-png");
     assert!(!orphan_bin.exists(), "unreferenced .bin must be removed");
-    assert!(!orphan_other_msg.exists(), "orphan dir .bin must be removed");
-    assert!(!leftover_part.exists(), "leftover .part file must be removed");
+    assert!(
+        !orphan_other_msg.exists(),
+        "orphan dir .bin must be removed"
+    );
+    assert!(
+        !leftover_part.exists(),
+        "leftover .part file must be removed"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -829,7 +874,10 @@ fn write_blob_atomic_and_gc_orphan_blobs_enforce_traversal_junction_and_lock_gua
     assert_eq!(report.skipped_reparse_points, 1);
     assert!(!removable_orphan.exists());
     assert!(locked_orphan.exists());
-    assert!(sentinel.exists(), "external target behind junction must survive");
+    assert!(
+        sentinel.exists(),
+        "external target behind junction must survive"
+    );
 
     drop(locked_handle);
     let _ = std::fs::remove_dir(&acct_junction);
@@ -997,8 +1045,8 @@ fn export_tmp_open_attachment_writes_motw_cleans_up_fail_closed_and_rejects_junc
     // Verify NTFS Mark-of-the-Web Alternate Data Stream `:Zone.Identifier`.
     let mut ads = staged.as_os_str().to_os_string();
     ads.push(":Zone.Identifier");
-    let ads_content = std::fs::read_to_string(std::path::PathBuf::from(ads))
-        .expect("read :Zone.Identifier ADS");
+    let ads_content =
+        std::fs::read_to_string(std::path::PathBuf::from(ads)).expect("read :Zone.Identifier ADS");
     assert_eq!(ads_content, "[ZoneTransfer]\r\nZoneId=3\r\n");
 
     // Simulate ADS write failure -> fail-closed: error returned, staged file & UUIDv4 dir removed.
@@ -1147,7 +1195,10 @@ fn draft_blob_copy_commit_sweep_read_purge_and_orphan_gc() {
     std::fs::create_dir_all(&orphan_dir).expect("orphan draft dir");
     std::fs::write(orphan_dir.join("leftover.part"), b"part").expect("part file");
     let report = paths.gc_orphan_draft_blobs(&referenced).expect("gc");
-    assert!(report.removed_files >= 2, "expected orphan draft files removed");
+    assert!(
+        report.removed_files >= 2,
+        "expected orphan draft files removed"
+    );
     assert!(paths.draft_blob_exists(&account, &draft, &attachment));
     assert!(!paths.draft_blob_exists(&account, &draft, &attachment_2));
     assert!(!orphan_dir.exists());

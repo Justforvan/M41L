@@ -148,14 +148,14 @@ impl Resolve for SsrfSafeResolver {
         let host = name.as_str().to_owned();
         let allow_loopback = self.allow_loopback_for_tests;
         Box::pin(async move {
-            let resolved = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await.map_err(
+                |_| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,
                         "dns_resolution_failed",
                     ))
-                })?;
+                },
+            )?;
 
             let mut safe_addrs: Vec<SocketAddr> = Vec::new();
             for addr in resolved {
@@ -168,7 +168,8 @@ impl Resolve for SsrfSafeResolver {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "ssrf_blocked_ip",
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
                 safe_addrs.push(SocketAddr::new(canonical, addr.port()));
             }
@@ -177,7 +178,8 @@ impl Resolve for SsrfSafeResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
                     "dns_no_addresses",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
 
             let addrs: Addrs = Box::new(safe_addrs.into_iter());
@@ -365,10 +367,7 @@ impl RemoteImageFetcher {
             Some(buf)
         };
 
-        tokio::time::timeout(self.timeout, fut)
-            .await
-            .ok()
-            .flatten()
+        tokio::time::timeout(self.timeout, fut).await.ok().flatten()
     }
 }
 
@@ -392,7 +391,10 @@ fn has_safe_raster_dimensions(bytes: &[u8]) -> bool {
     let Ok((width, height)) = reader.into_dimensions() else {
         return false;
     };
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION_PX || height > MAX_IMAGE_DIMENSION_PX
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION_PX
+        || height > MAX_IMAGE_DIMENSION_PX
     {
         return false;
     }
@@ -520,7 +522,8 @@ mod tests {
         let valid_png = minimal_1x1_png();
         assert!(validate_raster_image_bytes(&valid_png));
 
-        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
+        let svg =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
         assert!(!validate_raster_image_bytes(svg));
 
         // 9000x9000 exceeds MAX_IMAGE_DIMENSION_PX (8192) and MAX_IMAGE_PIXELS (16,777,216).
@@ -547,8 +550,14 @@ mod tests {
         .expect("encode 1x1 bmp");
         let valid_bmp = bmp_buf.into_inner();
         assert!(!validate_raster_image_bytes(&valid_bmp));
-        assert_eq!(validate_cid_raster_image_bytes(&valid_bmp), Some("image/bmp"));
-        assert_eq!(validate_cid_raster_image_bytes(&valid_png), Some("image/png"));
+        assert_eq!(
+            validate_cid_raster_image_bytes(&valid_bmp),
+            Some("image/bmp")
+        );
+        assert_eq!(
+            validate_cid_raster_image_bytes(&valid_png),
+            Some("image/png")
+        );
         assert_eq!(validate_cid_raster_image_bytes(svg), None);
         assert_eq!(validate_cid_raster_image_bytes(&huge_dim), None);
         assert_eq!(validate_cid_raster_image_bytes(&huge_pixels), None);
@@ -577,7 +586,10 @@ mod tests {
             ])
             .await;
 
-        assert!(res.is_empty(), "production fetcher must block loopback URLs");
+        assert!(
+            res.is_empty(),
+            "production fetcher must block loopback URLs"
+        );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
@@ -635,17 +647,31 @@ mod tests {
                             big.resize(24 * 1024, 0u8);
                             build_http_response_no_content_length("200 OK", "image/png", &big)
                         }
-                        "/redir-1" => build_http_redirect(&format!("http://127.0.0.1:{port}/ok.png")),
-                        "/loop-0" => build_http_redirect(&format!("http://127.0.0.1:{port}/loop-1")),
-                        "/loop-1" => build_http_redirect(&format!("http://127.0.0.1:{port}/loop-2")),
-                        "/loop-2" => build_http_redirect(&format!("http://127.0.0.1:{port}/loop-3")),
-                        "/loop-3" => build_http_redirect(&format!("http://127.0.0.1:{port}/loop-4")),
-                        "/loop-4" => build_http_redirect(&format!("http://127.0.0.1:{port}/loop-5")),
-                        "/loop-5" => build_http_redirect(&format!("http://127.0.0.1:{port}/ok.png")),
-                        "/redir-file" => build_http_redirect("file:///C:/Windows/win.ini"),
-                        "/redir-cred" => {
-                            build_http_redirect(&format!("http://user:pass@127.0.0.1:{port}/ok.png"))
+                        "/redir-1" => {
+                            build_http_redirect(&format!("http://127.0.0.1:{port}/ok.png"))
                         }
+                        "/loop-0" => {
+                            build_http_redirect(&format!("http://127.0.0.1:{port}/loop-1"))
+                        }
+                        "/loop-1" => {
+                            build_http_redirect(&format!("http://127.0.0.1:{port}/loop-2"))
+                        }
+                        "/loop-2" => {
+                            build_http_redirect(&format!("http://127.0.0.1:{port}/loop-3"))
+                        }
+                        "/loop-3" => {
+                            build_http_redirect(&format!("http://127.0.0.1:{port}/loop-4"))
+                        }
+                        "/loop-4" => {
+                            build_http_redirect(&format!("http://127.0.0.1:{port}/loop-5"))
+                        }
+                        "/loop-5" => {
+                            build_http_redirect(&format!("http://127.0.0.1:{port}/ok.png"))
+                        }
+                        "/redir-file" => build_http_redirect("file:///C:/Windows/win.ini"),
+                        "/redir-cred" => build_http_redirect(&format!(
+                            "http://user:pass@127.0.0.1:{port}/ok.png"
+                        )),
                         "/redir-private" => build_http_redirect("http://10.0.0.1/secret.png"),
                         "/svg" => build_http_response(
                             "200 OK",
@@ -704,14 +730,32 @@ mod tests {
             Some(png.as_ref()),
             "exact 5 redirect hops must succeed and key by pre-redirect URL"
         );
-        assert!(!results.contains_key(&six_hops), "6th redirect hop must be rejected");
+        assert!(
+            !results.contains_key(&six_hops),
+            "6th redirect hop must be rejected"
+        );
         assert_eq!(results.get(&direct_url), Some(png.as_ref()));
-        assert!(!results.contains_key(&bad_scheme), "file:// redirect must be rejected");
-        assert!(!results.contains_key(&bad_cred), "credential redirect must be rejected");
-        assert!(!results.contains_key(&bad_private), "private IP redirect must be rejected");
+        assert!(
+            !results.contains_key(&bad_scheme),
+            "file:// redirect must be rejected"
+        );
+        assert!(
+            !results.contains_key(&bad_cred),
+            "credential redirect must be rejected"
+        );
+        assert!(
+            !results.contains_key(&bad_private),
+            "private IP redirect must be rejected"
+        );
         assert!(!results.contains_key(&svg_url), "SVG must be rejected");
-        assert!(!results.contains_key(&bomb_url), "9000x9000 pixel bomb must be rejected");
-        assert!(!results.contains_key(&too_big_url), "oversized Content-Length image must be aborted");
+        assert!(
+            !results.contains_key(&bomb_url),
+            "9000x9000 pixel bomb must be rejected"
+        );
+        assert!(
+            !results.contains_key(&too_big_url),
+            "oversized Content-Length image must be aborted"
+        );
         assert!(
             !results.contains_key(&stream_too_big_url),
             "oversized streamed image without Content-Length must be aborted"

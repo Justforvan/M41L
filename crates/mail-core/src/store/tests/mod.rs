@@ -14,10 +14,7 @@ mod triage;
 mod triage_expunge;
 
 fn temp_paths(label: &str) -> (std::path::PathBuf, AppPaths) {
-    let root = std::env::temp_dir().join(format!(
-        "m41l-store-{label}-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("m41l-store-{label}-{}", uuid::Uuid::new_v4()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     (root, paths)
 }

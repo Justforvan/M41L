@@ -127,7 +127,8 @@ async fn migration_v3_to_v4_creates_backup_and_backfills_headers_plain_and_html_
         conn.execute_batch(MIGRATION_0001_INIT).expect("v1");
         conn.execute_batch(MIGRATION_0002_MAILBOX_SYNC).expect("v2");
         conn.execute_batch(MIGRATION_0003_PENDING_OPS).expect("v3");
-        conn.execute_batch("PRAGMA user_version = 3;").expect("ver 3");
+        conn.execute_batch("PRAGMA user_version = 3;")
+            .expect("ver 3");
 
         insert_test_account(&conn, acct_id.as_str()).expect("acct");
         for (tid, ts) in [(&t_hdr, 1000_i64), (&t_plain, 2000), (&t_html, 3000)] {
@@ -199,7 +200,9 @@ async fn migration_v3_to_v4_creates_backup_and_backfills_headers_plain_and_html_
         .expect("html body");
     }
 
-    let store = SqliteStore::open(paths.clone()).await.expect("migrate to v4");
+    let store = SqliteStore::open(paths.clone())
+        .await
+        .expect("migrate to v4");
     assert!(
         paths.db_backup_path().exists(),
         "v3 -> v4 migration must create pre-migration backup"

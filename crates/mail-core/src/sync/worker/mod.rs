@@ -6,8 +6,8 @@ mod replay;
 mod wait;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -291,13 +291,15 @@ impl WorkerContext {
         missing_credentials: bool,
     ) {
         let pending_ops_count = self.pending_ops_count().await;
-        let _ = self.refresh_tx.send(RefreshSignal::SyncStatusChanged(SyncStatus {
-            account_id: self.account_id.clone(),
-            connectivity,
-            pending_ops_count,
-            initial_sync_completed,
-            missing_credentials,
-        }));
+        let _ = self
+            .refresh_tx
+            .send(RefreshSignal::SyncStatusChanged(SyncStatus {
+                account_id: self.account_id.clone(),
+                connectivity,
+                pending_ops_count,
+                initial_sync_completed,
+                missing_credentials,
+            }));
     }
 
     async fn pending_ops_count(&self) -> u64 {
@@ -319,7 +321,9 @@ impl WorkerContext {
         }
     }
 
-    async fn load_account_and_init_flag(&self) -> Result<Option<(AccountSummary, bool)>, CoreError> {
+    async fn load_account_and_init_flag(
+        &self,
+    ) -> Result<Option<(AccountSummary, bool)>, CoreError> {
         let guard = self.store.lock().await;
         let Some(store) = guard.as_ref() else {
             return Ok(None);

@@ -143,13 +143,7 @@ fn seed_messages(db_path: &std::path::Path) -> rusqlite::Result<()> {
             };
 
             thread_stmt.execute(params![thread_id, subject, timestamp])?;
-            message_stmt.execute(params![
-                message_id,
-                thread_id,
-                subject,
-                body,
-                timestamp
-            ])?;
+            message_stmt.execute(params![message_id, thread_id, subject, body, timestamp])?;
             fts_stmt.execute(params![message_id, subject, body])?;
         }
         Ok(())
@@ -167,10 +161,7 @@ fn seed_messages(db_path: &std::path::Path) -> rusqlite::Result<()> {
 #[tokio::test]
 #[ignore = "10,000-message baseline; run on Windows 11 with --ignored"]
 async fn ten_thousand_message_fts5_search_and_virtualized_page() {
-    let root = std::env::temp_dir().join(format!(
-        "m41l-perf-baseline-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("m41l-perf-baseline-{}", uuid::Uuid::new_v4()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
 
     let core = CoreHandle::boot_with_ports(

@@ -258,11 +258,10 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
+        let entries =
+            fs::read_dir(&dir).unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
         for entry in entries {
-            let entry =
-                entry.unwrap_or_else(|err| panic!("bad entry in {}: {err}", dir.display()));
+            let entry = entry.unwrap_or_else(|err| panic!("bad entry in {}: {err}", dir.display()));
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
@@ -547,10 +546,8 @@ fn tracing_invocations(source: &str) -> Vec<(usize, &str)> {
 
         let after_bang = cursor + bang + 1;
         let open = skip_whitespace(source, after_bang);
-        let Some((open_byte, close_byte)) = source
-            .as_bytes()
-            .get(open)
-            .and_then(|byte| match byte {
+        let Some((open_byte, close_byte)) =
+            source.as_bytes().get(open).and_then(|byte| match byte {
                 b'(' => Some((b'(', b')')),
                 b'{' => Some((b'{', b'}')),
                 b'[' => Some((b'[', b']')),
@@ -711,10 +708,7 @@ fn top_level_arguments(body: &str) -> Vec<&str> {
 
 fn looks_like_char_literal(bytes: &[u8], index: usize) -> bool {
     if bytes.get(index + 1) == Some(&b'\\') {
-        bytes[index + 1..]
-            .iter()
-            .take(8)
-            .any(|byte| *byte == b'\'')
+        bytes[index + 1..].iter().take(8).any(|byte| *byte == b'\'')
     } else {
         bytes.get(index + 2) == Some(&b'\'')
     }
@@ -732,7 +726,10 @@ fn field_name(argument: &str) -> Option<&str> {
     }
     let argument = argument.strip_prefix("r#").unwrap_or(argument);
 
-    if let Some(rest) = argument.strip_prefix('?').or_else(|| argument.strip_prefix('%')) {
+    if let Some(rest) = argument
+        .strip_prefix('?')
+        .or_else(|| argument.strip_prefix('%'))
+    {
         return parse_ident(rest.trim());
     }
 

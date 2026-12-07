@@ -219,9 +219,10 @@ fn parse_imap_message_inner(
             .find(|h| h.name().as_str().eq_ignore_ascii_case("Delivered-To"))
             .and_then(|h| match h.value() {
                 HeaderValue::Text(s) => Some(s.trim().to_owned()),
-                HeaderValue::Address(addr) => {
-                    addr.first().and_then(|m| m.address()).map(|s| s.trim().to_owned())
-                }
+                HeaderValue::Address(addr) => addr
+                    .first()
+                    .and_then(|m| m.address())
+                    .map(|s| s.trim().to_owned()),
                 _ => None,
             })
             .filter(|s| !s.is_empty());
@@ -237,7 +238,9 @@ fn parse_imap_message_inner(
         });
 
         let subject = msg.subject().unwrap_or_default().trim().to_owned();
-        let date_ms = msg.date().and_then(|dt| dt.to_timestamp().checked_mul(1000));
+        let date_ms = msg
+            .date()
+            .and_then(|dt| dt.to_timestamp().checked_mul(1000));
 
         (
             rfc_id,
@@ -297,7 +300,13 @@ fn parse_imap_message_inner(
             }
             (BodyState::Cached, html, plain, snippet, attachments)
         } else {
-            (BodyState::HeadersOnly, None, None, String::new(), Vec::new())
+            (
+                BodyState::HeadersOnly,
+                None,
+                None,
+                String::new(),
+                Vec::new(),
+            )
         };
 
     let has_attachments = attachments.iter().any(|a| !a.is_inline);
@@ -451,7 +460,12 @@ fn build_attachment_record(
 ) -> Option<ParsedAttachment> {
     let content_id = part
         .content_id()
-        .map(|cid| cid.trim().trim_start_matches('<').trim_end_matches('>').to_owned())
+        .map(|cid| {
+            cid.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_owned()
+        })
         .filter(|s| !s.is_empty());
 
     let filename = part

@@ -3,7 +3,7 @@
 //! crash-safe moves, UIDVALIDITY rotation, unresolved destinations, and pending counts.
 
 use super::*;
-use crate::domain::{ThreadTriageAction, ThreadId};
+use crate::domain::{ThreadId, ThreadTriageAction};
 use crate::net::imap_quoted_message_id;
 
 pub(super) const INBOX_UV: u32 = 100;
@@ -28,7 +28,11 @@ pub(super) fn mock_msg(uid: u32, rfc: Option<&str>, subject: &str, unread: bool)
     }
 }
 
-pub(super) fn mock_folder(uidvalidity: u32, special_use: Option<SpecialUse>, messages: Vec<MockMessage>) -> MockFolder {
+pub(super) fn mock_folder(
+    uidvalidity: u32,
+    special_use: Option<SpecialUse>,
+    messages: Vec<MockMessage>,
+) -> MockFolder {
     MockFolder {
         uidvalidity,
         special_use,
@@ -72,7 +76,12 @@ pub(super) struct Harness {
 
 impl Harness {
     /// Boots a core, adds one account, waits for its initial sync, and (when `manual`) pauses it.
-    pub(super) async fn boot(tag: &str, state: MockImapState, timing: SyncTimingConfig, manual: bool) -> Self {
+    pub(super) async fn boot(
+        tag: &str,
+        state: MockImapState,
+        timing: SyncTimingConfig,
+        manual: bool,
+    ) -> Self {
         let (root, paths) = temp_paths(tag);
         let creds = Arc::new(InMemoryCredentialStore::default());
         let imap = Arc::new(MockImapBackend::new(state));
@@ -98,7 +107,8 @@ impl Harness {
         };
         if manual {
             h.set_interval(SyncInterval::Manual).await;
-            h.wait(|s| s.connectivity == SyncConnectivity::ManualPaused).await;
+            h.wait(|s| s.connectivity == SyncConnectivity::ManualPaused)
+                .await;
         }
         h
     }
@@ -113,7 +123,10 @@ impl Harness {
             .expect("set sync interval");
     }
 
-    pub(super) async fn wait(&mut self, pred: impl Fn(&crate::domain::SyncStatus) -> bool) -> crate::domain::SyncStatus {
+    pub(super) async fn wait(
+        &mut self,
+        pred: impl Fn(&crate::domain::SyncStatus) -> bool,
+    ) -> crate::domain::SyncStatus {
         wait_status(&mut self.refresh_rx, &self.acct_id, pred).await
     }
 
@@ -129,7 +142,12 @@ impl Harness {
         ThreadId::parse(&raw).expect("thread id")
     }
 
-    pub(super) async fn triage(&self, rfc: &str, folder: StandardFolder, action: ThreadTriageAction) {
+    pub(super) async fn triage(
+        &self,
+        rfc: &str,
+        folder: StandardFolder,
+        action: ThreadTriageAction,
+    ) {
         let tid = self.thread_of(rfc);
         let outcome = self
             .core
@@ -225,7 +243,15 @@ pub(super) async fn wait_status(
 }
 
 /// `(message_id, remote_folder_name, uidvalidity, uid, standard_folder, is_unread, is_starred)`.
-pub(super) type MsgRow = (String, Option<String>, Option<u32>, Option<u32>, String, bool, bool);
+pub(super) type MsgRow = (
+    String,
+    Option<String>,
+    Option<u32>,
+    Option<u32>,
+    String,
+    bool,
+    bool,
+);
 
 pub(super) fn rows_for(conn: &SyncConnection, rfc: &str) -> Vec<MsgRow> {
     conn.prepare(
@@ -276,16 +302,33 @@ fn imap_quoted_message_id_escapes_and_rejects_unsafe_values() {
 
 #[tokio::test]
 async fn replay_uid_move_rebinds_row_and_chained_flag_inherits_destination_uid() {
-    let mut state = mock_state(vec![mock_msg(10, Some("m10@example.com"), "Move", true)], true);
+    let mut state = mock_state(
+        vec![mock_msg(10, Some("m10@example.com"), "Move", true)],
+        true,
+    );
     state.supports_move = true;
     state.supports_uidplus = true;
-    let mut h = Harness::boot("replay-move-chain", state, fast_timing(Duration::from_millis(30)), true).await;
+    let mut h = Harness::boot(
+        "replay-move-chain",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
     let original_id = rows_for(&h.db(), "m10@example.com")[0].0.clone();
 
-    h.triage("m10@example.com", StandardFolder::Inbox, ThreadTriageAction::ArchiveThreadInboxOnly)
-        .await;
-    h.triage("m10@example.com", StandardFolder::Archive, ThreadTriageAction::SetRead(true))
-        .await;
+    h.triage(
+        "m10@example.com",
+        StandardFolder::Inbox,
+        ThreadTriageAction::ArchiveThreadInboxOnly,
+    )
+    .await;
+    h.triage(
+        "m10@example.com",
+        StandardFolder::Archive,
+        ThreadTriageAction::SetRead(true),
+    )
+    .await;
     h.wait(|s| s.pending_ops_count == 2).await;
     h.clear_ops_log();
 
@@ -295,10 +338,14 @@ async fn replay_uid_move_rebinds_row_and_chained_flag_inherits_destination_uid()
 
     let log = h.ops_log();
     let mv = log_index(&log, "UID MOVE 10 Archive").expect("UID MOVE issued");
-    let store = log_index(&log, "UID STORE 1 +FLAGS.SILENT (\\Seen)").expect("chained STORE on new UID");
+    let store =
+        log_index(&log, "UID STORE 1 +FLAGS.SILENT (\\Seen)").expect("chained STORE on new UID");
     assert!(mv < store, "ops replay in op_seq order: {log:?}");
     let first_fetch_examine = log_index(&log, "EXAMINE INBOX").expect("fetch phase");
-    assert!(store < first_fetch_examine, "replay runs before the fetch loop: {log:?}");
+    assert!(
+        store < first_fetch_examine,
+        "replay runs before the fetch loop: {log:?}"
+    );
 
     let conn = h.db();
     let rows = rows_for(&conn, "m10@example.com");
@@ -314,7 +361,10 @@ async fn replay_uid_move_rebinds_row_and_chained_flag_inherits_destination_uid()
     {
         let g = h.imap.state.lock().unwrap();
         assert!(g.folders["INBOX"].messages.is_empty());
-        assert!(!g.folders["Archive"].messages[0].is_unread, "\\Seen stored remotely");
+        assert!(
+            !g.folders["Archive"].messages[0].is_unread,
+            "\\Seen stored remotely"
+        );
     }
     h.finish().await;
 }
@@ -322,23 +372,39 @@ async fn replay_uid_move_rebinds_row_and_chained_flag_inherits_destination_uid()
 #[tokio::test]
 async fn replay_copy_fallback_expunges_only_with_uidplus() {
     for uidplus in [true, false] {
-        let mut state = mock_state(vec![mock_msg(10, Some("c10@example.com"), "Copy", false)], true);
+        let mut state = mock_state(
+            vec![mock_msg(10, Some("c10@example.com"), "Copy", false)],
+            true,
+        );
         state.supports_move = false;
         state.supports_uidplus = uidplus;
-        let tag = if uidplus { "replay-copy-uidplus" } else { "replay-copy-plain" };
+        let tag = if uidplus {
+            "replay-copy-uidplus"
+        } else {
+            "replay-copy-plain"
+        };
         let mut h = Harness::boot(tag, state, fast_timing(Duration::from_millis(30)), true).await;
-        h.triage("c10@example.com", StandardFolder::Inbox, ThreadTriageAction::ArchiveThreadInboxOnly)
-            .await;
+        h.triage(
+            "c10@example.com",
+            StandardFolder::Inbox,
+            ThreadTriageAction::ArchiveThreadInboxOnly,
+        )
+        .await;
         h.clear_ops_log();
         let (status, _) = h.sync_once().await;
         assert_eq!(status.pending_ops_count, 0);
 
         let log = h.ops_log();
         let copy = log_index(&log, "UID COPY 10 Archive").expect("UID COPY");
-        let del = log_index(&log, "UID STORE 10 +FLAGS.SILENT (\\Deleted)").expect("STORE \\Deleted");
+        let del =
+            log_index(&log, "UID STORE 10 +FLAGS.SILENT (\\Deleted)").expect("STORE \\Deleted");
         assert!(copy < del);
         assert!(log_index(&log, "UID MOVE").is_none());
-        assert_eq!(log_index(&log, "UID EXPUNGE 10").is_some(), uidplus, "{log:?}");
+        assert_eq!(
+            log_index(&log, "UID EXPUNGE 10").is_some(),
+            uidplus,
+            "{log:?}"
+        );
         assert!(!log.iter().any(|l| l == "EXPUNGE"), "never a plain EXPUNGE");
 
         let rows = rows_for(&h.db(), "c10@example.com");
@@ -351,14 +417,27 @@ async fn replay_copy_fallback_expunges_only_with_uidplus() {
 
 #[tokio::test]
 async fn ops_persisted_before_restart_replay_first_on_boot() {
-    let mut state = mock_state(vec![mock_msg(10, Some("boot@example.com"), "Boot", false)], true);
+    let mut state = mock_state(
+        vec![mock_msg(10, Some("boot@example.com"), "Boot", false)],
+        true,
+    );
     state.supports_move = true;
-    let mut h = Harness::boot("replay-restart", state, fast_timing(Duration::from_secs(30)), false).await;
+    let mut h = Harness::boot(
+        "replay-restart",
+        state,
+        fast_timing(Duration::from_secs(30)),
+        false,
+    )
+    .await;
 
     // Go offline, queue an op, and shut down with it still pending.
     h.imap.state.lock().unwrap().fail_next_opens = 100;
-    h.triage("boot@example.com", StandardFolder::Inbox, ThreadTriageAction::ArchiveThreadInboxOnly)
-        .await;
+    h.triage(
+        "boot@example.com",
+        StandardFolder::Inbox,
+        ThreadTriageAction::ArchiveThreadInboxOnly,
+    )
+    .await;
     h.wait(|s| s.connectivity == SyncConnectivity::Offline && s.pending_ops_count == 1)
         .await;
     let Harness {
@@ -398,14 +477,22 @@ async fn ops_persisted_before_restart_replay_first_on_boot() {
     let log = imap.state.lock().unwrap().ops_log.clone();
     let mv = log_index(&log, "UID MOVE 10 Archive").expect("replayed MOVE");
     let fetch = log_index(&log, "EXAMINE INBOX").expect("fetch phase");
-    assert!(mv < fetch, "replay precedes fetch on the first cycle: {log:?}");
+    assert!(
+        mv < fetch,
+        "replay precedes fetch on the first cycle: {log:?}"
+    );
 
-    core.manual_sync(Some(acct_id.clone())).await.expect("manual sync");
+    core.manual_sync(Some(acct_id.clone()))
+        .await
+        .expect("manual sync");
     wait_status(&mut refresh_rx, &acct_id, |s| {
         s.connectivity == SyncConnectivity::Online && s.pending_ops_count == 0
     })
     .await;
-    let rows = rows_for(&SyncConnection::open(paths.db_path()).unwrap(), "boot@example.com");
+    let rows = rows_for(
+        &SyncConnection::open(paths.db_path()).unwrap(),
+        "boot@example.com",
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1.as_deref(), Some("Archive"));
 
@@ -430,21 +517,42 @@ async fn replay_expunge_from_trash_handles_uidplus_no_uidplus_rejection_and_miss
             ],
         ),
     );
-    let mut h = Harness::boot("replay-expunge", state, fast_timing(Duration::from_millis(30)), true).await;
+    let mut h = Harness::boot(
+        "replay-expunge",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
 
     // 1. UIDPLUS enabled: STORE \Deleted + UID EXPUNGE removes remote UID 10.
-    h.triage("e1@example.com", StandardFolder::Trash, ThreadTriageAction::ExpungeFromTrash).await;
+    h.triage(
+        "e1@example.com",
+        StandardFolder::Trash,
+        ThreadTriageAction::ExpungeFromTrash,
+    )
+    .await;
     h.clear_ops_log();
     let (status, _) = h.sync_once().await;
     assert_eq!(status.pending_ops_count, 0);
     let log = h.ops_log();
     assert!(log_index(&log, "UID STORE 10 +FLAGS.SILENT (\\Deleted)").is_some());
     assert!(log_index(&log, "UID EXPUNGE 10").is_some());
-    assert!(h.imap.state.lock().unwrap().folders["Trash"].messages.iter().all(|m| m.uid != 10));
+    assert!(
+        h.imap.state.lock().unwrap().folders["Trash"]
+            .messages
+            .iter()
+            .all(|m| m.uid != 10)
+    );
 
     // 2. UIDPLUS disabled: STORE \Deleted only, never UID EXPUNGE.
     h.imap.state.lock().unwrap().supports_uidplus = false;
-    h.triage("e2@example.com", StandardFolder::Trash, ThreadTriageAction::ExpungeFromTrash).await;
+    h.triage(
+        "e2@example.com",
+        StandardFolder::Trash,
+        ThreadTriageAction::ExpungeFromTrash,
+    )
+    .await;
     h.clear_ops_log();
     let (status, _) = h.sync_once().await;
     assert_eq!(status.pending_ops_count, 0);
@@ -458,15 +566,36 @@ async fn replay_expunge_from_trash_handles_uidplus_no_uidplus_rejection_and_miss
         g.supports_uidplus = true;
         g.reject_next_expunges = 1;
     }
-    h.triage("e3@example.com", StandardFolder::Trash, ThreadTriageAction::ExpungeFromTrash).await;
+    h.triage(
+        "e3@example.com",
+        StandardFolder::Trash,
+        ThreadTriageAction::ExpungeFromTrash,
+    )
+    .await;
     h.clear_ops_log();
     let (status, _) = h.sync_once().await;
-    assert_eq!(status.pending_ops_count, 0, "rejected UID EXPUNGE must not stall queue");
+    assert_eq!(
+        status.pending_ops_count, 0,
+        "rejected UID EXPUNGE must not stall queue"
+    );
     assert_eq!(status.connectivity, SyncConnectivity::ManualPaused);
 
     // 4. UID already expunged remotely: completes cleanly with no STORE/EXPUNGE.
-    h.triage("e4@example.com", StandardFolder::Trash, ThreadTriageAction::ExpungeFromTrash).await;
-    h.imap.state.lock().unwrap().folders.get_mut("Trash").unwrap().messages.retain(|m| m.uid != 13);
+    h.triage(
+        "e4@example.com",
+        StandardFolder::Trash,
+        ThreadTriageAction::ExpungeFromTrash,
+    )
+    .await;
+    h.imap
+        .state
+        .lock()
+        .unwrap()
+        .folders
+        .get_mut("Trash")
+        .unwrap()
+        .messages
+        .retain(|m| m.uid != 13);
     h.clear_ops_log();
     let (status, _) = h.sync_once().await;
     assert_eq!(status.pending_ops_count, 0);
@@ -478,51 +607,124 @@ async fn replay_expunge_from_trash_handles_uidplus_no_uidplus_rejection_and_miss
 
 #[tokio::test]
 async fn replay_move_to_trash_and_mark_not_junk_route_to_mapped_destinations() {
-    let mut state = mock_state(vec![mock_msg(10, Some("tr@example.com"), "TrashMe", false)], false);
+    let mut state = mock_state(
+        vec![mock_msg(10, Some("tr@example.com"), "TrashMe", false)],
+        false,
+    );
     state.supports_move = true;
-    state.folders.insert(String::from("Trash"), mock_folder(50, Some(SpecialUse::Trash), vec![]));
+    state.folders.insert(
+        String::from("Trash"),
+        mock_folder(50, Some(SpecialUse::Trash), vec![]),
+    );
     state.folders.insert(
         String::from("Junk"),
-        mock_folder(60, Some(SpecialUse::Junk), vec![mock_msg(20, Some("jk@example.com"), "NotJunk", false)]),
+        mock_folder(
+            60,
+            Some(SpecialUse::Junk),
+            vec![mock_msg(20, Some("jk@example.com"), "NotJunk", false)],
+        ),
     );
-    let mut h = Harness::boot("replay-trash-junk", state, fast_timing(Duration::from_millis(30)), true).await;
+    let mut h = Harness::boot(
+        "replay-trash-junk",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
 
-    h.triage("tr@example.com", StandardFolder::Inbox, ThreadTriageAction::MoveToTrash).await;
-    h.triage("jk@example.com", StandardFolder::Junk, ThreadTriageAction::MarkNotJunk).await;
+    h.triage(
+        "tr@example.com",
+        StandardFolder::Inbox,
+        ThreadTriageAction::MoveToTrash,
+    )
+    .await;
+    h.triage(
+        "jk@example.com",
+        StandardFolder::Junk,
+        ThreadTriageAction::MarkNotJunk,
+    )
+    .await;
     h.clear_ops_log();
 
     let (status, _) = h.sync_once().await;
     assert_eq!(status.pending_ops_count, 0);
     let log = h.ops_log();
-    assert!(log_index(&log, "UID MOVE 10 Trash").is_some(), "MoveToTrash targets Trash: {log:?}");
-    assert!(log_index(&log, "UID MOVE 20 INBOX").is_some(), "MarkNotJunk targets INBOX: {log:?}");
+    assert!(
+        log_index(&log, "UID MOVE 10 Trash").is_some(),
+        "MoveToTrash targets Trash: {log:?}"
+    );
+    assert!(
+        log_index(&log, "UID MOVE 20 INBOX").is_some(),
+        "MarkNotJunk targets INBOX: {log:?}"
+    );
     let conn = h.db();
-    assert_eq!(rows_for(&conn, "tr@example.com")[0].1.as_deref(), Some("Trash"));
-    assert_eq!(rows_for(&conn, "jk@example.com")[0].1.as_deref(), Some("INBOX"));
+    assert_eq!(
+        rows_for(&conn, "tr@example.com")[0].1.as_deref(),
+        Some("Trash")
+    );
+    assert_eq!(
+        rows_for(&conn, "jk@example.com")[0].1.as_deref(),
+        Some("INBOX")
+    );
     h.finish().await;
 }
 
 #[tokio::test]
 async fn replay_offline_move_to_trash_then_expunge_expunges_destination_uid() {
-    let mut state = mock_state(vec![mock_msg(10, Some("mte@example.com"), "TrashThenExpunge", false)], false);
+    let mut state = mock_state(
+        vec![mock_msg(
+            10,
+            Some("mte@example.com"),
+            "TrashThenExpunge",
+            false,
+        )],
+        false,
+    );
     state.supports_move = true;
     state.supports_uidplus = true;
-    state.folders.insert(String::from("Trash"), mock_folder(50, Some(SpecialUse::Trash), vec![]));
-    let mut h = Harness::boot("replay-move-expunge", state, fast_timing(Duration::from_millis(30)), true).await;
+    state.folders.insert(
+        String::from("Trash"),
+        mock_folder(50, Some(SpecialUse::Trash), vec![]),
+    );
+    let mut h = Harness::boot(
+        "replay-move-expunge",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
 
     // Offline MoveToTrash followed by ExpungeFromTrash deletes the local row and sets message_id NULL on both ops.
-    h.triage("mte@example.com", StandardFolder::Inbox, ThreadTriageAction::MoveToTrash).await;
-    h.triage("mte@example.com", StandardFolder::Trash, ThreadTriageAction::ExpungeFromTrash).await;
+    h.triage(
+        "mte@example.com",
+        StandardFolder::Inbox,
+        ThreadTriageAction::MoveToTrash,
+    )
+    .await;
+    h.triage(
+        "mte@example.com",
+        StandardFolder::Trash,
+        ThreadTriageAction::ExpungeFromTrash,
+    )
+    .await;
     h.wait(|s| s.pending_ops_count == 2).await;
     h.clear_ops_log();
 
     let (status, _) = h.sync_once().await;
     assert_eq!(status.pending_ops_count, 0);
     let log = h.ops_log();
-    assert!(log_index(&log, "UID MOVE 10 Trash").is_some(), "move ran: {log:?}");
-    assert!(log_index(&log, "UID EXPUNGE 1").is_some(), "chained expunge targeted Trash UID 1: {log:?}");
     assert!(
-        h.imap.state.lock().unwrap().folders["Trash"].messages.is_empty(),
+        log_index(&log, "UID MOVE 10 Trash").is_some(),
+        "move ran: {log:?}"
+    );
+    assert!(
+        log_index(&log, "UID EXPUNGE 1").is_some(),
+        "chained expunge targeted Trash UID 1: {log:?}"
+    );
+    assert!(
+        h.imap.state.lock().unwrap().folders["Trash"]
+            .messages
+            .is_empty(),
         "Trash copy was expunged remotely"
     );
     assert!(

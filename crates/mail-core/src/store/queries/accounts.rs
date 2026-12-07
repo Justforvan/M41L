@@ -4,9 +4,7 @@ use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 
 use super::{NewAccountRecord, UpdateAccountConnectionRecord, load_account_summary_inner};
-use crate::domain::{
-    AccountId, AccountSummary, EnvelopeFromMode, ProviderKind, SenderIdentity,
-};
+use crate::domain::{AccountId, AccountSummary, EnvelopeFromMode, ProviderKind, SenderIdentity};
 use crate::error::CoreError;
 use crate::presets::preset_for;
 use crate::store::SqliteStore;
@@ -137,30 +135,28 @@ impl SqliteStore {
                 return Err(CoreError::Validation("Account not found"));
             };
 
-            let existing_provider = ProviderKind::from_db_str(&existing_provider_raw).map_err(
-                |_| {
+            let existing_provider =
+                ProviderKind::from_db_str(&existing_provider_raw).map_err(|_| {
                     CoreError::from_rusqlite(
                         "update_account_connection",
                         &rusqlite::Error::InvalidQuery,
                     )
-                },
-            )?;
-            let existing_env_from = EnvelopeFromMode::from_db_str(&existing_env_from_raw).map_err(
-                |_| {
+                })?;
+            let existing_env_from =
+                EnvelopeFromMode::from_db_str(&existing_env_from_raw).map_err(|_| {
                     CoreError::from_rusqlite(
                         "update_account_connection",
                         &rusqlite::Error::InvalidQuery,
                     )
-                },
-            )?;
+                })?;
 
-            let (auto_saves_sent, envelope_from_mode) =
-                if existing_provider == record.provider_kind {
-                    (existing_auto_saves != 0, existing_env_from)
-                } else {
-                    let preset = preset_for(record.provider_kind);
-                    (preset.auto_saves_sent, preset.envelope_from_mode)
-                };
+            let (auto_saves_sent, envelope_from_mode) = if existing_provider == record.provider_kind
+            {
+                (existing_auto_saves != 0, existing_env_from)
+            } else {
+                let preset = preset_for(record.provider_kind);
+                (preset.auto_saves_sent, preset.envelope_from_mode)
+            };
 
             let affected = conn
                 .execute(

@@ -150,7 +150,9 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
     let _ = state.update(test_missing_done);
     assert_eq!(
         state.account_statuses.get(&acct1_id),
-        Some(&AccountRowStatus::Error(String::from("Missing credentials")))
+        Some(&AccountRowStatus::Error(String::from(
+            "Missing credentials"
+        )))
     );
     creds
         .set(
@@ -335,10 +337,7 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
     let _ = state.update(snap5);
     let draft_after_default = state.identity_drafts.get(&acct1_id).expect("draft");
     assert_eq!(draft_after_default.display_name, "Draft Keep");
-    assert_eq!(
-        draft_after_default.email_address,
-        "draft@m41domain.example"
-    );
+    assert_eq!(draft_after_default.email_address, "draft@m41domain.example");
     let acct1_switched = state
         .snapshot
         .accounts
@@ -555,7 +554,9 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
 
     // Seed two accounts: iCloud (distinct imap_username) and Fastmail.
     let _ = state.update(Message::EmailChanged(String::from("alice@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("old-icloud-pass")));
+    let _ = state.update(Message::PasswordChanged(SecretString::new(
+        "old-icloud-pass",
+    )));
     let _ = state.update(Message::DisplayNameChanged(String::from("Personal")));
     let _ = state.update(Message::FromEmailChanged(String::from(
         "hello@m41domain.example",
@@ -694,7 +695,10 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
         acct1_id.clone(),
         String::from("sales@m41domain.example"),
     ));
-    let bad_del_task = state.update(Message::DeleteIdentity(acct1_id.clone(), sole_ident.clone()));
+    let bad_del_task = state.update(Message::DeleteIdentity(
+        acct1_id.clone(),
+        sole_ident.clone(),
+    ));
     assert!(state.identity_drafts.get(&acct1_id).expect("draft").busy);
 
     // While draft.busy is true, duplicate mutations and input edits are ignored.
@@ -836,11 +840,12 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[tokio::test]
 async fn preferences_folder_mapping_sync_interval_and_manual_sync_transitions() {
     use mail_core::credentials::SecretString;
-    use mail_core::domain::{AddAccountRequest, ProviderKind, StandardFolder, SyncInterval, TlsMode};
+    use mail_core::domain::{
+        AddAccountRequest, ProviderKind, StandardFolder, SyncInterval, TlsMode,
+    };
 
     use super::{boot_test_core, drive_output};
 
@@ -926,14 +931,19 @@ async fn preferences_folder_mapping_sync_interval_and_manual_sync_transitions() 
     let reload_task = state.update(sync_msg);
     let reload_msg = drive_output(reload_task).await;
     let _ = state.update(reload_msg);
-    assert_eq!(state.snapshot.accounts[0].sync_interval, SyncInterval::Manual);
+    assert_eq!(
+        state.snapshot.accounts[0].sync_interval,
+        SyncInterval::Manual
+    );
 
     // 5. ManualSyncRequested -> ManualSyncCompleted (Ok & Err).
     let manual_task = state.update(Message::ManualSyncRequested);
     let manual_msg = drive_output(manual_task).await;
     let _ = state.update(manual_msg);
     assert!(state.error_banner.is_none());
-    let _ = state.update(Message::ManualSyncCompleted(Err(String::from("Sync failed"))));
+    let _ = state.update(Message::ManualSyncCompleted(Err(String::from(
+        "Sync failed",
+    ))));
     assert_eq!(state.error_banner.as_deref(), Some("Sync failed"));
 
     core.shutdown().await.expect("shutdown");

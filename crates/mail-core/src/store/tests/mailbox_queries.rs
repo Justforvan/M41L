@@ -5,7 +5,9 @@ use std::time::Instant;
 use rusqlite::{Connection as SyncConnection, params};
 
 use super::temp_paths;
-use crate::domain::{AccountId, MailboxScope, MessageId, StandardFolder, ThreadId, ThreadListQuery};
+use crate::domain::{
+    AccountId, MailboxScope, MessageId, StandardFolder, ThreadId, ThreadListQuery,
+};
 use crate::store::{
     SqliteStore, query_account_unread_counts_sync, query_folder_counts_sync,
     query_thread_list_page_sync,

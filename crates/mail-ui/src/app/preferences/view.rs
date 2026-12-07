@@ -6,15 +6,11 @@ use iced::widget::{
     button, column, container, pick_list, row, scrollable, space, text, text_input, tooltip,
 };
 use iced::{Alignment, Element, Fill, Padding};
-use mail_core::domain::{
-    AccountSummary, StandardFolder, SyncConnectivity, SyncInterval,
-};
+use mail_core::domain::{AccountSummary, StandardFolder, SyncConnectivity, SyncInterval};
 use mail_core::presets::preset_for;
 
 use super::{AccountPickerOption, AccountRowStatus};
-use crate::app::focus::{
-    PreferencesFocus, SurfaceFocus, identity_input_id,
-};
+use crate::app::focus::{PreferencesFocus, SurfaceFocus, identity_input_id};
 use crate::app::widgets::{
     IconButtonStyle, default_identity_badge, field_label, focus_ring, hairline_rule,
     inline_status_strip, input_style, pick_list_menu_style, pick_list_style, preset_button_style,
@@ -120,9 +116,8 @@ impl AppState {
                 "Test",
                 IconButtonStyle::Normal {
                     active: false,
-                    focused: self.preferences_focused(&PreferencesFocus::Test(
-                        acct.account_id.clone(),
-                    )),
+                    focused: self
+                        .preferences_focused(&PreferencesFocus::Test(acct.account_id.clone())),
                 },
                 (!is_testing && !modal_open)
                     .then(|| Message::TestAccountConnection(acct.account_id.clone())),
@@ -184,8 +179,7 @@ impl AppState {
                             acct.account_id.clone(),
                         )),
                 },
-                (!remove_disabled)
-                    .then(|| Message::RequestRemoveAccount(acct.account_id.clone())),
+                (!remove_disabled).then(|| Message::RequestRemoveAccount(acct.account_id.clone())),
                 tooltip::Position::Bottom,
             );
 
@@ -282,14 +276,12 @@ impl AppState {
         }
         let body = body.width(Fill);
 
-        scrollable(
-            container(body).width(Fill).padding(Padding {
-                top: tokens::CANVAS_GUTTER_TOP,
-                bottom: tokens::SPACE_12,
-                left: gutter_x,
-                right: gutter_x + tokens::SPACE_3,
-            }),
-        )
+        scrollable(container(body).width(Fill).padding(Padding {
+            top: tokens::CANVAS_GUTTER_TOP,
+            bottom: tokens::SPACE_12,
+            left: gutter_x,
+            right: gutter_x + tokens::SPACE_3,
+        }))
         .width(Fill)
         .height(Fill)
         .direction(quiet_vertical_scrollbar())
@@ -343,12 +335,10 @@ impl AppState {
             if ident.is_default {
                 ident_row = ident_row.push(default_identity_badge());
             } else {
-                let set_default_focused = self.preferences_focused(
-                    &PreferencesFocus::SetDefault(
-                        acct.account_id.clone(),
-                        ident.identity_id.clone(),
-                    ),
-                );
+                let set_default_focused = self.preferences_focused(&PreferencesFocus::SetDefault(
+                    acct.account_id.clone(),
+                    ident.identity_id.clone(),
+                ));
                 let set_default_btn = button(
                     text("Set default")
                         .size(tokens::LABEL_MD.size)
@@ -371,10 +361,7 @@ impl AppState {
                     style
                 })
                 .on_press_maybe((!draft_busy).then(|| {
-                    Message::SetDefaultIdentity(
-                        acct.account_id.clone(),
-                        ident.identity_id.clone(),
-                    )
+                    Message::SetDefaultIdentity(acct.account_id.clone(), ident.identity_id.clone())
                 }));
 
                 let delete_btn = tooltip_icon_button(
@@ -389,10 +376,7 @@ impl AppState {
                         )),
                     },
                     (!draft_busy).then(|| {
-                        Message::DeleteIdentity(
-                            acct.account_id.clone(),
-                            ident.identity_id.clone(),
-                        )
+                        Message::DeleteIdentity(acct.account_id.clone(), ident.identity_id.clone())
                     }),
                     tooltip::Position::Bottom,
                 );
@@ -426,12 +410,10 @@ impl AppState {
         );
         let name_id = identity_input_id("name", &acct.account_id);
         let email_id = identity_input_id("email", &acct.account_id);
-        let name_focused = self.preferences_focused(&PreferencesFocus::IdentityName(
-            acct.account_id.clone(),
-        ));
-        let email_focused = self.preferences_focused(&PreferencesFocus::IdentityEmail(
-            acct.account_id.clone(),
-        ));
+        let name_focused =
+            self.preferences_focused(&PreferencesFocus::IdentityName(acct.account_id.clone()));
+        let email_focused =
+            self.preferences_focused(&PreferencesFocus::IdentityEmail(acct.account_id.clone()));
 
         let mut name_input = text_input("", draft_name)
             .id(name_id)
@@ -461,10 +443,9 @@ impl AppState {
             })
             .style(|_theme, status| input_style(status));
         if !draft_busy {
-            email_input = email_input
-                .on_input(move |val| {
-                    Message::IdentityDraftEmailChanged(acct_id_email.clone(), val)
-                });
+            email_input = email_input.on_input(move |val| {
+                Message::IdentityDraftEmailChanged(acct_id_email.clone(), val)
+            });
         }
 
         let add_focused =
@@ -680,7 +661,8 @@ impl AppState {
                 .into()
         };
 
-        let grid: Element<'_, Message> = if preferences_folder_grid_columns(self.window_width) == 2 {
+        let grid: Element<'_, Message> = if preferences_folder_grid_columns(self.window_width) == 2
+        {
             column![
                 row![
                     make_dropdown(StandardFolder::Sent),
@@ -822,10 +804,7 @@ impl AppState {
                     .font(tokens::LABEL_LG.font)
                     .color(tokens::INK_PRIMARY),
                 space().width(Fill),
-                focus_ring(
-                    toggle_switch(on, (!disabled).then_some(message)),
-                    focused
-                ),
+                focus_ring(toggle_switch(on, (!disabled).then_some(message)), focused),
             ]
             .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)

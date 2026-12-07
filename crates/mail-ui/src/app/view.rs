@@ -19,14 +19,15 @@ impl AppState {
             ActiveSurface::Preferences => self.view_preferences(),
         };
 
-        let surface_base = container(content)
-            .width(Fill)
-            .height(Fill)
-            .style(|_theme| container::Style {
-                background: Some(Background::Color(tokens::CANVAS)),
-                text_color: Some(tokens::INK_PRIMARY),
-                ..container::Style::default()
-            });
+        let surface_base =
+            container(content)
+                .width(Fill)
+                .height(Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(tokens::CANVAS)),
+                    text_color: Some(tokens::INK_PRIMARY),
+                    ..container::Style::default()
+                });
 
         // Scope modal scrim strictly below the custom title bar so window controls stay responsive.
         let surface_area: Element<'_, Message> = if let Some(modal) = &self.modal {

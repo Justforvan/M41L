@@ -310,8 +310,8 @@ async fn reconcile_if_sent(ctx: &OutboxWorkerContext, item: &OutboxItem) -> bool
             let paths = ctx.paths.clone();
             let acct = item.account_id.clone();
             let oid = item.outbox_id.clone();
-            let _ = tokio::task::spawn_blocking(move || paths.purge_outbox_blobs(&acct, &oid))
-                .await;
+            let _ =
+                tokio::task::spawn_blocking(move || paths.purge_outbox_blobs(&acct, &oid)).await;
             let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
             true
         }

@@ -214,7 +214,11 @@ async fn unedited_new_draft_is_discarded_on_close_and_dirty_draft_is_flushed() {
     let close_task = state.update(Message::CloseRequested(win));
     let out = drive_output(close_task).await;
     assert!(matches!(out, Message::ShutdownCompleted(_, Ok(_))));
-    assert_eq!(count_drafts(&paths), 0, "unedited new draft must not persist");
+    assert_eq!(
+        count_drafts(&paths),
+        0,
+        "unedited new draft must not persist"
+    );
     let _ = std::fs::remove_dir_all(&root);
     let _ = core;
 
@@ -229,10 +233,7 @@ async fn unedited_new_draft_is_discarded_on_close_and_dirty_draft_is_flushed() {
     let close_task = state.update(Message::CloseRequested(win));
     let out = drive_output(close_task).await;
     assert!(matches!(out, Message::ShutdownCompleted(_, Ok(_))));
-    assert_eq!(
-        draft_subject(&paths, &draft_id).as_deref(),
-        Some("Keep me")
-    );
+    assert_eq!(draft_subject(&paths, &draft_id).as_deref(), Some("Keep me"));
     let _ = std::fs::remove_dir_all(&root);
     let _ = core;
 }
@@ -274,9 +275,9 @@ async fn drafts_folder_lists_reopens_and_discards_local_drafts() {
         crate::app::ComposerField::To,
         String::from("you@example.com"),
     ));
-    let _ = state.update(Message::ComposerBodyAction(
-        text_editor::Action::Edit(text_editor::Edit::Insert('B')),
-    ));
+    let _ = state.update(Message::ComposerBodyAction(text_editor::Action::Edit(
+        text_editor::Edit::Insert('B'),
+    )));
     let save_task = state.update(Message::ComposerAutoSaveDue(
         draft_id.clone(),
         state.composer.as_ref().expect("composer").save_seq,
@@ -322,9 +323,7 @@ async fn drafts_folder_lists_reopens_and_discards_local_drafts() {
 
 #[tokio::test]
 async fn message_view_reply_reply_all_and_forward_open_composer_and_empty_thread_banners() {
-    use mail_core::domain::{
-        MessageBodyState, ThreadDetail, ThreadId, ThreadMessageDetail,
-    };
+    use mail_core::domain::{MessageBodyState, ThreadDetail, ThreadId, ThreadMessageDetail};
 
     let (root, _paths, core, mut state) = state_with_account("ui-composer-entry").await;
     let account_id = state.active_account().expect("account").account_id.clone();
@@ -495,52 +494,60 @@ async fn message_view_reply_reply_all_and_forward_drive_real_prefill() {
         subject: String::from("Thread subject"),
         is_unread: false,
         is_starred: false,
-        messages: vec![ThreadMessageDetail {
-            message_id: message_id.clone(),
-            account_id: account_id.clone(),
-            standard_folder: StandardFolder::Inbox,
-            from_name: String::from("Alice"),
-            from_address: String::from("alice@example.com"),
-            to_addresses: vec![own_address.clone(), String::from("team@example.com")],
-            cc_addresses: vec![String::from("boss@example.com")],
-            subject: String::from("Thread subject"),
-            snippet: String::from("Snippet"),
-            received_at: String::from("2026-12-01T00:00:00Z"),
-            received_at_ms: 1000,
-            is_unread: false,
-            is_starred: false,
-            has_attachments: false,
-            body_state: MessageBodyState::Cached,
-            body_plain: String::from("Thread body."),
-            raw_plain: Some(String::from("Thread body.")),
-            raw_html: None,
-            attachments: Vec::new(),
-        }, ThreadMessageDetail {
-            message_id: sent_message_id.clone(),
-            account_id: account_id.clone(),
-            standard_folder: StandardFolder::Sent,
-            from_name: String::from("Me"),
-            from_address: own_address.clone(),
-            to_addresses: vec![String::from("sent-target@example.com")],
-            cc_addresses: Vec::new(),
-            subject: String::from("Sent newer subject"),
-            snippet: String::from("Sent newer snippet"),
-            received_at: String::from("2026-12-01T00:00:02Z"),
-            received_at_ms: 2000,
-            is_unread: false,
-            is_starred: false,
-            has_attachments: false,
-            body_state: MessageBodyState::Cached,
-            body_plain: String::from("Sent newer body."),
-            raw_plain: Some(String::from("Sent newer body.")),
-            raw_html: None,
-            attachments: Vec::new(),
-        }],
+        messages: vec![
+            ThreadMessageDetail {
+                message_id: message_id.clone(),
+                account_id: account_id.clone(),
+                standard_folder: StandardFolder::Inbox,
+                from_name: String::from("Alice"),
+                from_address: String::from("alice@example.com"),
+                to_addresses: vec![own_address.clone(), String::from("team@example.com")],
+                cc_addresses: vec![String::from("boss@example.com")],
+                subject: String::from("Thread subject"),
+                snippet: String::from("Snippet"),
+                received_at: String::from("2026-12-01T00:00:00Z"),
+                received_at_ms: 1000,
+                is_unread: false,
+                is_starred: false,
+                has_attachments: false,
+                body_state: MessageBodyState::Cached,
+                body_plain: String::from("Thread body."),
+                raw_plain: Some(String::from("Thread body.")),
+                raw_html: None,
+                attachments: Vec::new(),
+            },
+            ThreadMessageDetail {
+                message_id: sent_message_id.clone(),
+                account_id: account_id.clone(),
+                standard_folder: StandardFolder::Sent,
+                from_name: String::from("Me"),
+                from_address: own_address.clone(),
+                to_addresses: vec![String::from("sent-target@example.com")],
+                cc_addresses: Vec::new(),
+                subject: String::from("Sent newer subject"),
+                snippet: String::from("Sent newer snippet"),
+                received_at: String::from("2026-12-01T00:00:02Z"),
+                received_at_ms: 2000,
+                is_unread: false,
+                is_starred: false,
+                has_attachments: false,
+                body_state: MessageBodyState::Cached,
+                body_plain: String::from("Sent newer body."),
+                raw_plain: Some(String::from("Sent newer body.")),
+                raw_html: None,
+                attachments: Vec::new(),
+            },
+        ],
     });
 
     let created = drive_output(state.update(Message::ReplyFromMessageView)).await;
     let _ = state.update(created);
-    let reply_id = state.composer.as_ref().expect("reply composer").draft_id.clone();
+    let reply_id = state
+        .composer
+        .as_ref()
+        .expect("reply composer")
+        .draft_id
+        .clone();
     let reply = core
         .load_draft(&reply_id)
         .await
@@ -616,9 +623,9 @@ async fn composer_body_action_applies_insert_and_schedules_save_only_on_text_cha
     let (root, _paths, core, mut state) = state_with_account("ui-composer-body-edit").await;
     open_and_create(&mut state).await;
 
-    let insert_task = state.update(Message::ComposerBodyAction(
-        text_editor::Action::Edit(text_editor::Edit::Insert('H')),
-    ));
+    let insert_task = state.update(Message::ComposerBodyAction(text_editor::Action::Edit(
+        text_editor::Edit::Insert('H'),
+    )));
     let composer = state.composer.as_ref().expect("composer");
     assert_eq!(composer.body.text(), "H");
     assert!(composer.body_touched);
@@ -627,11 +634,12 @@ async fn composer_body_action_applies_insert_and_schedules_save_only_on_text_cha
     assert!(insert_task.units() > 0, "body change must schedule a save");
 
     let save_seq = composer.save_seq;
-    let move_task = state.update(Message::ComposerBodyAction(
-        text_editor::Action::SelectAll,
-    ));
+    let move_task = state.update(Message::ComposerBodyAction(text_editor::Action::SelectAll));
     assert_eq!(move_task.units(), 0, "selection must not schedule a save");
-    assert_eq!(state.composer.as_ref().expect("composer").save_seq, save_seq);
+    assert_eq!(
+        state.composer.as_ref().expect("composer").save_seq,
+        save_seq
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -686,8 +694,7 @@ async fn composer_renders_missing_attachment_row_without_panicking() {
 
 #[tokio::test]
 async fn draft_row_keyboard_focus_toggle_and_activation_work() {
-    let (root, _paths, core, mut state) =
-        state_with_account("ui-composer-draft-row-keys").await;
+    let (root, _paths, core, mut state) = state_with_account("ui-composer-draft-row-keys").await;
     let account_id = state.active_account().expect("account").account_id.clone();
     let draft_id = core
         .create_draft(
@@ -704,10 +711,7 @@ async fn draft_row_keyboard_focus_toggle_and_activation_work() {
     assert_eq!(state.mailbox.draft_page.rows.len(), 1);
 
     let _ = state.update(mailbox_press(Key::Named(Named::ArrowDown)));
-    assert_eq!(
-        state.mailbox.focused_draft_row.as_ref(),
-        Some(&draft_id)
-    );
+    assert_eq!(state.mailbox.focused_draft_row.as_ref(), Some(&draft_id));
     let _ = state.update(surface_press(Key::Named(Named::Space)));
     assert_eq!(state.surface, ActiveSurface::Composer);
 
@@ -743,8 +747,7 @@ async fn composer_double_back_dispatches_one_discard() {
 
 #[tokio::test]
 async fn reselecting_the_seeded_identity_does_not_create_an_edited_blank_draft() {
-    let (root, paths, core, mut state) =
-        state_with_account("ui-composer-same-identity").await;
+    let (root, paths, core, mut state) = state_with_account("ui-composer-same-identity").await;
     open_and_create(&mut state).await;
     let identity_id = state
         .composer
@@ -764,7 +767,11 @@ async fn reselecting_the_seeded_identity_does_not_create_an_edited_blank_draft()
     let discarded = drive_output(back_task).await;
     let _ = state.update(discarded);
     assert_eq!(state.surface, ActiveSurface::MailboxList);
-    assert_eq!(count_drafts(&paths), 0, "never-edited draft must leave no row");
+    assert_eq!(
+        count_drafts(&paths),
+        0,
+        "never-edited draft must leave no row"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -772,8 +779,7 @@ async fn reselecting_the_seeded_identity_does_not_create_an_edited_blank_draft()
 
 #[tokio::test]
 async fn composer_create_failure_banners_and_returns_to_previous_surface() {
-    let (root, paths, core, mut state) =
-        state_with_account("ui-composer-create-fail").await;
+    let (root, paths, core, mut state) = state_with_account("ui-composer-create-fail").await;
     let _create_task = state.open_composer(None, mail_core::domain::DraftPrefill::Compose);
     let draft_id = state
         .composer
@@ -808,14 +814,14 @@ async fn composer_back_waits_for_in_flight_discard_result() {
     assert!(state.composer.as_ref().expect("composer").discarding);
 
     let back_task = state.update(Message::ComposerBack);
-    assert_eq!(back_task.units(), 0, "Back must wait for the discard result");
+    assert_eq!(
+        back_task.units(),
+        0,
+        "Back must wait for the discard result"
+    );
     assert_eq!(state.surface, ActiveSurface::Composer);
 
-    let _ = state.update(Message::ComposerDiscarded(
-        draft_id,
-        true,
-        Ok(()),
-    ));
+    let _ = state.update(Message::ComposerDiscarded(draft_id, true, Ok(())));
     assert_eq!(state.surface, ActiveSurface::MailboxList);
 
     core.shutdown().await.expect("shutdown");
@@ -837,11 +843,7 @@ async fn late_composer_discarded_result_does_not_close_new_composer() {
     assert_ne!(old_draft_id, new_draft_id);
     let _ = new_task;
 
-    let _ = state.update(Message::ComposerDiscarded(
-        old_draft_id,
-        true,
-        Ok(()),
-    ));
+    let _ = state.update(Message::ComposerDiscarded(old_draft_id, true, Ok(())));
     assert_eq!(state.surface, ActiveSurface::Composer);
     assert_eq!(
         state.composer.as_ref().expect("composer").draft_id,
@@ -1006,7 +1008,10 @@ async fn composer_send_validates_preserves_the_draft_and_clears_on_success() {
     let result = drive_output(task).await;
     let _ = state.update(result);
     assert_eq!(state.error_banner.as_deref(), Some("Invalid To"));
-    assert!(state.composer.is_some(), "invalid Send keeps the draft open");
+    assert!(
+        state.composer.is_some(),
+        "invalid Send keeps the draft open"
+    );
     assert!(!state.composer.as_ref().expect("composer").sending);
     assert!(core.load_draft(&draft_id).await.expect("load").is_some());
 
@@ -1017,7 +1022,10 @@ async fn composer_send_validates_preserves_the_draft_and_clears_on_success() {
     assert!(state.composer.as_ref().expect("composer").sending);
     let result = drive_output(task).await;
     let _ = state.update(result);
-    assert!(state.composer.is_none(), "accepted send clears the Composer");
+    assert!(
+        state.composer.is_none(),
+        "accepted send clears the Composer"
+    );
     assert_eq!(state.surface, ActiveSurface::MailboxList);
     assert!(core.load_draft(&draft_id).await.expect("load").is_none());
 
@@ -1082,10 +1090,7 @@ async fn composer_send_is_blocked_while_attachment_ops_are_in_flight() {
         Some(source),
     ));
     assert!(add_task.units() > 0, "attachment add must start a task");
-    assert_eq!(
-        state.composer.as_ref().expect("composer").attachment_ops,
-        1
-    );
+    assert_eq!(state.composer.as_ref().expect("composer").attachment_ops, 1);
     assert_eq!(
         state.update(Message::ComposerSend).units(),
         0,
@@ -1101,11 +1106,11 @@ async fn composer_send_is_blocked_while_attachment_ops_are_in_flight() {
     let attachment_id = composer.attachments[0].attachment_id.clone();
 
     let remove_task = state.update(Message::ComposerRemoveAttachment(attachment_id));
-    assert!(remove_task.units() > 0, "attachment remove must start a task");
-    assert_eq!(
-        state.composer.as_ref().expect("composer").attachment_ops,
-        1
+    assert!(
+        remove_task.units() > 0,
+        "attachment remove must start a task"
     );
+    assert_eq!(state.composer.as_ref().expect("composer").attachment_ops, 1);
     assert_eq!(
         state.update(Message::ComposerSend).units(),
         0,
@@ -1114,10 +1119,7 @@ async fn composer_send_is_blocked_while_attachment_ops_are_in_flight() {
 
     let removed = drive_output(remove_task).await;
     let _ = state.update(removed);
-    assert_eq!(
-        state.composer.as_ref().expect("composer").attachment_ops,
-        0
-    );
+    assert_eq!(state.composer.as_ref().expect("composer").attachment_ops, 0);
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -1147,7 +1149,10 @@ async fn composer_send_is_reachable_by_tab_and_activates_with_enter_and_space() 
     ];
     for expected in order {
         let _ = state.update(press(Key::Named(Named::Tab), Modifiers::default()));
-        assert_eq!(state.composer.as_ref().expect("composer").focus, Some(expected));
+        assert_eq!(
+            state.composer.as_ref().expect("composer").focus,
+            Some(expected)
+        );
     }
 
     let _ = state.update(press(Key::Named(Named::Tab), Modifiers::SHIFT));

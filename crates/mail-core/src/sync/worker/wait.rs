@@ -12,7 +12,10 @@ use crate::domain::{SyncConnectivity, SyncInterval};
 use crate::error::CoreError;
 use crate::net::{IdleOutcome, ImapSyncSession};
 
-pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>) {
+pub(super) async fn run_account_worker(
+    ctx: WorkerContext,
+    mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
+) {
     let mut backoff = ctx.timing.initial_backoff;
     let mut idle_session: Option<(Box<dyn ImapSyncSession>, OwnedSemaphorePermit)> = None;
     let mut initial_boot = true;
@@ -234,8 +237,7 @@ pub(super) async fn run_account_worker(ctx: WorkerContext, mut cmd_rx: mpsc::Unb
                     }
 
                     // Hand off idle-capable session if not in Manual mode and IDLE is supported.
-                    if summary.sync_interval != SyncInterval::Manual
-                        && cycle.idle_session.is_some()
+                    if summary.sync_interval != SyncInterval::Manual && cycle.idle_session.is_some()
                     {
                         if let Some((old_sess, old_permit)) = idle_session.take() {
                             let _ = old_sess.logout().await;

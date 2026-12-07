@@ -362,8 +362,12 @@ fn windows_credential_store_uuidv7_round_trip_and_multibyte_1000_utf16_limit() {
 
     impl Drop for CredCleanupGuard<'_> {
         fn drop(&mut self) {
-            let _ = self.store.delete(&self.account_id, CredentialSlot::ImapPass);
-            let _ = self.store.delete(&self.account_id, CredentialSlot::SmtpPass);
+            let _ = self
+                .store
+                .delete(&self.account_id, CredentialSlot::ImapPass);
+            let _ = self
+                .store
+                .delete(&self.account_id, CredentialSlot::SmtpPass);
         }
     }
 
@@ -442,9 +446,7 @@ fn windows_credential_store_uuidv7_round_trip_and_multibyte_1000_utf16_limit() {
     // Delete clears both slots and is idempotent.
     for slot in [CredentialSlot::ImapPass, CredentialSlot::SmtpPass] {
         store.delete(&acct, slot).expect("delete slot");
-        store
-            .delete(&acct, slot)
-            .expect("idempotent second delete");
+        store.delete(&acct, slot).expect("idempotent second delete");
         assert_eq!(
             store.get(&acct, slot).unwrap_err(),
             CoreError::MissingCredentials {

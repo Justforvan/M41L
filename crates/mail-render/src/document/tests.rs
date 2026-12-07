@@ -155,10 +155,13 @@ fn preserves_table_cid_images_inline_kbd_and_direct_nested_lists() {
         b,
         SemanticBlock::CodeBlock { text: code } if code.contains("let x = 1;")
     )));
-    assert!(session.document().blocks.iter().any(|b| matches!(
-        b,
-        SemanticBlock::Divider
-    )));
+    assert!(
+        session
+            .document()
+            .blocks
+            .iter()
+            .any(|b| matches!(b, SemanticBlock::Divider))
+    );
     assert!(session.document().blocks.iter().any(|b| matches!(
         b,
         SemanticBlock::List { items, .. }

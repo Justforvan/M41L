@@ -25,13 +25,13 @@ use crate::theme::{icons, tokens};
 
 pub use self::popovers::FloatingMenu;
 pub(crate) use self::popovers::map_floating_menu_event;
-pub use self::thread_row::{RowTriageControl, triage_controls_for_folder};
-#[cfg(test)]
-pub(crate) use self::thread_row::row_column_split;
-#[cfg(test)]
-pub(crate) use self::view::filter_chip_style;
 #[cfg(test)]
 pub(crate) use self::thread_row::format_row_timestamp;
+#[cfg(test)]
+pub(crate) use self::thread_row::row_column_split;
+pub use self::thread_row::{RowTriageControl, triage_controls_for_folder};
+#[cfg(test)]
+pub(crate) use self::view::filter_chip_style;
 
 /// Fixed discrete page size for both thread lists and the Drafts folder.
 pub const MAILBOX_PAGE_SIZE: u64 = 25;
@@ -187,7 +187,11 @@ impl MailboxListState {
         Self::total_pages_for(self.active_total_count())
     }
 
-    pub fn page_item_range(offset: u64, rows_len: usize, total_count: u64) -> Option<(u64, u64, u64)> {
+    pub fn page_item_range(
+        offset: u64,
+        rows_len: usize,
+        total_count: u64,
+    ) -> Option<(u64, u64, u64)> {
         if total_count == 0 || rows_len == 0 {
             return None;
         }
@@ -411,7 +415,8 @@ impl AppState {
         match result {
             Ok(page) => {
                 let total_count = page.total_count;
-                let clamped = MailboxListState::clamp_page_for(self.mailbox.current_page, total_count);
+                let clamped =
+                    MailboxListState::clamp_page_for(self.mailbox.current_page, total_count);
                 let page_clamped = clamped != self.mailbox.current_page;
                 self.mailbox.draft_page = page;
                 self.mailbox.draft_page_loaded = true;
@@ -518,7 +523,8 @@ impl AppState {
         match result {
             Ok(page) => {
                 let total_count = page.total_count;
-                let clamped = MailboxListState::clamp_page_for(self.mailbox.current_page, total_count);
+                let clamped =
+                    MailboxListState::clamp_page_for(self.mailbox.current_page, total_count);
                 let page_clamped = clamped != self.mailbox.current_page;
                 self.mailbox.page = page;
                 self.mailbox.page_loaded = true;

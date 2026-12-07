@@ -25,7 +25,7 @@ async fn assert_pref_err(
 
 #[tokio::test]
 async fn update_account_connection_preserves_identities_and_quirks_or_applies_new_provider_defaults()
-{
+ {
     let (root, paths) = temp_paths("update-conn");
     let store = SqliteStore::open(paths).await.expect("open store");
 
@@ -99,7 +99,10 @@ async fn update_account_connection_preserves_identities_and_quirks_or_applies_ne
     assert_eq!(same_provider.smtp_tls_mode, TlsMode::ImplicitTls);
     assert_eq!(same_provider.smtp_username, "alice2@icloud.com");
     assert!(same_provider.auto_saves_sent);
-    assert_eq!(same_provider.envelope_from_mode, EnvelopeFromMode::SmtpAuthUser);
+    assert_eq!(
+        same_provider.envelope_from_mode,
+        EnvelopeFromMode::SmtpAuthUser
+    );
     assert_eq!(same_provider.sync_interval, SyncInterval::Minutes15);
     assert!(!same_provider.notifications_enabled);
     assert_eq!(same_provider.sender_identities.len(), 1);
@@ -139,7 +142,10 @@ async fn update_account_connection_preserves_identities_and_quirks_or_applies_ne
     assert_eq!(switched.smtp_port, 465);
     assert_eq!(switched.smtp_tls_mode, TlsMode::ImplicitTls);
     assert!(!switched.auto_saves_sent);
-    assert_eq!(switched.envelope_from_mode, EnvelopeFromMode::SenderIdentity);
+    assert_eq!(
+        switched.envelope_from_mode,
+        EnvelopeFromMode::SenderIdentity
+    );
     assert_eq!(switched.sender_identities.len(), 1);
     assert_eq!(switched.sender_identities[0].identity_id, ident_id);
     assert_eq!(
@@ -276,7 +282,10 @@ async fn apply_account_preference_update_enforces_identity_invariants_atomically
     let ident_a2 = added.sender_identities[1].identity_id.clone();
     assert!(!added.sender_identities[1].is_default);
     assert_eq!(added.sender_identities[1].display_name, "Support");
-    assert_eq!(added.sender_identities[1].email_address, "support@custom.example");
+    assert_eq!(
+        added.sender_identities[1].email_address,
+        "support@custom.example"
+    );
 
     // Cross-account or unknown identity_id rejected on SetDefaultSenderIdentity.
     assert_pref_err(
@@ -359,7 +368,10 @@ async fn apply_account_preference_update_enforces_identity_invariants_atomically
         .expect("load after failed switch")
         .expect("acct_a");
     assert_eq!(after_failed_switch.sender_identities.len(), 2);
-    assert_eq!(after_failed_switch.sender_identities[0].identity_id, ident_a1);
+    assert_eq!(
+        after_failed_switch.sender_identities[0].identity_id,
+        ident_a1
+    );
     assert!(after_failed_switch.sender_identities[0].is_default);
 
     assert_pref_err(
@@ -557,9 +569,15 @@ async fn apply_account_preference_update_enforces_identity_invariants_atomically
         .await
         .expect("delete non-default with valid promotion");
     assert_eq!(after_non_default_promote.sender_identities.len(), 2);
-    assert_eq!(after_non_default_promote.sender_identities[0].identity_id, ident_a4);
+    assert_eq!(
+        after_non_default_promote.sender_identities[0].identity_id,
+        ident_a4
+    );
     assert!(after_non_default_promote.sender_identities[0].is_default);
-    assert_eq!(after_non_default_promote.sender_identities[1].identity_id, ident_a1);
+    assert_eq!(
+        after_non_default_promote.sender_identities[1].identity_id,
+        ident_a1
+    );
     assert!(!after_non_default_promote.sender_identities[1].is_default);
 
     // Direct non-default delete (promote_default_to: None) leaves current default intact.
@@ -752,15 +770,24 @@ async fn delete_account_cascades_identities_and_reassigns_default_to_oldest_or_n
 
     // Deleting unknown account fails with Validation("Account not found").
     assert_eq!(
-        store.delete_account(&AccountId::new_v7()).await.unwrap_err(),
+        store
+            .delete_account(&AccountId::new_v7())
+            .await
+            .unwrap_err(),
         CoreError::Validation("Account not found")
     );
 
     // Deleting non-default account B preserves default_account_id = Some(C) and cascades B's identities.
-    store.delete_account(&acct_b).await.expect("delete non-default B");
+    store
+        .delete_account(&acct_b)
+        .await
+        .expect("delete non-default B");
     let snap_after_b = store.load_snapshot().await.expect("snap after B");
     assert_eq!(snap_after_b.accounts.len(), 3);
-    assert_eq!(snap_after_b.settings.default_account_id, Some(acct_c.clone()));
+    assert_eq!(
+        snap_after_b.settings.default_account_id,
+        Some(acct_c.clone())
+    );
     let remaining_b_idents: i64 = store
         .read_pool()
         .read("check_cascade_b", {
@@ -779,12 +806,18 @@ async fn delete_account_cascades_identities_and_reassigns_default_to_oldest_or_n
 
     // Deleting default account C when 2+ accounts remain (A oldest=1000, D newest=4000)
     // cascades C's identities and promotes oldest remaining account A.
-    store.delete_account(&acct_c).await.expect("delete default C");
+    store
+        .delete_account(&acct_c)
+        .await
+        .expect("delete default C");
     let snap_after_c = store.load_snapshot().await.expect("snap after C");
     assert_eq!(snap_after_c.accounts.len(), 2);
     assert_eq!(snap_after_c.accounts[0].account_id, acct_a);
     assert_eq!(snap_after_c.accounts[1].account_id, acct_d);
-    assert_eq!(snap_after_c.settings.default_account_id, Some(acct_a.clone()));
+    assert_eq!(
+        snap_after_c.settings.default_account_id,
+        Some(acct_a.clone())
+    );
     let remaining_c_idents: i64 = store
         .read_pool()
         .read("check_cascade_c", {
@@ -802,12 +835,18 @@ async fn delete_account_cascades_identities_and_reassigns_default_to_oldest_or_n
     assert_eq!(remaining_c_idents, 0);
 
     // Deleting default account A promotes sole remaining account D.
-    store.delete_account(&acct_a).await.expect("delete default A");
+    store
+        .delete_account(&acct_a)
+        .await
+        .expect("delete default A");
     let snap_after_a = store.load_snapshot().await.expect("snap after A");
     assert_eq!(snap_after_a.accounts.len(), 1);
     assert_eq!(snap_after_a.accounts[0].account_id, acct_d);
     assert_eq!(snap_after_a.accounts[0].sender_identities.len(), 1);
-    assert_eq!(snap_after_a.settings.default_account_id, Some(acct_d.clone()));
+    assert_eq!(
+        snap_after_a.settings.default_account_id,
+        Some(acct_d.clone())
+    );
 
     // Removing last remaining account D sets default_account_id = NULL.
     store.delete_account(&acct_d).await.expect("delete last D");
@@ -861,7 +900,10 @@ async fn tied_created_at_ms_orders_snapshot_and_promotes_default_by_account_id_a
         .await
         .expect("seed tied accounts");
 
-    let before = store.load_snapshot().await.expect("load snapshot before delete");
+    let before = store
+        .load_snapshot()
+        .await
+        .expect("load snapshot before delete");
     assert_eq!(before.accounts.len(), 3);
     assert_eq!(before.accounts[0].account_id, acct_default);
     assert_eq!(before.accounts[1].account_id, acct_smaller);
@@ -872,7 +914,10 @@ async fn tied_created_at_ms_orders_snapshot_and_promotes_default_by_account_id_a
         .await
         .expect("delete initial default account");
 
-    let after = store.load_snapshot().await.expect("load snapshot after delete");
+    let after = store
+        .load_snapshot()
+        .await
+        .expect("load snapshot after delete");
     assert_eq!(after.accounts.len(), 2);
     assert_eq!(after.accounts[0].account_id, acct_smaller);
     assert_eq!(after.accounts[1].account_id, acct_larger);

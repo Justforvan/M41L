@@ -67,7 +67,12 @@ pub const WARNING_SOFT: Color = color!(0xFFF6E5);
 pub const DANGER: Color = color!(0xBA1A1A);
 pub const DANGER_STRONG: Color = color!(0x93000A);
 pub const DANGER_SOFT: Color = color!(0xFFDAD6);
-pub const SCRIM: Color = Color::from_rgba(0x1A as f32 / 255.0, 0x1C as f32 / 255.0, 0x1E as f32 / 255.0, 0.34);
+pub const SCRIM: Color = Color::from_rgba(
+    0x1A as f32 / 255.0,
+    0x1C as f32 / 255.0,
+    0x1E as f32 / 255.0,
+    0.34,
+);
 
 /// Layer 3 elevation shadow reserved exclusively for floating popovers and confirmation modals.
 pub const LAYER_3_SHADOW: Shadow = Shadow {
@@ -287,8 +292,8 @@ pub fn html_image_max_width(window_width: f32) -> f32 {
     if !window_width.is_finite() {
         return HTML_PAPER_MAX_WIDTH - paper_padding;
     }
-    let outer = HTML_PAPER_MAX_WIDTH
-        .min(window_width - 2.0 * fluid_gutter_x(window_width) - SPACE_3);
+    let outer =
+        HTML_PAPER_MAX_WIDTH.min(window_width - 2.0 * fluid_gutter_x(window_width) - SPACE_3);
     (outer - paper_padding).max(0.0)
 }
 
@@ -416,8 +421,14 @@ mod tests {
     fn html_images_reflow_inside_the_live_paper_width() {
         assert_eq!(html_image_max_width(640.0), 540.0);
         assert_eq!(html_image_max_width(900.0), 800.0);
-        assert_eq!(html_image_max_width(1400.0), HTML_PAPER_MAX_WIDTH - SPACE_12);
-        assert_eq!(html_image_max_width(f32::NAN), HTML_PAPER_MAX_WIDTH - SPACE_12);
+        assert_eq!(
+            html_image_max_width(1400.0),
+            HTML_PAPER_MAX_WIDTH - SPACE_12
+        );
+        assert_eq!(
+            html_image_max_width(f32::NAN),
+            HTML_PAPER_MAX_WIDTH - SPACE_12
+        );
     }
 
     #[test]

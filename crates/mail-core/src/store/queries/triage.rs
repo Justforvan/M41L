@@ -58,15 +58,8 @@ impl SqliteStore {
                             params![now_ms, msg.message_id],
                         )
                         .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
-                        insert_pending_op(
-                            conn,
-                            &acct_id,
-                            msg,
-                            PendingOpType::Archive,
-                            "",
-                            now_ms,
-                        )
-                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        insert_pending_op(conn, &acct_id, msg, PendingOpType::Archive, "", now_ms)
+                            .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
                         affected_messages += 1;
                         enqueued_ops += 1;
                     }
@@ -168,15 +161,8 @@ impl SqliteStore {
                     for msg in &candidates {
                         // Insert durable pending_op first; DELETE FROM messages triggers ON DELETE SET NULL
                         // on pending_ops.message_id while preserving all remote coordinates for replay.
-                        insert_pending_op(
-                            conn,
-                            &acct_id,
-                            msg,
-                            PendingOpType::Expunge,
-                            "",
-                            now_ms,
-                        )
-                        .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        insert_pending_op(conn, &acct_id, msg, PendingOpType::Expunge, "", now_ms)
+                            .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
                         conn.execute(
                             "DELETE FROM messages WHERE message_id = ?1",
                             params![msg.message_id],
@@ -248,25 +234,35 @@ fn load_triage_candidates(
 
     let (sql, folder_param): (String, Option<&'static str>) = match action {
         ThreadTriageAction::ArchiveThreadInboxOnly => (
-            format!("{base_select}standard_folder = 'inbox' ORDER BY received_at_ms ASC, message_id ASC"),
+            format!(
+                "{base_select}standard_folder = 'inbox' ORDER BY received_at_ms ASC, message_id ASC"
+            ),
             None,
         ),
         ThreadTriageAction::MoveToTrash => (
-            format!("{base_select}standard_folder = ?3 ORDER BY received_at_ms ASC, message_id ASC"),
+            format!(
+                "{base_select}standard_folder = ?3 ORDER BY received_at_ms ASC, message_id ASC"
+            ),
             Some(active_folder.as_db_str()),
         ),
         ThreadTriageAction::MarkNotJunk => (
-            format!("{base_select}standard_folder = 'junk' ORDER BY received_at_ms ASC, message_id ASC"),
+            format!(
+                "{base_select}standard_folder = 'junk' ORDER BY received_at_ms ASC, message_id ASC"
+            ),
             None,
         ),
         ThreadTriageAction::ExpungeFromTrash => (
-            format!("{base_select}standard_folder = 'trash' ORDER BY received_at_ms ASC, message_id ASC"),
+            format!(
+                "{base_select}standard_folder = 'trash' ORDER BY received_at_ms ASC, message_id ASC"
+            ),
             None,
         ),
         ThreadTriageAction::SetRead(_) | ThreadTriageAction::SetStarred(_) => {
             if active_folder.is_disposal() {
                 (
-                    format!("{base_select}standard_folder = ?3 ORDER BY received_at_ms ASC, message_id ASC"),
+                    format!(
+                        "{base_select}standard_folder = ?3 ORDER BY received_at_ms ASC, message_id ASC"
+                    ),
                     Some(active_folder.as_db_str()),
                 )
             } else {
@@ -296,7 +292,10 @@ fn load_triage_candidates(
 
     match folder_param {
         Some(folder_db) => stmt
-            .query_map(params![account_id.as_str(), thread_id.as_str(), folder_db], map_row)?
+            .query_map(
+                params![account_id.as_str(), thread_id.as_str(), folder_db],
+                map_row,
+            )?
             .collect(),
         None => stmt
             .query_map(params![account_id.as_str(), thread_id.as_str()], map_row)?

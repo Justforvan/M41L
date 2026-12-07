@@ -16,7 +16,10 @@ impl AppState {
 
     /// Resolves the owning Account and visible folder for a forwarded `thread_id` on the
     /// read-only pool.
-    pub(in crate::app) fn resolve_deep_link_thread(&mut self, thread_id: ThreadId) -> Task<Message> {
+    pub(in crate::app) fn resolve_deep_link_thread(
+        &mut self,
+        thread_id: ThreadId,
+    ) -> Task<Message> {
         if self.shutting_down {
             return Task::none();
         }

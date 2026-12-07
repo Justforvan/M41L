@@ -6,8 +6,7 @@ use rusqlite::OptionalExtension;
 use super::{load_account_summary_inner, sender_identity_exists};
 use crate::domain::{
     AccountId, AccountPreferenceUpdate, AccountSummary, AppSettings, FolderMappingSource,
-    SenderIdentityId, StandardFolder, canonical_remote_folder_name,
-    validate_sender_identity_input,
+    SenderIdentityId, StandardFolder, canonical_remote_folder_name, validate_sender_identity_input,
 };
 use crate::error::CoreError;
 use crate::store::SqliteStore;

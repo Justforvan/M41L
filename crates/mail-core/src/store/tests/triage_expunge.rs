@@ -19,7 +19,8 @@ use crate::store::SqliteStore;
 use crate::sync::ingest::{BodyState, ParsedMessage};
 
 #[tokio::test]
-async fn expunge_from_trash_keeps_durable_pending_ops_protects_sync_and_cascades_on_account_delete() {
+async fn expunge_from_trash_keeps_durable_pending_ops_protects_sync_and_cascades_on_account_delete()
+{
     let (root, paths) = temp_paths("triage-expunge-durability");
     let store = SqliteStore::open(paths.clone()).await.expect("open store");
     let acct_id = AccountId::new_v7();
@@ -184,7 +185,10 @@ async fn expunge_from_trash_keeps_durable_pending_ops_protects_sync_and_cascades
             .purge_message_blobs(&acct_id, msg_id)
             .expect("purge expunged blobs");
     }
-    assert!(!trash_blob.exists(), "expunged message blob must be deleted");
+    assert!(
+        !trash_blob.exists(),
+        "expunged message blob must be deleted"
+    );
     assert!(inbox_blob.exists(), "surviving message blob must remain");
 
     // 3. ExpungeFromTrash on trash-only thread prunes the empty thread row too.
@@ -218,16 +222,25 @@ async fn expunge_from_trash_keeps_durable_pending_ops_protects_sync_and_cascades
     let ops = list_pending_ops(&store).await;
     assert_eq!(ops.len(), 3);
     assert_eq!(ops[1].op_type, "expunge");
-    assert_eq!(ops[1].message_id, None, "ON DELETE SET NULL must preserve expunge row");
+    assert_eq!(
+        ops[1].message_id, None,
+        "ON DELETE SET NULL must preserve expunge row"
+    );
     assert_eq!(ops[1].source_remote_folder.as_deref(), Some("Trash"));
     assert_eq!(ops[1].expected_uidvalidity, Some(60));
     assert_eq!(ops[1].source_uid, Some(601));
-    assert_eq!(ops[1].rfc_message_id.as_deref(), Some("<del-601@example.test>"));
+    assert_eq!(
+        ops[1].rfc_message_id.as_deref(),
+        Some("<del-601@example.test>")
+    );
     assert_eq!(ops[2].op_type, "expunge");
     assert_eq!(ops[2].source_uid, Some(602));
 
     // 4. Account deletion cascades and cleans all pending_ops rows.
-    store.delete_account(&acct_id).await.expect("delete account");
+    store
+        .delete_account(&acct_id)
+        .await
+        .expect("delete account");
     let ops_after_delete = list_pending_ops(&store).await;
     assert!(
         ops_after_delete.is_empty(),
@@ -240,14 +253,20 @@ async fn expunge_from_trash_keeps_durable_pending_ops_protects_sync_and_cascades
 
 struct DummyOkImap;
 impl ImapBackend for DummyOkImap {
-    fn verify_connection<'a>(&'a self, _params: &'a ConnectionParams) -> BoxFuture<'a, Result<(), CoreError>> {
+    fn verify_connection<'a>(
+        &'a self,
+        _params: &'a ConnectionParams,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async { Ok(()) })
     }
 }
 
 struct DummyOkSmtp;
 impl SmtpBackend for DummyOkSmtp {
-    fn verify_connection<'a>(&'a self, _params: &'a ConnectionParams) -> BoxFuture<'a, Result<(), CoreError>> {
+    fn verify_connection<'a>(
+        &'a self,
+        _params: &'a ConnectionParams,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -330,7 +349,10 @@ async fn core_handle_triage_thread_emits_mailbox_updated_and_purges_expunged_blo
             enqueued_ops: 1,
         }
     );
-    assert!(!blob_path.exists(), "CoreHandle must purge expunged blobs after commit");
+    assert!(
+        !blob_path.exists(),
+        "CoreHandle must purge expunged blobs after commit"
+    );
 
     let sig = refresh_rx.try_recv().expect("MailboxUpdated signal");
     assert_eq!(sig, RefreshSignal::MailboxUpdated(acct.account_id.clone()));

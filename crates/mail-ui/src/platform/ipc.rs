@@ -90,7 +90,9 @@ pub enum PipeError {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireFrame {
     Focus,
-    OpenThread { thread_id: String },
+    OpenThread {
+        thread_id: String,
+    },
     #[serde(other)]
     Unknown,
 }

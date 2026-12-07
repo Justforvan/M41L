@@ -154,7 +154,10 @@ fn thread_row_hover_keyboard_focus_parity_and_folder_triage_controls() {
     drop(state.view());
 
     let _ = state.update(Message::MailboxActivateFocusedTriage);
-    assert!(!state.mailbox.page.rows[0].is_unread, "optimistic SetRead(true)");
+    assert!(
+        !state.mailbox.page.rows[0].is_unread,
+        "optimistic SetRead(true)"
+    );
 
     // FloatingMenu open blocks row hover and triage clicks.
     let _ = state.update(Message::ToggleFolderDropdown);
@@ -408,21 +411,22 @@ async fn rapid_sequential_triage_defers_reload_until_all_in_flight_finish_and_gu
     let tid_u1 = ThreadId::new_v7();
     let tid_u2 = ThreadId::new_v7();
     let tid_s1 = ThreadId::new_v7();
-    let make_row = |tid: &ThreadId, subject: &str, is_unread: bool, is_starred: bool| ThreadListRow {
-        thread_id: tid.clone(),
-        account_id: acct_id.clone(),
-        account_display_name: String::from("Work"),
-        sender_name: String::from("Alice"),
-        sender_address: String::from("alice@example.test"),
-        subject: String::from(subject),
-        snippet: String::from("Snippet"),
-        latest_message_at: String::from("2026-12-01T10:00:00Z"),
-        latest_message_at_ms: 2000,
-        is_unread,
-        is_starred,
-        has_attachments: false,
-        message_count: 1,
-    };
+    let make_row =
+        |tid: &ThreadId, subject: &str, is_unread: bool, is_starred: bool| ThreadListRow {
+            thread_id: tid.clone(),
+            account_id: acct_id.clone(),
+            account_display_name: String::from("Work"),
+            sender_name: String::from("Alice"),
+            sender_address: String::from("alice@example.test"),
+            subject: String::from(subject),
+            snippet: String::from("Snippet"),
+            latest_message_at: String::from("2026-12-01T10:00:00Z"),
+            latest_message_at_ms: 2000,
+            is_unread,
+            is_starred,
+            has_attachments: false,
+            message_count: 1,
+        };
     state.mailbox.unread_only = true;
     state.mailbox.page = ThreadListPage {
         total_count: 2,

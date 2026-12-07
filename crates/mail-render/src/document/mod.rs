@@ -110,10 +110,7 @@ pub struct EmailDocumentSession {
 impl EmailDocumentSession {
     /// Parses `prepared.sanitized_html` with `html5ever 0.39.0` under the DoS caps
     /// (`depth <= 128`, `nodes <= 50,000`) and constructs a Tier 1 [`SemanticDocument`].
-    pub fn from_prepared(
-        prepared: PreparedEmail,
-        theme: RenderTheme,
-    ) -> Result<Self, RenderError> {
+    pub fn from_prepared(prepared: PreparedEmail, theme: RenderTheme) -> Result<Self, RenderError> {
         let document = parse_semantic_document_with_remote_urls(
             &prepared.sanitized_html,
             &prepared.remote_image_urls,

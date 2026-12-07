@@ -51,11 +51,51 @@ async fn load_thread_detail_chronological_inline_sent_and_disposal_exclusion() {
                 )?;
 
                 let rows = [
-                    (ids.0.as_str(), "inbox", "Alice", "alice@example.test", 1000_i64, 0_i64, "First inbox"),
-                    (ids.1.as_str(), "sent", "Me", "me@example.test", 2000_i64, 0_i64, "Inline sent reply"),
-                    (ids.2.as_str(), "trash", "Bob", "bob@example.test", 3000_i64, 0_i64, "Trashed msg"),
-                    (ids.3.as_str(), "junk", "Spam", "spam@example.test", 4000_i64, 1_i64, "Junk msg"),
-                    (ids.4.as_str(), "inbox", "Alice", "alice@example.test", 5000_i64, 1_i64, "Latest inbox"),
+                    (
+                        ids.0.as_str(),
+                        "inbox",
+                        "Alice",
+                        "alice@example.test",
+                        1000_i64,
+                        0_i64,
+                        "First inbox",
+                    ),
+                    (
+                        ids.1.as_str(),
+                        "sent",
+                        "Me",
+                        "me@example.test",
+                        2000_i64,
+                        0_i64,
+                        "Inline sent reply",
+                    ),
+                    (
+                        ids.2.as_str(),
+                        "trash",
+                        "Bob",
+                        "bob@example.test",
+                        3000_i64,
+                        0_i64,
+                        "Trashed msg",
+                    ),
+                    (
+                        ids.3.as_str(),
+                        "junk",
+                        "Spam",
+                        "spam@example.test",
+                        4000_i64,
+                        1_i64,
+                        "Junk msg",
+                    ),
+                    (
+                        ids.4.as_str(),
+                        "inbox",
+                        "Alice",
+                        "alice@example.test",
+                        5000_i64,
+                        1_i64,
+                        "Latest inbox",
+                    ),
                 ];
                 for (mid, folder, from_name, from_addr, ts, unread, body) in rows {
                     conn.execute(
@@ -68,7 +108,17 @@ async fn load_thread_detail_chronological_inline_sent_and_disposal_exclusion() {
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[\"me@example.test\"]', '[]',
                                    'Quarterly plan', ?7, '2026-12-01T10:00:00Z', ?8,
                                    128, ?9, 0, 0, 'Cached', ?8, ?8)",
-                        params![mid, acct.as_str(), tid_c.as_str(), folder, from_name, from_addr, body, ts, unread],
+                        params![
+                            mid,
+                            acct.as_str(),
+                            tid_c.as_str(),
+                            folder,
+                            from_name,
+                            from_addr,
+                            body,
+                            ts,
+                            unread
+                        ],
                     )?;
                     conn.execute(
                         "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms)
@@ -100,8 +150,14 @@ async fn load_thread_detail_chronological_inline_sent_and_disposal_exclusion() {
         .collect();
     assert_eq!(inbox_ids, vec![m_inbox_1, m_sent_2, m_inbox_5]);
     assert!(inbox_detail.is_unread);
-    assert_eq!(inbox_detail.messages[1].standard_folder, StandardFolder::Sent);
-    assert_eq!(inbox_detail.messages[1].to_addresses, vec!["me@example.test"]);
+    assert_eq!(
+        inbox_detail.messages[1].standard_folder,
+        StandardFolder::Sent
+    );
+    assert_eq!(
+        inbox_detail.messages[1].to_addresses,
+        vec!["me@example.test"]
+    );
 
     // Disposal view (Trash): only Trash message.
     let tid_trash = tid.clone();
@@ -114,7 +170,11 @@ async fn load_thread_detail_chronological_inline_sent_and_disposal_exclusion() {
         .expect("read")
         .expect("thread exists");
     assert_eq!(
-        trash_detail.messages.iter().map(|m| m.message_id.clone()).collect::<Vec<_>>(),
+        trash_detail
+            .messages
+            .iter()
+            .map(|m| m.message_id.clone())
+            .collect::<Vec<_>>(),
         vec![m_trash_3]
     );
     assert!(!trash_detail.is_unread);
@@ -130,7 +190,11 @@ async fn load_thread_detail_chronological_inline_sent_and_disposal_exclusion() {
         .expect("read")
         .expect("thread exists");
     assert_eq!(
-        junk_detail.messages.iter().map(|m| m.message_id.clone()).collect::<Vec<_>>(),
+        junk_detail
+            .messages
+            .iter()
+            .map(|m| m.message_id.clone())
+            .collect::<Vec<_>>(),
         vec![m_junk_4]
     );
 
@@ -354,7 +418,10 @@ async fn persist_fetched_body_atomically_upgrades_headers_only_and_indexes_fts_c
         .persist_fetched_body(&acct_id, &mid, non_cached)
         .await
         .expect_err("non-Cached body must be rejected");
-    assert_eq!(reject_err, CoreError::Validation("Message body unavailable"));
+    assert_eq!(
+        reject_err,
+        CoreError::Validation("Message body unavailable")
+    );
 
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(root);
@@ -433,7 +500,8 @@ async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_sv
     let mid = MessageId::new_v7();
 
     let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
-    let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec();
+    let svg_bytes =
+        b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec();
     let png_blob_uuid = uuid::Uuid::now_v7().to_string();
     let svg_blob_uuid = uuid::Uuid::now_v7().to_string();
 
@@ -444,14 +512,14 @@ async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_sv
         .write_blob_atomic(&acct_id, &mid, &svg_blob_uuid, &svg_bytes)
         .expect("write svg blob");
 
-    let inline_png_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000001")
-        .expect("uuid");
-    let inline_svg_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000002")
-        .expect("uuid");
-    let non_inline_pdf_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000003")
-        .expect("uuid");
-    let remote_inline_att_id = crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000004")
-        .expect("uuid");
+    let inline_png_att_id =
+        crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000001").expect("uuid");
+    let inline_svg_att_id =
+        crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000002").expect("uuid");
+    let non_inline_pdf_att_id =
+        crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000003").expect("uuid");
+    let remote_inline_att_id =
+        crate::domain::AttachmentId::parse("01930000-0000-7000-8000-000000000004").expect("uuid");
 
     {
         let acct = acct_id.clone();
@@ -577,7 +645,10 @@ async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_sv
         .expect("query thread detail")
         .expect("thread exists");
     assert_eq!(detail.messages[0].attachments.len(), 1);
-    assert_eq!(detail.messages[0].attachments[0].attachment_id, non_inline_pdf_att_id);
+    assert_eq!(
+        detail.messages[0].attachments[0].attachment_id,
+        non_inline_pdf_att_id
+    );
     assert_eq!(detail.messages[0].attachments[0].filename, "doc.pdf");
 
     // `load_attachment_fetch_target_sync` excludes inline CID rows and returns non-inline rows.
@@ -618,7 +689,8 @@ async fn load_inline_cid_attachments_and_verified_blob_read_filters_raster_vs_sv
 }
 
 #[tokio::test]
-async fn core_handle_load_inline_cid_blobs_filters_raster_handles_partial_failure_and_rejects_after_shutdown() {
+async fn core_handle_load_inline_cid_blobs_filters_raster_handles_partial_failure_and_rejects_after_shutdown()
+ {
     use std::sync::Arc;
 
     use crate::credentials::InMemoryCredentialStore;

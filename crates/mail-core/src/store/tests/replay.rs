@@ -59,13 +59,25 @@ fn insert_op(
         "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
             expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'true', 1000)",
-        params![acct.as_str(), msg.id.as_str(), coords.0, coords.1, coords.2, msg.rfc, op_type],
+        params![
+            acct.as_str(),
+            msg.id.as_str(),
+            coords.0,
+            coords.1,
+            coords.2,
+            msg.rfc,
+            op_type
+        ],
     )
     .unwrap();
     conn.last_insert_rowid()
 }
 
-fn coords(conn: &SyncConnection, sql: &str, key: &str) -> (Option<String>, Option<u32>, Option<u32>) {
+fn coords(
+    conn: &SyncConnection,
+    sql: &str,
+    key: &str,
+) -> (Option<String>, Option<u32>, Option<u32>) {
     conn.query_row(sql, params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
 }
@@ -96,7 +108,9 @@ fn exists(conn: &SyncConnection, table: &str, column: &str, key: &str) -> bool {
         > 0
 }
 
-async fn open_with_account(label: &str) -> (std::path::PathBuf, SqliteStore, AccountId, SyncConnection) {
+async fn open_with_account(
+    label: &str,
+) -> (std::path::PathBuf, SqliteStore, AccountId, SyncConnection) {
     let (root, paths) = temp_paths(label);
     let store = SqliteStore::open(paths.clone()).await.expect("open store");
     let acct = AccountId::new_v7();
@@ -110,9 +124,30 @@ async fn open_with_account(label: &str) -> (std::path::PathBuf, SqliteStore, Acc
 async fn confirm_move_rewrites_chained_ops_and_handles_unresolved_destinations() {
     let (root, store, acct, conn) = open_with_account("replay-confirm").await;
     let thread = ThreadId::new_v7();
-    let m1 = Seed { id: MessageId::new_v7(), folder: "archive", remote: "INBOX", uidvalidity: 1, uid: 10, rfc: Some("r1@x") };
-    let m2 = Seed { id: MessageId::new_v7(), folder: "archive", remote: "INBOX", uidvalidity: 1, uid: 11, rfc: None };
-    let m3 = Seed { id: MessageId::new_v7(), folder: "archive", remote: "INBOX", uidvalidity: 1, uid: 12, rfc: Some("r3@x") };
+    let m1 = Seed {
+        id: MessageId::new_v7(),
+        folder: "archive",
+        remote: "INBOX",
+        uidvalidity: 1,
+        uid: 10,
+        rfc: Some("r1@x"),
+    };
+    let m2 = Seed {
+        id: MessageId::new_v7(),
+        folder: "archive",
+        remote: "INBOX",
+        uidvalidity: 1,
+        uid: 11,
+        rfc: None,
+    };
+    let m3 = Seed {
+        id: MessageId::new_v7(),
+        folder: "archive",
+        remote: "INBOX",
+        uidvalidity: 1,
+        uid: 12,
+        rfc: Some("r3@x"),
+    };
     seed(&conn, &acct, &thread, &[&m1, &m2, &m3]);
     let inbox = |uid| (Some("INBOX"), Some(1), Some(uid));
     let a = insert_op(&conn, &acct, &m1, "archive", inbox(10));
@@ -131,18 +166,35 @@ async fn confirm_move_rewrites_chained_ops_and_handles_unresolved_destinations()
         dest_uidvalidity: 5,
         dest_uid: uid,
     };
-    assert_eq!(store.confirm_move(&acct, a, dest(Some(77))).await.unwrap(), None);
+    assert_eq!(
+        store.confirm_move(&acct, a, dest(Some(77))).await.unwrap(),
+        None
+    );
     let archive77 = (Some(String::from("Archive")), Some(5), Some(77));
     assert_eq!(msg_coords(&conn, &m1.id), archive77);
-    assert_eq!(op_coords(&conn, b), archive77, "later op inherits the destination UID");
+    assert_eq!(
+        op_coords(&conn, b),
+        archive77,
+        "later op inherits the destination UID"
+    );
 
     let pruned = store.confirm_move(&acct, c, dest(None)).await.unwrap();
-    assert_eq!(pruned, Some(m2.id.clone()), "unresolved row without rfc_message_id is deleted");
+    assert_eq!(
+        pruned,
+        Some(m2.id.clone()),
+        "unresolved row without rfc_message_id is deleted"
+    );
     assert!(!exists(&conn, "messages", "message_id", m2.id.as_str()));
     assert!(!exists(&conn, "pending_ops", "message_id", m2.id.as_str()));
 
-    assert_eq!(store.confirm_move(&acct, e, dest(None)).await.unwrap(), None);
-    assert_eq!(msg_coords(&conn, &m3.id), (Some(String::from("Archive")), Some(5), None));
+    assert_eq!(
+        store.confirm_move(&acct, e, dest(None)).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        msg_coords(&conn, &m3.id),
+        (Some(String::from("Archive")), Some(5), None)
+    );
 
     assert_eq!(store.count_pending_ops(&acct).await.unwrap(), 1);
     store.complete_pending_op(&acct, b).await.unwrap();
@@ -165,42 +217,162 @@ async fn cancel_revert_stale_epoch_detach_and_prune_are_scoped() {
         .unwrap();
     }
     let thread = ThreadId::new_v7();
-    let moved = Seed { id: MessageId::new_v7(), folder: "archive", remote: "INBOX", uidvalidity: 1, uid: 10, rfc: Some("m@x") };
-    let stale = Seed { id: MessageId::new_v7(), folder: "inbox", remote: "INBOX", uidvalidity: 1, uid: 11, rfc: Some("s@x") };
-    let fresh = Seed { id: MessageId::new_v7(), folder: "inbox", remote: "INBOX", uidvalidity: 2, uid: 4, rfc: Some("f@x") };
-    let other = Seed { id: MessageId::new_v7(), folder: "archive", remote: "Archive", uidvalidity: 5, uid: 3, rfc: Some("o@x") };
+    let moved = Seed {
+        id: MessageId::new_v7(),
+        folder: "archive",
+        remote: "INBOX",
+        uidvalidity: 1,
+        uid: 10,
+        rfc: Some("m@x"),
+    };
+    let stale = Seed {
+        id: MessageId::new_v7(),
+        folder: "inbox",
+        remote: "INBOX",
+        uidvalidity: 1,
+        uid: 11,
+        rfc: Some("s@x"),
+    };
+    let fresh = Seed {
+        id: MessageId::new_v7(),
+        folder: "inbox",
+        remote: "INBOX",
+        uidvalidity: 2,
+        uid: 4,
+        rfc: Some("f@x"),
+    };
+    let other = Seed {
+        id: MessageId::new_v7(),
+        folder: "archive",
+        remote: "Archive",
+        uidvalidity: 5,
+        uid: 3,
+        rfc: Some("o@x"),
+    };
     seed(&conn, &acct, &thread, &[&moved, &stale, &fresh, &other]);
-    let mv = insert_op(&conn, &acct, &moved, "archive", (Some("INBOX"), Some(1), Some(10)));
-    insert_op(&conn, &acct, &stale, "set_read", (Some("INBOX"), Some(1), Some(11)));
-    let fresh_op = insert_op(&conn, &acct, &fresh, "set_read", (Some("INBOX"), Some(2), Some(4)));
-    let other_op = insert_op(&conn, &acct, &other, "set_starred", (Some("Archive"), Some(5), Some(3)));
+    let mv = insert_op(
+        &conn,
+        &acct,
+        &moved,
+        "archive",
+        (Some("INBOX"), Some(1), Some(10)),
+    );
+    insert_op(
+        &conn,
+        &acct,
+        &stale,
+        "set_read",
+        (Some("INBOX"), Some(1), Some(11)),
+    );
+    let fresh_op = insert_op(
+        &conn,
+        &acct,
+        &fresh,
+        "set_read",
+        (Some("INBOX"), Some(2), Some(4)),
+    );
+    let other_op = insert_op(
+        &conn,
+        &acct,
+        &other,
+        "set_starred",
+        (Some("Archive"), Some(5), Some(3)),
+    );
 
-    assert!(store.cancel_pending_op_reverting_folder(&acct, mv).await.unwrap());
+    assert!(
+        store
+            .cancel_pending_op_reverting_folder(&acct, mv)
+            .await
+            .unwrap()
+    );
     let folder: String = conn
-        .query_row("SELECT standard_folder FROM messages WHERE message_id = ?1", params![moved.id.as_str()], |r| r.get(0))
+        .query_row(
+            "SELECT standard_folder FROM messages WHERE message_id = ?1",
+            params![moved.id.as_str()],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(folder, "inbox", "cancelled move reverts to the folder mapped to its source");
+    assert_eq!(
+        folder, "inbox",
+        "cancelled move reverts to the folder mapped to its source"
+    );
 
     // Cancelling an earlier move must NOT revert standard_folder when a later move is still queued.
     let chained_thread = ThreadId::new_v7();
-    let chained = Seed { id: MessageId::new_v7(), folder: "trash", remote: "INBOX", uidvalidity: 1, uid: 12, rfc: Some("ch@x") };
+    let chained = Seed {
+        id: MessageId::new_v7(),
+        folder: "trash",
+        remote: "INBOX",
+        uidvalidity: 1,
+        uid: 12,
+        rfc: Some("ch@x"),
+    };
     seed(&conn, &acct, &chained_thread, &[&chained]);
-    let mv1 = insert_op(&conn, &acct, &chained, "archive", (Some("INBOX"), Some(1), Some(12)));
-    let mv2 = insert_op(&conn, &acct, &chained, "move_to_trash", (Some("INBOX"), Some(1), Some(12)));
-    assert!(!store.cancel_pending_op_reverting_folder(&acct, mv1).await.unwrap());
+    let mv1 = insert_op(
+        &conn,
+        &acct,
+        &chained,
+        "archive",
+        (Some("INBOX"), Some(1), Some(12)),
+    );
+    let mv2 = insert_op(
+        &conn,
+        &acct,
+        &chained,
+        "move_to_trash",
+        (Some("INBOX"), Some(1), Some(12)),
+    );
+    assert!(
+        !store
+            .cancel_pending_op_reverting_folder(&acct, mv1)
+            .await
+            .unwrap()
+    );
     let chained_folder: String = conn
-        .query_row("SELECT standard_folder FROM messages WHERE message_id = ?1", params![chained.id.as_str()], |r| r.get(0))
+        .query_row(
+            "SELECT standard_folder FROM messages WHERE message_id = ?1",
+            params![chained.id.as_str()],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(chained_folder, "trash", "later queued move keeps optimistic destination folder");
+    assert_eq!(
+        chained_folder, "trash",
+        "later queued move keeps optimistic destination folder"
+    );
     store.complete_pending_op(&acct, mv2).await.unwrap();
 
-    assert_eq!(store.cancel_stale_epoch_ops(&acct, "INBOX", 2).await.unwrap(), 1);
-    assert_eq!(msg_coords(&conn, &stale.id), (Some(String::from("INBOX")), None, None), "stale row detached, kept");
-    assert_eq!(msg_coords(&conn, &fresh.id).2, Some(4), "current-epoch row untouched");
-    assert_eq!(op_coords(&conn, fresh_op).1, Some(2), "current-epoch op kept");
-    assert_eq!(op_coords(&conn, other_op).0.as_deref(), Some("Archive"), "other folder kept");
+    assert_eq!(
+        store
+            .cancel_stale_epoch_ops(&acct, "INBOX", 2)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        msg_coords(&conn, &stale.id),
+        (Some(String::from("INBOX")), None, None),
+        "stale row detached, kept"
+    );
+    assert_eq!(
+        msg_coords(&conn, &fresh.id).2,
+        Some(4),
+        "current-epoch row untouched"
+    );
+    assert_eq!(
+        op_coords(&conn, fresh_op).1,
+        Some(2),
+        "current-epoch op kept"
+    );
+    assert_eq!(
+        op_coords(&conn, other_op).0.as_deref(),
+        Some("Archive"),
+        "other folder kept"
+    );
 
-    assert_eq!(store.prune_message_for_op(&acct, other_op).await.unwrap(), Some(other.id.clone()));
+    assert_eq!(
+        store.prune_message_for_op(&acct, other_op).await.unwrap(),
+        Some(other.id.clone())
+    );
     assert!(!exists(&conn, "messages", "message_id", other.id.as_str()));
     assert_eq!(store.count_pending_ops(&acct).await.unwrap(), 1);
 
@@ -209,9 +381,17 @@ async fn cancel_revert_stale_epoch_detach_and_prune_are_scoped() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-fn parsed(remote_uv: u32, uid: u32, rfc: Option<&str>, unread: bool, starred: bool) -> crate::sync::ingest::ParsedMessage {
+fn parsed(
+    remote_uv: u32,
+    uid: u32,
+    rfc: Option<&str>,
+    unread: bool,
+    starred: bool,
+) -> crate::sync::ingest::ParsedMessage {
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    let mid = rfc.map(|r| format!("Message-ID: <{r}>\r\n")).unwrap_or_default();
+    let mid = rfc
+        .map(|r| format!("Message-ID: <{r}>\r\n"))
+        .unwrap_or_default();
     let raw = format!("From: a@example.com\r\nSubject: Rebind\r\n{mid}\r\nBody\r\n");
     parse_imap_message(
         &RawImapMessage {
@@ -247,8 +427,12 @@ async fn uidvalidity_reset_detaches_then_ingest_rebinds_with_pending_guard_and_p
         .await
         .unwrap();
     let id_of = |rfc: &str| -> String {
-        conn.query_row("SELECT message_id FROM messages WHERE rfc_message_id = ?1", params![rfc], |r| r.get(0))
-            .unwrap()
+        conn.query_row(
+            "SELECT message_id FROM messages WHERE rfc_message_id = ?1",
+            params![rfc],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
     let (r1, r2, r3) = (id_of("r1@x"), id_of("r2@x"), id_of("r3@x"));
 
@@ -265,20 +449,35 @@ async fn uidvalidity_reset_detaches_then_ingest_rebinds_with_pending_guard_and_p
         params![acct.as_str(), r2],
     )
     .unwrap();
-    conn.execute("UPDATE messages SET uid = NULL, uidvalidity = NULL WHERE message_id = ?1", params![r2])
-        .unwrap();
+    conn.execute(
+        "UPDATE messages SET uid = NULL, uidvalidity = NULL WHERE message_id = ?1",
+        params![r2],
+    )
+    .unwrap();
 
-    let deleted = store.clear_folder_messages_for_uidvalidity_reset(&acct, "INBOX").await.unwrap();
-    assert_eq!(deleted.len(), 1, "row without rfc_message_id is deleted, not detached");
+    let deleted = store
+        .clear_folder_messages_for_uidvalidity_reset(&acct, "INBOX")
+        .await
+        .unwrap();
+    assert_eq!(
+        deleted.len(),
+        1,
+        "row without rfc_message_id is deleted, not detached"
+    );
     let detached: i64 = conn
-        .query_row("SELECT COUNT(*) FROM messages WHERE uid IS NULL", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM messages WHERE uid IS NULL", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(detached, 3);
 
     let outcome = store
         .ingest_parsed_messages(
             &acct,
-            vec![parsed(2, 1, Some("r1@x"), false, false), parsed(2, 2, Some("r2@x"), true, false)],
+            vec![
+                parsed(2, 1, Some("r1@x"), false, false),
+                parsed(2, 2, Some("r2@x"), true, false),
+            ],
         )
         .await
         .unwrap();
@@ -295,7 +494,11 @@ async fn uidvalidity_reset_detaches_then_ingest_rebinds_with_pending_guard_and_p
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap();
-    assert_eq!(r1_row, (2, 1, 0, String::from("inbox")), "non-pending rebind refreshes flags");
+    assert_eq!(
+        r1_row,
+        (2, 1, 0, String::from("inbox")),
+        "non-pending rebind refreshes flags"
+    );
 
     let r2_row: (u32, u32, i64, String) = conn
         .query_row(
@@ -304,7 +507,11 @@ async fn uidvalidity_reset_detaches_then_ingest_rebinds_with_pending_guard_and_p
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap();
-    assert_eq!(r2_row, (2, 2, 1, String::from("archive")), "pending guard keeps flags and folder");
+    assert_eq!(
+        r2_row,
+        (2, 2, 1, String::from("archive")),
+        "pending guard keeps flags and folder"
+    );
     let op: (Option<String>, Option<u32>, Option<u32>) = conn
         .query_row(
             "SELECT source_remote_folder, expected_uidvalidity, source_uid FROM pending_ops WHERE message_id = ?1",
@@ -312,11 +519,22 @@ async fn uidvalidity_reset_detaches_then_ingest_rebinds_with_pending_guard_and_p
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(op, (Some(String::from("INBOX")), Some(2), Some(2)), "queued op coordinates rebound");
+    assert_eq!(
+        op,
+        (Some(String::from("INBOX")), Some(2), Some(2)),
+        "queued op coordinates rebound"
+    );
 
-    let purged = store.purge_detached_folder_messages(&acct, "INBOX").await.unwrap();
+    let purged = store
+        .purge_detached_folder_messages(&acct, "INBOX")
+        .await
+        .unwrap();
     assert_eq!(purged.len(), 1);
-    assert_eq!(purged[0].as_str(), r3, "only the unmatched detached row is purged");
+    assert_eq!(
+        purged[0].as_str(),
+        r3,
+        "only the unmatched detached row is purged"
+    );
 
     drop(conn);
     store.shutdown().await.unwrap();
@@ -337,7 +555,10 @@ async fn detached_headers_only_rebind_upgrades_body_and_fts() {
     hdr_only.raw_plain = None;
     hdr_only.snippet = String::new();
     let msg_id = hdr_only.message_id.clone();
-    store.ingest_parsed_messages(&acct, vec![hdr_only]).await.unwrap();
+    store
+        .ingest_parsed_messages(&acct, vec![hdr_only])
+        .await
+        .unwrap();
     conn.execute(
         "UPDATE messages SET uid = NULL, uidvalidity = NULL WHERE message_id = ?1",
         params![msg_id.as_str()],
@@ -349,7 +570,10 @@ async fn detached_headers_only_rebind_upgrades_body_and_fts() {
     cached.body_state = BodyState::Cached;
     cached.raw_plain = Some(String::from("Detached body upgraded cleanly"));
     cached.snippet = String::from("Detached body upgraded cleanly");
-    let outcome = store.ingest_parsed_messages(&acct, vec![cached]).await.unwrap();
+    let outcome = store
+        .ingest_parsed_messages(&acct, vec![cached])
+        .await
+        .unwrap();
     assert_eq!((outcome.inserted, outcome.updated), (0, 1));
     assert!(outcome.orphaned_parsed_ids.is_empty());
 

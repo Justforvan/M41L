@@ -170,22 +170,29 @@ async fn rustls_imap_sync_session_exercises_list_select_search_fetch_idle_and_lo
             .iter()
             .any(|m| m.name == "Sent Items" && m.special_use == Some(SpecialUse::Sent))
     );
-    assert!(mailboxes.iter().any(|m| m.name == "[Gmail]" && !m.selectable));
+    assert!(
+        mailboxes
+            .iter()
+            .any(|m| m.name == "[Gmail]" && !m.selectable)
+    );
 
     let sel = session.select_mailbox("INBOX").await.expect("select INBOX");
     assert_eq!(sel.uidvalidity, 4242);
     assert_eq!(sel.exists, 2);
 
     assert_eq!(
-        session.uid_search_since("01-Jan-2026").await.expect("since"),
+        session
+            .uid_search_since("01-Jan-2026")
+            .await
+            .expect("since"),
         vec![11]
     );
-    assert_eq!(
-        session.uid_search_all().await.expect("all"),
-        vec![10, 11]
-    );
+    assert_eq!(session.uid_search_all().await.expect("all"), vec![10, 11]);
 
-    let headers = session.uid_fetch_headers(&[10]).await.expect("fetch headers");
+    let headers = session
+        .uid_fetch_headers(&[10])
+        .await
+        .expect("fetch headers");
     assert_eq!(headers.len(), 1);
     assert_eq!(headers[0].uid, 10);
     assert!(!headers[0].is_unread);
@@ -262,7 +269,10 @@ async fn rustls_imap_sync_session_idle_cycle_elapsed_and_interrupted_preserve_se
             } else if upper == "CAPABILITY" {
                 let _ = reader
                     .get_mut()
-                    .write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                    .write_all(
+                        format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n")
+                            .as_bytes(),
+                    )
                     .await;
             } else if upper.starts_with("EXAMINE ") {
                 let _ = reader
@@ -405,10 +415,7 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
                     && let Some(close) = trimmed.rfind('}')
                     && let Ok(len) = trimmed[open + 1..close].parse::<usize>()
                 {
-                    let _ = reader
-                        .get_mut()
-                        .write_all(b"+ ready for literal\r\n")
-                        .await;
+                    let _ = reader.get_mut().write_all(b"+ ready for literal\r\n").await;
                     let _ = reader.get_mut().flush().await;
                     let mut literal = vec![0u8; len + 2];
                     match reader.read_exact(&mut literal).await {
@@ -455,26 +462,51 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
     assert_eq!(sel.uidvalidity, 9001);
     assert!(session.uid_exists(10).await.expect("search uid 10"));
     assert!(!session.uid_exists(99).await.expect("search uid 99"));
-    session.uid_store_flag(10, RemoteFlag::Seen, true).await.expect("store seen");
-    session.uid_store_flag(10, RemoteFlag::Flagged, false).await.expect("unstore flagged");
+    session
+        .uid_store_flag(10, RemoteFlag::Seen, true)
+        .await
+        .expect("store seen");
+    session
+        .uid_store_flag(10, RemoteFlag::Flagged, false)
+        .await
+        .expect("unstore flagged");
     session.uid_move(10, "Archive").await.expect("move");
     session.uid_copy(10, "Archive").await.expect("copy");
-    session.uid_store_flag(10, RemoteFlag::Deleted, true).await.expect("store deleted");
+    session
+        .uid_store_flag(10, RemoteFlag::Deleted, true)
+        .await
+        .expect("store deleted");
     session.uid_expunge(10).await.expect("uid expunge");
     assert_eq!(
-        session.uid_search_message_id("id\"q@x").await.expect("search header"),
+        session
+            .uid_search_message_id("id\"q@x")
+            .await
+            .expect("search header"),
         vec![30, 31]
     );
-    assert!(session.uid_search_message_id("gone@x").await.expect("rejected search").is_empty());
     assert!(
-        session.uid_search_message_id("bad\r\nid").await.expect("invalid id").is_empty(),
+        session
+            .uid_search_message_id("gone@x")
+            .await
+            .expect("rejected search")
+            .is_empty()
+    );
+    assert!(
+        session
+            .uid_search_message_id("bad\r\nid")
+            .await
+            .expect("invalid id")
+            .is_empty(),
         "CR/LF ids are never sent"
     );
 
     let rejected = session.uid_store_flag(11, RemoteFlag::Seen, true).await;
     assert!(matches!(
         rejected,
-        Err(CoreError::ConnectionFailed { reason: "imap_command_rejected", .. })
+        Err(CoreError::ConnectionFailed {
+            reason: "imap_command_rejected",
+            ..
+        })
     ));
     let append_ok = session
         .append_message(
@@ -491,17 +523,26 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
         .await;
     assert!(matches!(
         append_rejected,
-        Err(CoreError::ConnectionFailed { reason: "imap_command_rejected", .. })
+        Err(CoreError::ConnectionFailed {
+            reason: "imap_command_rejected",
+            ..
+        })
     ));
     let missing = session.select_mailbox_rw("Missing").await;
     assert!(matches!(
         missing,
-        Err(CoreError::ConnectionFailed { reason: "imap_select_failed", .. })
+        Err(CoreError::ConnectionFailed {
+            reason: "imap_select_failed",
+            ..
+        })
     ));
     let no_uv = session.select_mailbox_rw("NoUv").await;
     assert!(matches!(
         no_uv,
-        Err(CoreError::ConnectionFailed { reason: "imap_missing_uidvalidity", .. })
+        Err(CoreError::ConnectionFailed {
+            reason: "imap_missing_uidvalidity",
+            ..
+        })
     ));
     session.logout().await.expect("logout");
     let _ = srv.await;
@@ -525,8 +566,14 @@ async fn rustls_imap_sync_session_replay_commands_capabilities_and_rejections() 
     for cmd in expected {
         assert!(log.iter().any(|l| l == cmd), "missing {cmd:?} in {log:?}");
     }
-    assert!(!log.iter().any(|l| l.eq_ignore_ascii_case("EXPUNGE")), "never a plain EXPUNGE");
-    assert!(!log.iter().any(|l| l.contains("bad")), "invalid Message-ID never sent");
+    assert!(
+        !log.iter().any(|l| l.eq_ignore_ascii_case("EXPUNGE")),
+        "never a plain EXPUNGE"
+    );
+    assert!(
+        !log.iter().any(|l| l.contains("bad")),
+        "invalid Message-ID never sent"
+    );
     assert!(
         log.iter()
             .any(|l| l.starts_with("APPEND \"Sent\" (\\Seen) {") && l.ends_with('}')),
@@ -577,7 +624,9 @@ async fn rustls_imap_sync_session_maps_transport_drops_distinctly_from_server_re
                 } else if upper.starts_with("LOGIN ") {
                     format!("{tag} OK LOGIN\r\n")
                 } else if upper.starts_with("SELECT ") {
-                    format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                    format!(
+                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                    )
                 } else {
                     format!("{tag} OK\r\n")
                 };
@@ -599,7 +648,10 @@ async fn rustls_imap_sync_session_maps_transport_drops_distinctly_from_server_re
             username: String::from("alice"),
             password: SecretString::new("secret"),
         };
-        backend.open_sync_session(&params).await.expect("open session")
+        backend
+            .open_sync_session(&params)
+            .await
+            .expect("open session")
     }
 
     // 1. Transport drop during SELECT (RW) -> imap_select_transport_failed (not imap_select_failed).
@@ -607,7 +659,10 @@ async fn rustls_imap_sync_session_maps_transport_drops_distinctly_from_server_re
     let mut s1 = open_session(&backend, p1).await;
     assert!(matches!(
         s1.select_mailbox_rw("INBOX").await,
-        Err(CoreError::ConnectionFailed { reason: "imap_select_transport_failed", .. })
+        Err(CoreError::ConnectionFailed {
+            reason: "imap_select_transport_failed",
+            ..
+        })
     ));
     let _ = h1.await;
 
@@ -616,7 +671,10 @@ async fn rustls_imap_sync_session_maps_transport_drops_distinctly_from_server_re
     let mut s2 = open_session(&backend, p2).await;
     assert!(matches!(
         s2.select_mailbox("Archive").await,
-        Err(CoreError::ConnectionFailed { reason: "imap_select_transport_failed", .. })
+        Err(CoreError::ConnectionFailed {
+            reason: "imap_select_transport_failed",
+            ..
+        })
     ));
     let _ = h2.await;
 
@@ -626,7 +684,10 @@ async fn rustls_imap_sync_session_maps_transport_drops_distinctly_from_server_re
     s3.select_mailbox_rw("INBOX").await.expect("select inbox");
     assert!(matches!(
         s3.uid_store_flag(10, RemoteFlag::Seen, true).await,
-        Err(CoreError::ConnectionFailed { reason: "imap_store_failed", .. })
+        Err(CoreError::ConnectionFailed {
+            reason: "imap_store_failed",
+            ..
+        })
     ));
     let _ = h3.await;
 }

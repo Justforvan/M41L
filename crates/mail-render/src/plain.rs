@@ -169,7 +169,10 @@ mod tests {
     fn strips_controls_and_bidi_overrides() {
         let raw = "Order\u{202E}123\u{0007}\nConfirmed\u{200B}!";
         assert_eq!(normalize_preview_snippet(raw, 120), "Order123 Confirmed!");
-        assert_eq!(normalize_preview_snippet("foo\u{0007}bar\u{009F}baz", 120), "foobarbaz");
+        assert_eq!(
+            normalize_preview_snippet("foo\u{0007}bar\u{009F}baz", 120),
+            "foobarbaz"
+        );
     }
 
     #[test]

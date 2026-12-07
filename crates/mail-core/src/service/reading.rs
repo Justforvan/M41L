@@ -347,7 +347,11 @@ impl CoreHandle {
         } else {
             let guard = self.store.lock().await;
             match guard.as_ref() {
-                Some(store) => store.persist_fetched_body(account_id, message_id, parsed).await,
+                Some(store) => {
+                    store
+                        .persist_fetched_body(account_id, message_id, parsed)
+                        .await
+                }
                 None => Err(CoreError::Runtime {
                     op: "fetch_body",
                     reason: "core_shut_down",
@@ -501,10 +505,8 @@ mod tests {
 
     #[tokio::test]
     async fn export_browser_fallback_html_inlines_local_cid_png_and_rejects_fenced_account() {
-        let root = std::env::temp_dir().join(format!(
-            "m41l-export-fallback-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("m41l-export-fallback-{}", uuid::Uuid::new_v4()));
         let paths = AppPaths::from_root(root.join("m41-mail"));
         let core = CoreHandle::boot_with_ports(
             paths.clone(),
@@ -597,10 +599,7 @@ mod tests {
         );
 
         // Fence account and verify export is rejected.
-        core.fenced_accounts
-            .lock()
-            .unwrap()
-            .insert(acct_id.clone());
+        core.fenced_accounts.lock().unwrap().insert(acct_id.clone());
         let fenced_err = core
             .export_browser_fallback_html(&acct_id, &msg_id, String::from("<p>Blocked</p>"))
             .await
@@ -616,10 +615,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_remote_images_delegates_and_rejects_after_shutdown() {
-        let root = std::env::temp_dir().join(format!(
-            "m41l-fetch-remote-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = std::env::temp_dir().join(format!("m41l-fetch-remote-{}", uuid::Uuid::new_v4()));
         let paths = AppPaths::from_root(root.join("m41-mail"));
         let core = CoreHandle::boot_with_ports(
             paths,
@@ -699,10 +695,8 @@ mod tests {
 
     #[tokio::test]
     async fn load_inline_cid_blobs_rejects_pixel_bomb_and_loads_valid_png() {
-        let root = std::env::temp_dir().join(format!(
-            "m41l-cid-pixel-bomb-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("m41l-cid-pixel-bomb-{}", uuid::Uuid::new_v4()));
         let paths = AppPaths::from_root(root.join("m41-mail"));
         let core = CoreHandle::boot_with_ports(
             paths.clone(),

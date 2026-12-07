@@ -241,9 +241,7 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
         .clip(true);
 
     let right_sibling: Element<'a, Message> = if reveal_triage {
-        let mut strip = row![]
-            .spacing(tokens::SPACE_1)
-            .align_y(Alignment::Center);
+        let mut strip = row![].spacing(tokens::SPACE_1).align_y(Alignment::Center);
         for &ctrl in controls {
             let focused = state.focused_control == Some(ctrl);
             strip = strip.push(build_triage_button(
@@ -272,9 +270,7 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
             })
             .into()
     } else {
-        let mut passive = row![]
-            .spacing(tokens::SPACE_2)
-            .align_y(Alignment::Center);
+        let mut passive = row![].spacing(tokens::SPACE_2).align_y(Alignment::Center);
         if item.is_starred {
             passive = passive.push(icons::icon(
                 icons::IconKind::Star,

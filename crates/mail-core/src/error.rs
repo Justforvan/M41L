@@ -173,7 +173,10 @@ mod tests {
         assert!(!mapped.to_string().contains(secret));
         assert!(!format!("{mapped:?}").contains(secret));
 
-        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("C:\\Users\\{secret}"));
+        let io_err = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("C:\\Users\\{secret}"),
+        );
         let mapped_io = CoreError::from_io("open_dir", &io_err);
         assert!(!mapped_io.to_string().contains(secret));
         assert!(!format!("{mapped_io:?}").contains(secret));

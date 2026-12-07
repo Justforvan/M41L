@@ -39,8 +39,7 @@ pub(super) fn sanitize_inline_style(
         }
 
         // Always inspect value tokens for `url(...)` so tracking pixels in CSS are extracted.
-        let has_url_or_dangerous_fn =
-            extract_urls_from_css_fragment(val, extracted_remote_urls);
+        let has_url_or_dangerous_fn = extract_urls_from_css_fragment(val, extracted_remote_urls);
 
         // Explicitly block dangerous properties and values.
         if matches!(prop.as_str(), "behavior" | "-moz-binding" | "position") {
@@ -291,7 +290,12 @@ pub(super) fn sanitize_browser_fallback_stylesheet(raw_css: &str, depth: usize) 
                     }
                     let sanitized_body = if matches!(
                         at_name.as_str(),
-                        "media" | "supports" | "layer" | "container" | "keyframes" | "-webkit-keyframes"
+                        "media"
+                            | "supports"
+                            | "layer"
+                            | "container"
+                            | "keyframes"
+                            | "-webkit-keyframes"
                     ) {
                         sanitize_browser_fallback_stylesheet(body, depth + 1)
                     } else {

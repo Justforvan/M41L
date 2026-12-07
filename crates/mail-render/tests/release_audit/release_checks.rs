@@ -45,7 +45,11 @@ fn third_party_notices_cover_fonts_and_renderers_with_bundled_ofl() {
     }
 
     let ofl = read("LICENSES/OFL-1.1.txt");
-    assert_contains(&ofl, "SIL OPEN FONT LICENSE Version 1.1", "LICENSES/OFL-1.1.txt");
+    assert_contains(
+        &ofl,
+        "SIL OPEN FONT LICENSE Version 1.1",
+        "LICENSES/OFL-1.1.txt",
+    );
     assert_contains(&ofl, "Plus Jakarta Sans", "LICENSES/OFL-1.1.txt");
     assert_contains(&ofl, "Copyright", "LICENSES/OFL-1.1.txt");
     assert_contains(&ofl, "PERMISSION & CONDITIONS", "LICENSES/OFL-1.1.txt");

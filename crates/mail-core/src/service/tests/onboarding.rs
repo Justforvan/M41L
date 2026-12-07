@@ -6,9 +6,7 @@ use rusqlite::Connection as SyncConnection;
 use tokio::sync::Notify;
 
 use super::{CountingCreds, PausingImap, StubImap, StubSmtp, valid_icloud_request};
-use crate::credentials::{
-    CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
-};
+use crate::credentials::{CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString};
 use crate::domain::{AccountId, AddAccountRequest, EnvelopeFromMode, ProviderKind, TlsMode};
 use crate::error::{CoreError, StorageErrorKind};
 use crate::service::{CoreEvent, CoreHandle, RefreshSignal};
@@ -61,7 +59,10 @@ async fn validation_failure_blocks_network_keyring_and_db_writes() {
 
     let mut req = valid_icloud_request();
     req.imap_username = String::from("   ");
-    let err = core.add_account(req).await.expect_err("must fail validation");
+    let err = core
+        .add_account(req)
+        .await
+        .expect_err("must fail validation");
     assert_eq!(err, CoreError::Validation("IMAP username is required"));
     assert!(imap.calls().is_empty());
     assert!(smtp.calls().is_empty());
@@ -92,7 +93,10 @@ async fn imap_or_smtp_auth_failure_leaves_keyring_and_sqlite_untouched() {
     .await
     .expect("boot");
 
-    let res = core.add_account(valid_icloud_request()).await.expect_err("imap fail");
+    let res = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect_err("imap fail");
     assert_eq!(res, imap_err);
     assert!(smtp.calls().is_empty());
     assert!(creds.is_empty());
@@ -112,7 +116,10 @@ async fn imap_or_smtp_auth_failure_leaves_keyring_and_sqlite_untouched() {
     .await
     .expect("boot2");
 
-    let res2 = core2.add_account(valid_icloud_request()).await.expect_err("smtp fail");
+    let res2 = core2
+        .add_account(valid_icloud_request())
+        .await
+        .expect_err("smtp fail");
     assert_eq!(res2, smtp_err);
     assert!(creds.is_empty());
     assert!(core2.snapshot().await.expect("snap").accounts.is_empty());
@@ -148,7 +155,10 @@ async fn keyring_partial_write_failure_rolls_back_imap_slot_and_skips_sqlite() {
             reason: "injected_write_failure",
         }
     );
-    assert!(creds.is_empty(), "imap_pass must be rolled back on smtp_pass failure");
+    assert!(
+        creds.is_empty(),
+        "imap_pass must be rolled back on smtp_pass failure"
+    );
     assert!(core.snapshot().await.expect("snap").accounts.is_empty());
 
     core.shutdown().await.expect("shutdown");
@@ -206,15 +216,20 @@ async fn sqlite_commit_failure_on_sender_identities_rolls_back_accounts_and_keyr
         .query_row("SELECT COUNT(*) FROM sender_identities", [], |r| r.get(0))
         .expect("count identities");
     let default_acct: Option<String> = conn
-        .query_row("SELECT default_account_id FROM app_settings WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT default_account_id FROM app_settings WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
         .expect("default_account_id");
     drop(conn);
 
     assert_eq!(acct_count, 0, "accounts insert must roll back atomically");
     assert_eq!(ident_count, 0, "sender_identities must remain empty");
-    assert!(default_acct.is_none(), "default_account_id must remain NULL");
+    assert!(
+        default_acct.is_none(),
+        "default_account_id must remain NULL"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -249,7 +264,11 @@ async fn cancelled_add_account_rolls_back_keyring_slots_on_drop() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(creds.len(), 2, "keyring slots should be written before cancellation");
+    assert_eq!(
+        creds.len(),
+        2,
+        "keyring slots should be written before cancellation"
+    );
 
     // Abort the future while suspended on self.store.lock().await; KeyringRollbackGuard::drop must clean up.
     handle.abort();
@@ -347,7 +366,10 @@ async fn mid_write_cancellation_does_not_leave_orphaned_keyring_slots() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(started.load(Ordering::SeqCst), "ImapPass write should have started");
+    assert!(
+        started.load(Ordering::SeqCst),
+        "ImapPass write should have started"
+    );
 
     // Abort while set(ImapPass) is blocked mid-execution, then let the blocking thread finish.
     handle.abort();
@@ -361,7 +383,10 @@ async fn mid_write_cancellation_does_not_leave_orphaned_keyring_slots() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(set_returned.load(Ordering::SeqCst), "ImapPass write should have completed");
+    assert!(
+        set_returned.load(Ordering::SeqCst),
+        "ImapPass write should have completed"
+    );
 
     for _ in 0..100 {
         if creds.inner.is_empty() {
@@ -413,7 +438,10 @@ async fn mid_commit_cancellation_preserves_credentials_for_committed_account() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(creds.len(), 2);
-    assert!(core.store.try_lock().is_err(), "commit task should hold store lock");
+    assert!(
+        core.store.try_lock().is_err(),
+        "commit task should hold store lock"
+    );
 
     // Abort caller future while SQLite commit is in flight, then release the external SQLite lock.
     handle.abort();
@@ -426,9 +454,17 @@ async fn mid_commit_cancellation_preserves_credentials_for_committed_account() {
     drop(_guard);
 
     let snap = core.snapshot().await.expect("snap");
-    assert_eq!(snap.accounts.len(), 1, "SQLite commit should complete cleanly");
+    assert_eq!(
+        snap.accounts.len(),
+        1,
+        "SQLite commit should complete cleanly"
+    );
     let acct_id = &snap.accounts[0].account_id;
-    assert_eq!(creds.len(), 2, "committed account must keep both keyring slots");
+    assert_eq!(
+        creds.len(),
+        2,
+        "committed account must keep both keyring slots"
+    );
     assert!(creds.get(acct_id, CredentialSlot::ImapPass).is_ok());
     assert!(creds.get(acct_id, CredentialSlot::SmtpPass).is_ok());
 
@@ -461,7 +497,10 @@ async fn add_account_persists_trimmed_fields_default_identity_settings_keyring_a
     assert_eq!(imap_calls[0].port, 993);
     assert_eq!(imap_calls[0].tls_mode, TlsMode::ImplicitTls);
     assert_eq!(imap_calls[0].username, "alice");
-    assert_eq!(imap_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        imap_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
 
     let smtp_calls = smtp.calls();
     assert_eq!(smtp_calls.len(), 1);
@@ -469,7 +508,10 @@ async fn add_account_persists_trimmed_fields_default_identity_settings_keyring_a
     assert_eq!(smtp_calls[0].port, 587);
     assert_eq!(smtp_calls[0].tls_mode, TlsMode::RequiredStartTls);
     assert_eq!(smtp_calls[0].username, "alice@icloud.com");
-    assert_eq!(smtp_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        smtp_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
 
     // Verify trimmed persisted summary fields.
     assert_eq!(summary.display_name, "M41");
@@ -514,7 +556,10 @@ async fn add_account_persists_trimmed_fields_default_identity_settings_keyring_a
     let snap = core.snapshot().await.expect("snapshot");
     assert_eq!(snap.accounts.len(), 1);
     assert_eq!(snap.accounts[0], summary);
-    assert_eq!(snap.settings.default_account_id, Some(summary.account_id.clone()));
+    assert_eq!(
+        snap.settings.default_account_id,
+        Some(summary.account_id.clone())
+    );
 
     let second_req = AddAccountRequest {
         provider_kind: ProviderKind::Fastmail,
@@ -558,9 +603,14 @@ async fn add_account_shutdown_serialization_and_rollback_before_shutdown_returns
         Arc::clone(&release_a),
     ));
     let core_a = Arc::new(
-        CoreHandle::boot_with_ports(paths_a, creds_a.clone(), imap_a.clone(), Arc::new(StubSmtp::ok()))
-            .await
-            .expect("boot a"),
+        CoreHandle::boot_with_ports(
+            paths_a,
+            creds_a.clone(),
+            imap_a.clone(),
+            Arc::new(StubSmtp::ok()),
+        )
+        .await
+        .expect("boot a"),
     );
 
     imap_a.pause_next.store(true, Ordering::SeqCst);
@@ -676,7 +726,10 @@ async fn add_account_shutdown_serialization_and_rollback_before_shutdown_returns
     let core_b_shut = Arc::clone(&core_b);
     let shut_b = tokio::spawn(async move { core_b_shut.shutdown().await });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(!shut_b.is_finished(), "shutdown must wait while add_account writes keyring");
+    assert!(
+        !shut_b.is_finished(),
+        "shutdown must wait while add_account writes keyring"
+    );
 
     add_b.abort();
     let _ = add_b.await;

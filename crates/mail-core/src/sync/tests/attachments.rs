@@ -24,7 +24,7 @@ use crate::sync::worker::SyncTimingConfig;
 
 #[tokio::test]
 async fn open_and_save_attachment_on_demand_priority_slot_caches_blob_writes_motw_and_blocks_unsafe()
-{
+ {
     let (root, paths) = temp_paths("attachments-on-demand");
     let now_ms = Timestamp::now().as_millisecond();
 
@@ -588,7 +588,10 @@ async fn old_headers_only_html_fetch_body_loads_inline_cid_and_opens_remote_pdf(
         .expect("reload detail")
         .expect("detail");
     assert_eq!(final_detail.messages[0].attachments.len(), 1);
-    assert_eq!(final_detail.messages[0].attachments[0].filename, "annual.pdf");
+    assert_eq!(
+        final_detail.messages[0].attachments[0].filename,
+        "annual.pdf"
+    );
     assert_eq!(
         final_detail.messages[0].attachments[0].blob_state,
         AttachmentBlobState::Cached
@@ -747,13 +750,15 @@ async fn forward_draft_copies_remote_only_attachment_through_priority_slot() {
         .find(|attachment| attachment.filename == "report.pdf")
         .expect("remote pdf attachment");
     assert_eq!(attachment.blob_state, AttachmentBlobState::RemoteOnly);
-    assert!(!paths
-        .blob_path(
-            &account.account_id,
-            &message.message_id,
-            attachment.attachment_id.as_str(),
-        )
-        .exists());
+    assert!(
+        !paths
+            .blob_path(
+                &account.account_id,
+                &message.message_id,
+                attachment.attachment_id.as_str(),
+            )
+            .exists()
+    );
 
     let draft_id = DraftId::new_v7();
     let draft = core
@@ -798,7 +803,11 @@ async fn forward_draft_copies_remote_only_attachment_through_priority_slot() {
     assert_eq!(page.rows[0].draft_id, draft_id);
 
     core.discard_draft(&draft_id).await.expect("discard");
-    assert!(!paths.draft_blob_dir(&account.account_id, &draft_id).exists());
+    assert!(
+        !paths
+            .draft_blob_dir(&account.account_id, &draft_id)
+            .exists()
+    );
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }

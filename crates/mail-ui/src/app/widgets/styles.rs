@@ -12,13 +12,18 @@ use crate::theme::{icons, tokens};
 /// Visual style variant for a tooltip-wrapped icon button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum IconButtonStyle {
-    Normal { active: bool, focused: bool },
+    Normal {
+        active: bool,
+        focused: bool,
+    },
     Triage {
         active: bool,
         focused: bool,
         warning_tint: bool,
     },
-    Danger { focused: bool },
+    Danger {
+        focused: bool,
+    },
 }
 
 /// Builds a tooltip-wrapped icon button with responsive hit target and hover/focus states.
@@ -58,9 +63,7 @@ pub(in crate::app) fn tooltip_icon_button<'a>(
     .width(button_size)
     .height(button_size)
     .style(move |_theme, status| match style {
-        IconButtonStyle::Normal { active, focused } => {
-            icon_button_style(active, focused, status)
-        }
+        IconButtonStyle::Normal { active, focused } => icon_button_style(active, focused, status),
         IconButtonStyle::Triage {
             active, focused, ..
         } => triage_icon_button_style(active, focused, status),

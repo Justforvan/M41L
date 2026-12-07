@@ -149,10 +149,7 @@ fn is_forbidden_char(ch: char) -> bool {
     if ch.is_control() {
         return true;
     }
-    if matches!(
-        ch,
-        '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
-    ) {
+    if matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') {
         return true;
     }
     matches!(
@@ -266,10 +263,7 @@ mod tests {
         assert_eq!(sanitized, "evilfdp.exe");
         assert_eq!(sanitize_attachment_filename(&sanitized), sanitized);
 
-        assert_eq!(
-            sanitize_attachment_filename("  foo..  "),
-            "foo"
-        );
+        assert_eq!(sanitize_attachment_filename("  foo..  "), "foo");
         assert_eq!(
             sanitize_attachment_filename("a:b*c?d<e>f|g\"h/i\\j.txt"),
             "abcdefghij.txt"
@@ -284,7 +278,10 @@ mod tests {
             ),
             "xy.png"
         );
-        assert_eq!(sanitize_attachment_filename(""), FALLBACK_ATTACHMENT_FILENAME);
+        assert_eq!(
+            sanitize_attachment_filename(""),
+            FALLBACK_ATTACHMENT_FILENAME
+        );
         assert_eq!(
             sanitize_attachment_filename("   ...///\\\\\\   "),
             FALLBACK_ATTACHMENT_FILENAME
@@ -294,8 +291,19 @@ mod tests {
     #[test]
     fn rewrites_all_win32_reserved_device_stems_idempotently() {
         let reserved = [
-            "CON", "con.txt", "PRN.pdf", "AUX", "NUL.exe", "CONIN$", "CONOUT$.txt", "COM0",
-            "COM1.csv", "COM9", "LPT0", "LPT1.docx", "LPT9",
+            "CON",
+            "con.txt",
+            "PRN.pdf",
+            "AUX",
+            "NUL.exe",
+            "CONIN$",
+            "CONOUT$.txt",
+            "COM0",
+            "COM1.csv",
+            "COM9",
+            "LPT0",
+            "LPT1.docx",
+            "LPT9",
         ];
         for raw in reserved {
             let sanitized = sanitize_attachment_filename(raw);
@@ -325,7 +333,10 @@ mod tests {
         let long_emoji = "🔥".repeat(50);
         let sanitized_emoji = sanitize_attachment_filename(&long_emoji);
         assert!(sanitized_emoji.len() <= MAX_ATTACHMENT_FILENAME_BYTES);
-        assert_eq!(sanitize_attachment_filename(&sanitized_emoji), sanitized_emoji);
+        assert_eq!(
+            sanitize_attachment_filename(&sanitized_emoji),
+            sanitized_emoji
+        );
 
         // Truncating a reserved stem at the 120-byte boundary stays valid and idempotent.
         let tricky = format!("CON{}.txt", "a".repeat(200));

@@ -168,7 +168,10 @@ mod tests {
         assert_eq!(fastmail.smtp_port, 465);
         assert_eq!(fastmail.smtp_tls_mode, TlsMode::ImplicitTls);
         assert!(!fastmail.auto_saves_sent);
-        assert_eq!(fastmail.envelope_from_mode, EnvelopeFromMode::SenderIdentity);
+        assert_eq!(
+            fastmail.envelope_from_mode,
+            EnvelopeFromMode::SenderIdentity
+        );
         assert_eq!(
             fastmail.folder_fallbacks,
             FolderFallbacks {

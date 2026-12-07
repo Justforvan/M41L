@@ -222,11 +222,12 @@ pub(super) async fn execute_sync_cycle(
             .into_iter()
             .collect();
 
-        let last_uid_cutoff = if !uidvalidity_changed && cursor.uidvalidity == Some(selected.uidvalidity) {
-            cursor.last_synced_uid.unwrap_or(0)
-        } else {
-            0
-        };
+        let last_uid_cutoff =
+            if !uidvalidity_changed && cursor.uidvalidity == Some(selected.uidvalidity) {
+                cursor.last_synced_uid.unwrap_or(0)
+            } else {
+                0
+            };
 
         let new_uids: Vec<u32> = all_uids
             .into_iter()
@@ -493,9 +494,7 @@ async fn ingest_batch_with_blobs(
                     )
                     .await?;
                 let candidates = match notify {
-                    Some(gate) => match store
-                        .seen_rfc_message_ids(&ctx.account_id, &rfc_ids)
-                        .await
+                    Some(gate) => match store.seen_rfc_message_ids(&ctx.account_id, &rfc_ids).await
                     {
                         Ok(seen) => {
                             let mut batch_seen = HashSet::new();

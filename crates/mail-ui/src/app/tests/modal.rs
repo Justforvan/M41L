@@ -45,7 +45,12 @@ fn confirmation_modal_copy_formatting_handles_zero_singular_and_plural_without_e
         (1, 0, Some("1 unsent draft"), None),
         (0, 1, None, Some("1 pending outbox message")),
         (0, 2, None, Some("2 pending outbox messages")),
-        (1, 1, Some("1 unsent draft"), Some("1 pending outbox message")),
+        (
+            1,
+            1,
+            Some("1 unsent draft"),
+            Some("1 pending outbox message"),
+        ),
         (
             2,
             3,
@@ -582,7 +587,6 @@ async fn modal_ignores_tab_auto_repeat_and_handles_scroll_ignored_cleanly() {
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
-
 
 #[tokio::test]
 async fn modal_open_blocks_folder_sync_and_manual_sync_and_renders_multi_account_selector_inert() {

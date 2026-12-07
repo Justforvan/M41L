@@ -5,9 +5,7 @@ use std::time::Duration;
 use rusqlite::Connection as SyncConnection;
 
 use super::{PausingImap, StubImap, StubSmtp, valid_icloud_request};
-use crate::credentials::{
-    CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString,
-};
+use crate::credentials::{CredentialSlot, CredentialStore, InMemoryCredentialStore, SecretString};
 use crate::domain::{AccountId, ProviderKind, TlsMode, UpdateAccountConnectionRequest};
 use crate::error::{CoreError, StorageErrorKind};
 use crate::net::{BoxFuture, ConnectionParams, ImapBackend};
@@ -38,11 +36,7 @@ impl CredentialStore for BlockingSecretWriteStore {
         Ok(())
     }
 
-    fn get(
-        &self,
-        account_id: &AccountId,
-        slot: CredentialSlot,
-    ) -> Result<SecretString, CoreError> {
+    fn get(&self, account_id: &AccountId, slot: CredentialSlot) -> Result<SecretString, CoreError> {
         self.inner.get(account_id, slot)
     }
 
@@ -201,14 +195,18 @@ async fn update_account_connection_mid_write_cancellation_restores_previous_secr
             .expose_secret(),
         "abcd-efgh-ijkl-mnop"
     );
-    assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+    assert_eq!(
+        core.snapshot().await.expect("snap").accounts[0].display_name,
+        "M41"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
-async fn update_account_connection_mid_commit_cancellation_preserves_new_credentials_for_committed_edit() {
+async fn update_account_connection_mid_commit_cancellation_preserves_new_credentials_for_committed_edit()
+ {
     let root = std::env::temp_dir().join(format!("m41l-upd-commit-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     let creds = Arc::new(InMemoryCredentialStore::new());
@@ -268,7 +266,10 @@ async fn update_account_connection_mid_commit_cancellation_preserves_new_credent
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(core.store.try_lock().is_err(), "commit task should hold store lock");
+    assert!(
+        core.store.try_lock().is_err(),
+        "commit task should hold store lock"
+    );
 
     // Abort caller future while SQLite commit is in flight, then release the external SQLite lock.
     handle.abort();
@@ -298,7 +299,10 @@ async fn update_account_connection_mid_commit_cancellation_preserves_new_credent
             .expose_secret(),
         "midcommit-new-pass"
     );
-    assert_eq!(control_rx.recv().await, Some(CoreEvent::AccountUpdated(acct_id)));
+    assert_eq!(
+        control_rx.recv().await,
+        Some(CoreEvent::AccountUpdated(acct_id))
+    );
     assert_eq!(
         refresh_rx.recv().await.expect("refresh"),
         RefreshSignal::SnapshotChanged
@@ -331,9 +335,7 @@ async fn concurrent_update_account_connection_serializes_keyring_snapshot_write_
             slot: CredentialSlot,
             secret: &SecretString,
         ) -> Result<(), CoreError> {
-            if secret.expose_secret() == "second-temp-pw"
-                && !self.release.load(Ordering::SeqCst)
-            {
+            if secret.expose_secret() == "second-temp-pw" && !self.release.load(Ordering::SeqCst) {
                 self.early_second_access.store(true, Ordering::SeqCst);
             }
             self.inner.set(account_id, slot, secret)?;
@@ -433,7 +435,10 @@ async fn concurrent_update_account_connection_serializes_keyring_snapshot_write_
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(started.load(Ordering::SeqCst), "first edit must hold keyring_edit_lock");
+    assert!(
+        started.load(Ordering::SeqCst),
+        "first edit must hold keyring_edit_lock"
+    );
 
     // Launch second concurrent edit while first is blocked mid-write; it must wait until first restores.
     let core_2 = Arc::clone(&core);
@@ -475,7 +480,10 @@ async fn concurrent_update_account_connection_serializes_keyring_snapshot_write_
 
     // Second edit must acquire lock only after first's rollback finished, snapshot original secret,
     // hit the SQLite trigger, and restore the original secret (not "first-cancelled-pw").
-    let err_2 = handle_2.await.expect("join second").expect_err("second fails db");
+    let err_2 = handle_2
+        .await
+        .expect("join second")
+        .expect_err("second fails db");
     assert!(
         !saw_uncommitted.load(Ordering::SeqCst),
         "second edit must never snapshot uncommitted cancelled secret"
@@ -503,7 +511,10 @@ async fn concurrent_update_account_connection_serializes_keyring_snapshot_write_
             .expose_secret(),
         "abcd-efgh-ijkl-mnop"
     );
-    assert_eq!(core.snapshot().await.expect("snap").accounts[0].display_name, "M41");
+    assert_eq!(
+        core.snapshot().await.expect("snap").accounts[0].display_name,
+        "M41"
+    );
 
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
@@ -619,10 +630,16 @@ async fn test_account_connection_and_blank_edit_serialize_with_concurrent_passwo
         .expect("test succeeds after rollback");
     let test_imap_calls = imap.calls.lock().unwrap().clone();
     assert_eq!(test_imap_calls.len(), 1);
-    assert_eq!(test_imap_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        test_imap_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
     let test_smtp_calls = smtp.calls();
     assert_eq!(test_smtp_calls.len(), 1);
-    assert_eq!(test_smtp_calls[0].password.expose_secret(), "abcd-efgh-ijkl-mnop");
+    assert_eq!(
+        test_smtp_calls[0].password.expose_secret(),
+        "abcd-efgh-ijkl-mnop"
+    );
 
     // Part B: blank-password edit rejects commit if another edit rotates credentials mid-verification.
     let core_blank = Arc::clone(&core);

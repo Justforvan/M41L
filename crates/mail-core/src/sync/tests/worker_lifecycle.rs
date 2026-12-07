@@ -44,7 +44,10 @@ async fn missing_credentials_pauses_worker_cleanly_without_spin_loop() {
             saw_missing = true;
         }
     }
-    assert!(saw_missing, "must emit SyncStatusChanged with missing_credentials=true");
+    assert!(
+        saw_missing,
+        "must emit SyncStatusChanged with missing_credentials=true"
+    );
 
     // Wait 120ms (> 6x max_backoff) and verify zero spin-loop retries occurred.
     let calls_at_pause = creds.get_calls.load(Ordering::SeqCst);
@@ -121,7 +124,11 @@ async fn manual_boot_pauses_without_imap_and_idle_backoff_remove_and_cred_recove
     }));
     let creds1 = Arc::new(InMemoryCredentialStore::default());
     creds1
-        .set(&acct_manual, CredentialSlot::ImapPass, &SecretString::new("pw"))
+        .set(
+            &acct_manual,
+            CredentialSlot::ImapPass,
+            &SecretString::new("pw"),
+        )
         .unwrap();
     let core1 = CoreHandle::boot_with_ports_hook_and_timing(
         paths1.clone(),
@@ -144,7 +151,10 @@ async fn manual_boot_pauses_without_imap_and_idle_backoff_remove_and_cred_recove
         0,
         "Manual account must not open IMAP on startup"
     );
-    core1.manual_sync(Some(acct_manual.clone())).await.expect("manual sync");
+    core1
+        .manual_sync(Some(acct_manual.clone()))
+        .await
+        .expect("manual sync");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while imap_manual.state.lock().unwrap().session_opens == 0
         && tokio::time::Instant::now() < deadline
@@ -256,7 +266,10 @@ async fn manual_boot_pauses_without_imap_and_idle_backoff_remove_and_cred_recove
     assert!(saw_offline, "transient error must enter Offline backoff");
 
     // manual_sync resets the 10s backoff immediately and succeeds -> enters IDLE cycling.
-    core2.manual_sync(Some(acct2.account_id.clone())).await.expect("manual reset");
+    core2
+        .manual_sync(Some(acct2.account_id.clone()))
+        .await
+        .expect("manual reset");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_online = false;
     while !saw_online && tokio::time::Instant::now() < deadline {
@@ -268,7 +281,10 @@ async fn manual_boot_pauses_without_imap_and_idle_backoff_remove_and_cred_recove
             saw_online = true;
         }
     }
-    assert!(saw_online, "manual_sync must reset backoff and reach Online");
+    assert!(
+        saw_online,
+        "manual_sync must reset backoff and reach Online"
+    );
 
     // Let IDLE cycle at least once (35ms max_idle_cycle).
     let opens_before_cycle = flaky.opens.load(Ordering::SeqCst);
@@ -284,7 +300,10 @@ async fn manual_boot_pauses_without_imap_and_idle_backoff_remove_and_cred_recove
         .expect("delete imap pass");
     // Drain any buffered IDLE cycle status events before waiting for MissingCredentials.
     while refresh_rx.try_recv().is_ok() {}
-    core2.manual_sync(Some(acct2.account_id.clone())).await.expect("trigger missing");
+    core2
+        .manual_sync(Some(acct2.account_id.clone()))
+        .await
+        .expect("trigger missing");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_missing = false;
     while !saw_missing && tokio::time::Instant::now() < deadline {
@@ -331,7 +350,10 @@ async fn manual_boot_pauses_without_imap_and_idle_backoff_remove_and_cred_recove
             recovered = true;
         }
     }
-    assert!(recovered, "update_account_connection must wake MissingCredentials-paused worker");
+    assert!(
+        recovered,
+        "update_account_connection must wake MissingCredentials-paused worker"
+    );
 
     core2.shutdown().await.expect("shutdown 2");
     let _ = std::fs::remove_dir_all(&root2);

@@ -271,9 +271,9 @@ fn story_3_4_attachment_rows_safe_open_vs_save_only_and_offline_notice() {
 
 #[test]
 fn message_view_preserves_remote_images_and_attachment_state_across_mailbox_updated_and_thread_merged()
-{
-    use std::collections::HashMap;
+ {
     use mail_core::service::{CoreEvent, RefreshSignal};
+    use std::collections::HashMap;
 
     use crate::app::message_view::prepare_html_session_blocking;
 
@@ -331,7 +331,11 @@ fn message_view_preserves_remote_images_and_attachment_state_across_mailbox_upda
     )
     .expect("session prepared");
     let html_seq = state.message_view.html_seq;
-    let _ = state.update(Message::HtmlSessionPrepared(html_seq, mid.clone(), Ok(session)));
+    let _ = state.update(Message::HtmlSessionPrepared(
+        html_seq,
+        mid.clone(),
+        Ok(session),
+    ));
 
     // Activate opt-in remote images and set one attachment Busy + one attachment Offline.
     let _ = state.update(Message::LoadRemoteImages(mid.clone()));

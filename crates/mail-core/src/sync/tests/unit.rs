@@ -51,7 +51,11 @@ fn folder_mapping_precedence_and_canonical_inbox_and_no_drafts() {
 
     let resolved = resolve_folder_mappings(&acct_id, ProviderKind::Custom, &discovered, &manual);
     assert_eq!(resolved.len(), 5);
-    assert!(resolved.iter().all(|m| m.standard_folder != StandardFolder::Drafts));
+    assert!(
+        resolved
+            .iter()
+            .all(|m| m.standard_folder != StandardFolder::Drafts)
+    );
 
     let by_sf: HashMap<_, _> = resolved
         .iter()
@@ -88,10 +92,7 @@ fn jwz_lite_normalization_cycle_breaking_and_earliest_uuidv7_merge() {
     assert_eq!(normalize_message_id("<>"), None);
 
     // Self-reference and duplicates must be stripped without infinite loops.
-    let refs = parse_reference_ids(
-        &["<self@x> <a@x> <b@x> <a@x> <self@x>"],
-        Some("<self@x>"),
-    );
+    let refs = parse_reference_ids(&["<self@x> <a@x> <b@x> <a@x> <self@x>"], Some("<self@x>"));
     assert_eq!(refs, vec!["a@x", "b@x"]);
 
     let t1 = ThreadId::parse("01900000-0000-7000-8000-000000000001").unwrap();
@@ -154,7 +155,10 @@ fn ingestion_enforces_90d_25mb_nesting_and_200_attachment_caps() {
     assert_eq!(parsed_recent.remote_folder_name, "INBOX");
     assert_eq!(parsed_recent.body_state, BodyState::Cached);
     assert_eq!(parsed_recent.snippet, "Hello, world!");
-    assert_eq!(parsed_recent.delivered_to.as_deref(), Some("bob+tag@example.com"));
+    assert_eq!(
+        parsed_recent.delivered_to.as_deref(),
+        Some("bob+tag@example.com")
+    );
     assert_eq!(
         parsed_recent.reply_to.as_deref(),
         Some("reply@example.com, second-reply@example.com")
@@ -250,7 +254,6 @@ fn ingestion_enforces_90d_25mb_nesting_and_200_attachment_caps() {
     assert_eq!(parsed_many.attachments.len(), MAX_ATTACHMENTS_PER_MESSAGE);
 }
 
-
 #[test]
 fn special_use_two_pass_and_html_snippet_and_rfc3501_sections_work() {
     // 1. SpecialUse for a later folder (Trash) must not be stolen by earlier folder's PresetFallback (Archive).
@@ -268,7 +271,8 @@ fn special_use_two_pass_and_html_snippet_and_rfc3501_sections_work() {
             selectable: true,
         },
     ];
-    let resolved = resolve_folder_mappings(&acct_id, ProviderKind::Custom, &discovered, &HashMap::new());
+    let resolved =
+        resolve_folder_mappings(&acct_id, ProviderKind::Custom, &discovered, &HashMap::new());
     let trash = resolved
         .iter()
         .find(|m| m.standard_folder == StandardFolder::Trash)
@@ -336,9 +340,11 @@ fn special_use_two_pass_and_html_snippet_and_rfc3501_sections_work() {
         .find(|a| a.mime_type.eq_ignore_ascii_case("message/rfc822"))
         .expect("nested rfc822");
     assert_eq!(fwd.imap_section.as_deref(), Some("2"));
-    assert!(fwd.size_bytes > 0, "PartKind::Message must populate size_bytes");
+    assert!(
+        fwd.size_bytes > 0,
+        "PartKind::Message must populate size_bytes"
+    );
 }
-
 
 #[test]
 fn html_snippet_stripper_handles_multibyte_utf8_after_lt_and_amp() {
@@ -467,4 +473,3 @@ fn extract_attachment_bytes_by_section_covers_nested_multipart_rfc822_and_metada
             .expect("fallback must match non-inline attachment, not inline cid");
     assert_eq!(non_inline_bytes, b"ATTACHQMENT-LOGO");
 }
-

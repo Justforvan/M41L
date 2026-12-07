@@ -62,9 +62,7 @@ pub(crate) fn map_floating_menu_event(
         keyboard::Key::Named(keyboard::key::Named::Escape) if !repeat => {
             Some(Message::CloseFloatingMenu)
         }
-        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-            Some(Message::FloatingMenuMove(1))
-        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => Some(Message::FloatingMenuMove(1)),
         keyboard::Key::Named(keyboard::key::Named::ArrowUp) => Some(Message::FloatingMenuMove(-1)),
         keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space)
             if !repeat =>
@@ -103,8 +101,8 @@ impl AppState {
             }
             FloatingMenu::AccountPopover { highlighted } => {
                 let width = tokens::POPOVER_ACCOUNT_WIDTH.min(max_inner_width);
-                let max_height = (self.mailbox.viewport_height - top_offset - tokens::SPACE_6)
-                    .max(160.0);
+                let max_height =
+                    (self.mailbox.viewport_height - top_offset - tokens::SPACE_6).max(160.0);
                 let popover = opaque(self.view_account_popover(highlighted, width, max_height));
                 container(popover)
                     .width(Fill)
@@ -132,14 +130,12 @@ impl AppState {
             col = col.push(self.view_folder_dropdown_item(folder, idx == highlighted));
         }
 
-        col = col.push(
-            container(hairline_rule()).padding(Padding {
-                top: tokens::SPACE_1,
-                bottom: tokens::SPACE_1,
-                left: 0.0,
-                right: 0.0,
-            }),
-        );
+        col = col.push(container(hairline_rule()).padding(Padding {
+            top: tokens::SPACE_1,
+            bottom: tokens::SPACE_1,
+            left: 0.0,
+            right: 0.0,
+        }));
 
         let disposal_base = StandardFolder::PRIMARY_FOLDERS.len();
         for (offset, folder) in StandardFolder::DISPOSAL_FOLDERS.iter().copied().enumerate() {
@@ -257,19 +253,21 @@ impl AppState {
         }
 
         // Hairline separator + Add Account
-        col = col.push(
-            container(hairline_rule()).padding(Padding {
-                top: tokens::SPACE_1,
-                bottom: tokens::SPACE_1,
-                left: 0.0,
-                right: 0.0,
-            }),
-        );
+        col = col.push(container(hairline_rule()).padding(Padding {
+            top: tokens::SPACE_1,
+            bottom: tokens::SPACE_1,
+            left: 0.0,
+            right: 0.0,
+        }));
 
         let add_idx = self.snapshot.accounts.len() + 1;
         let add_highlighted = highlighted == add_idx;
         let add_row = row![
-            icons::icon(icons::IconKind::Add, icons::ICON_SIZE_SM, tokens::INK_PRIMARY),
+            icons::icon(
+                icons::IconKind::Add,
+                icons::ICON_SIZE_SM,
+                tokens::INK_PRIMARY
+            ),
             text("Add")
                 .size(tokens::LABEL_LG.size)
                 .line_height(tokens::LABEL_LG.line_height)

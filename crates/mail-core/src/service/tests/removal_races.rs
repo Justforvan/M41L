@@ -14,7 +14,8 @@ use crate::service::{AccountRemovalHook, CoreEvent, CoreHandle};
 use crate::storage_paths::AppPaths;
 
 #[tokio::test]
-async fn update_account_connection_concurrent_removal_before_first_keyring_read_returns_account_not_found() {
+async fn update_account_connection_concurrent_removal_before_first_keyring_read_returns_account_not_found()
+ {
     let root = std::env::temp_dir().join(format!("m41l-rm-pre-recheck-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     let creds = Arc::new(InMemoryCredentialStore::new());
@@ -77,7 +78,8 @@ async fn update_account_connection_concurrent_removal_before_first_keyring_read_
 }
 
 #[tokio::test]
-async fn update_account_connection_concurrent_removal_during_verification_aborts_without_keyring_writes() {
+async fn update_account_connection_concurrent_removal_during_verification_aborts_without_keyring_writes()
+ {
     let root = std::env::temp_dir().join(format!("m41l-rm-post-verify-{}", AccountId::new_v7()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     let creds = Arc::new(CountingCreds::new());
@@ -86,14 +88,9 @@ async fn update_account_connection_concurrent_removal_during_verification_aborts
     let imap = Arc::new(PausingImap::new(Arc::clone(&entered), Arc::clone(&release)));
 
     let core = Arc::new(
-        CoreHandle::boot_with_ports(
-            paths,
-            creds.clone(),
-            imap.clone(),
-            Arc::new(StubSmtp::ok()),
-        )
-        .await
-        .expect("boot"),
+        CoreHandle::boot_with_ports(paths, creds.clone(), imap.clone(), Arc::new(StubSmtp::ok()))
+            .await
+            .expect("boot"),
     );
 
     // Run for both (a) blank-password and (b) replacement-password update requests.
@@ -149,7 +146,8 @@ async fn update_account_connection_concurrent_removal_during_verification_aborts
 }
 
 #[tokio::test]
-async fn update_account_connection_serialized_with_confirm_remove_account_never_emits_updated_after_removed() {
+async fn update_account_connection_serialized_with_confirm_remove_account_never_emits_updated_after_removed()
+ {
     struct AssertUpdatedQueuedHook {
         expected_account: AccountId,
         control_rx: Arc<Mutex<mpsc::UnboundedReceiver<CoreEvent>>>,
@@ -249,14 +247,19 @@ async fn update_account_connection_serialized_with_confirm_remove_account_never_
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(core.store.try_lock().is_err(), "connection update must hold store");
+    assert!(
+        core.store.try_lock().is_err(),
+        "connection update must hold store"
+    );
 
     let core_rm = Arc::clone(&core);
     let acct_rm = acct.account_id.clone();
     let rm_task = tokio::spawn(async move { core_rm.confirm_remove_account(&acct_rm).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    lock_conn.execute_batch("COMMIT;").expect("release external lock");
+    lock_conn
+        .execute_batch("COMMIT;")
+        .expect("release external lock");
     drop(lock_conn);
 
     upd_task

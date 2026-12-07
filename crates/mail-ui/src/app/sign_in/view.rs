@@ -489,12 +489,12 @@ impl AppState {
         width: Length,
         on_input: impl Fn(String) -> Message + 'a,
     ) -> text_input::TextInput<'a, Message> {
-        let scale = if mono { tokens::MONO_SM } else { tokens::BODY_MD };
-        let vertical = tokens::tap_padding(
-            self.window_width,
-            tokens::SPACE_2,
-            scale.line_height.0,
-        );
+        let scale = if mono {
+            tokens::MONO_SM
+        } else {
+            tokens::BODY_MD
+        };
+        let vertical = tokens::tap_padding(self.window_width, tokens::SPACE_2, scale.line_height.0);
         let input = text_input(placeholder, value)
             .id(iced::widget::Id::new(id))
             .font(scale.font)

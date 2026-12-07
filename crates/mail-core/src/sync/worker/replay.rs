@@ -76,8 +76,11 @@ async fn drain_queue(
                 reason: "cancelled",
             });
         }
-        let next = with_store!(ctx, "replay_load_ops", |store| store
-            .load_pending_ops(&ctx.account_id, after_op_seq, 1))?;
+        let next = with_store!(ctx, "replay_load_ops", |store| store.load_pending_ops(
+            &ctx.account_id,
+            after_op_seq,
+            1
+        ))?;
         let Some(op) = next.into_iter().next() else {
             return Ok(());
         };
@@ -127,7 +130,12 @@ fn log_op(ctx: &WorkerContext, op: &PendingOpRecord, outcome: &'static str) {
     );
 }
 
-async fn cancel(ctx: &WorkerContext, op: &PendingOpRecord, drain: &mut Drain, why: &'static str) -> Result<(), CoreError> {
+async fn cancel(
+    ctx: &WorkerContext,
+    op: &PendingOpRecord,
+    drain: &mut Drain,
+    why: &'static str,
+) -> Result<(), CoreError> {
     let changed = with_store!(ctx, "replay_cancel_op", |store| store
         .cancel_pending_op_reverting_folder(&ctx.account_id, op.op_seq))?;
     drain.outcome.local_changed |= changed;
@@ -142,7 +150,11 @@ async fn complete(ctx: &WorkerContext, op: &PendingOpRecord) -> Result<(), CoreE
     Ok(())
 }
 
-async fn prune(ctx: &WorkerContext, op: &PendingOpRecord, drain: &mut Drain) -> Result<(), CoreError> {
+async fn prune(
+    ctx: &WorkerContext,
+    op: &PendingOpRecord,
+    drain: &mut Drain,
+) -> Result<(), CoreError> {
     let pruned = with_store!(ctx, "replay_prune_op", |store| store
         .prune_message_for_op(&ctx.account_id, op.op_seq))?;
     if let Some(id) = pruned {
@@ -160,8 +172,11 @@ async fn confirm(
     drain: &mut Drain,
 ) -> Result<(), CoreError> {
     let resolved = dest.dest_uid.is_some();
-    let pruned = with_store!(ctx, "replay_confirm_move", |store| store
-        .confirm_move(&ctx.account_id, op.op_seq, dest))?;
+    let pruned = with_store!(ctx, "replay_confirm_move", |store| store.confirm_move(
+        &ctx.account_id,
+        op.op_seq,
+        dest
+    ))?;
     if let Some(id) = pruned {
         drain.pruned.push(id);
     }
@@ -266,7 +281,10 @@ async fn replay_one(
             } else {
                 RemoteFlag::Flagged
             };
-            match session.uid_store_flag(uid, flag, op.payload == "true").await {
+            match session
+                .uid_store_flag(uid, flag, op.payload == "true")
+                .await
+            {
                 Ok(()) => complete(ctx, op).await,
                 Err(err) if is_rejected(&err) => cancel(ctx, op, drain, "cancelled_rejected").await,
                 Err(err) => Err(err),
@@ -449,10 +467,21 @@ async fn replay_append_to_sent(
     // never leaves the op queued for a duplicate second append.
     let dest = match lookup_sent_coordinates(ctx, session, op, &sent_folder, drain).await {
         SentCoordinates::Found { uidvalidity, uid }
-        | SentCoordinates::Missing { uidvalidity, uid, .. } => (uidvalidity, uid),
+        | SentCoordinates::Missing {
+            uidvalidity, uid, ..
+        } => (uidvalidity, uid),
         SentCoordinates::Unavailable => (None, None),
     };
-    finish_append(ctx, op, &sent_folder, &outbox_id, dest, drain, "append_completed").await
+    finish_append(
+        ctx,
+        op,
+        &sent_folder,
+        &outbox_id,
+        dest,
+        drain,
+        "append_completed",
+    )
+    .await
 }
 
 enum SentCoordinates {

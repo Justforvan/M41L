@@ -142,9 +142,8 @@ fn main() -> iced::Result {
     notifications::register_aumid();
 
     // Keep one shared Tokio runtime across core boot and the Iced event loop.
-    let runtime = Arc::new(
-        tokio::runtime::Runtime::new().expect("create single tokio runtime for m41-mail"),
-    );
+    let runtime =
+        Arc::new(tokio::runtime::Runtime::new().expect("create single tokio runtime for m41-mail"));
     let _ = BOOT_RUNTIME.set(Arc::clone(&runtime));
 
     let (core, snapshot) = match runtime.block_on(async {
@@ -189,7 +188,10 @@ fn main() -> iced::Result {
 
     let window_settings = window::Settings {
         size: Size::new(tokens::DEFAULT_WINDOW_WIDTH, tokens::DEFAULT_WINDOW_HEIGHT),
-        min_size: Some(Size::new(tokens::MIN_WINDOW_WIDTH, tokens::MIN_WINDOW_HEIGHT)),
+        min_size: Some(Size::new(
+            tokens::MIN_WINDOW_WIDTH,
+            tokens::MIN_WINDOW_HEIGHT,
+        )),
         position: window::Position::Centered,
         decorations: false,
         resizable: true,
@@ -229,7 +231,9 @@ mod tests {
 
     use iced::Executor;
 
-    use super::{APP_ICON_ICO, BOOT_RUNTIME, SharedTokioExecutor, extract_ico_png_frame, load_window_icon};
+    use super::{
+        APP_ICON_ICO, BOOT_RUNTIME, SharedTokioExecutor, extract_ico_png_frame, load_window_icon,
+    };
 
     #[test]
     fn embedded_ico_is_multi_res_transparent_brand_blue_and_loads_runtime_icon() {
@@ -243,7 +247,11 @@ mod tests {
 
             // Corners must be fully transparent (no white opaque background box).
             for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
-                assert_eq!(img.get_pixel(x, y)[3], 0, "corner ({x},{y}) at {size}px must be transparent");
+                assert_eq!(
+                    img.get_pixel(x, y)[3],
+                    0,
+                    "corner ({x},{y}) at {size}px must be transparent"
+                );
             }
 
             // Opaque foreground pixels must match Light Calm brand PRIMARY (#0A67E9) and span ~85-90% height.
@@ -264,7 +272,10 @@ mod tests {
                     max_y = max_y.max(y);
                 }
             }
-            assert!(opaque_count > 0, "{size}px frame has no opaque brand pixels");
+            assert!(
+                opaque_count > 0,
+                "{size}px frame has no opaque brand pixels"
+            );
             if size >= 64 {
                 let coverage = (max_y - min_y + 1) as f32 / size as f32;
                 assert!(
@@ -274,7 +285,10 @@ mod tests {
             }
         }
 
-        assert!(load_window_icon().is_some(), "runtime window icon must decode via from_rgba");
+        assert!(
+            load_window_icon().is_some(),
+            "runtime window icon must decode via from_rgba"
+        );
     }
 
     #[test]

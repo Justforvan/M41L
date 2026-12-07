@@ -100,14 +100,12 @@ impl CoreHandle {
         }
         self.ensure_not_fenced(account_id)?;
 
-        tokio::task::spawn_blocking(move || {
-            AppPaths::save_attachment_to_path(&destination, &bytes)
-        })
-        .await
-        .map_err(|_| CoreError::Runtime {
-            op: "save_attachment_write",
-            reason: "save_task_panicked",
-        })?
+        tokio::task::spawn_blocking(move || AppPaths::save_attachment_to_path(&destination, &bytes))
+            .await
+            .map_err(|_| CoreError::Runtime {
+                op: "save_attachment_write",
+                reason: "save_task_panicked",
+            })?
     }
 
     async fn load_attachment_target(

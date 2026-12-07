@@ -20,8 +20,8 @@ use crate::storage_paths::AppPaths;
 use crate::store::SqliteStore;
 use crate::sync::SyncSupervisor;
 
-pub use supervisor::OutboxSupervisor;
 pub(super) use eml::check_outbound_attachment_caps;
+pub use supervisor::OutboxSupervisor;
 
 const OUTBOX_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 const OUTBOX_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);

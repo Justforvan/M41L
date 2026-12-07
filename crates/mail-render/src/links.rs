@@ -124,7 +124,10 @@ fn push_recipients(raw_list: &str, out: &mut Vec<String>) -> Option<()> {
         {
             return None;
         }
-        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(addr)) {
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(addr))
+        {
             out.push(addr.to_owned());
         }
     }
@@ -207,10 +210,7 @@ mod tests {
         assert_eq!(
             link,
             Some(ValidatedLink::Mailto(MailtoTarget {
-                to: vec![
-                    "alice@example.com".to_owned(),
-                    "bob@example.com".to_owned()
-                ],
+                to: vec!["alice@example.com".to_owned(), "bob@example.com".to_owned()],
                 cc: vec!["carol@example.com".to_owned()],
                 bcc: Vec::new(),
                 subject: Some("Hello World".to_owned()),
@@ -219,9 +219,8 @@ mod tests {
         );
 
         // RFC 6068 preserves literal `+` in query parameters (e.g. plus-addressed emails).
-        let plus_link = validate_hyperlink(
-            "mailto:?to=alice+tag@example.com&subject=C++%20Guide&body=1+1%3D2",
-        );
+        let plus_link =
+            validate_hyperlink("mailto:?to=alice+tag@example.com&subject=C++%20Guide&body=1+1%3D2");
         assert_eq!(
             plus_link,
             Some(ValidatedLink::Mailto(MailtoTarget {
@@ -234,9 +233,8 @@ mod tests {
         );
 
         // Percent-encoded CRLF in subject is stripped; percent-encoded control chars in recipients reject.
-        let crlf_subject = validate_hyperlink(
-            "mailto:alice@example.com?subject=Hi%0D%0ABcc:evil@example.com",
-        );
+        let crlf_subject =
+            validate_hyperlink("mailto:alice@example.com?subject=Hi%0D%0ABcc:evil@example.com");
         assert_eq!(
             crlf_subject,
             Some(ValidatedLink::Mailto(MailtoTarget {

@@ -99,7 +99,8 @@ pub(super) fn extract_remote_http_url(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
-    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
+    if matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
     {
         Some(parsed.into())
     } else {
@@ -122,8 +123,7 @@ pub(super) fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Optio
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
-    h.windows(n.len())
-        .position(|w| w.eq_ignore_ascii_case(n))
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Detects strictly allowed raster image MIME types (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`) by magic

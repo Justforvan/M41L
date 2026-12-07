@@ -153,23 +153,14 @@ async fn boot(tag: &str, provider: ProviderKind, smtp: Arc<RecordingSmtp>) -> Ct
     boot_with_smtp(tag, provider, smtp).await
 }
 
-async fn boot_with_smtp(
-    tag: &str,
-    provider: ProviderKind,
-    smtp: Arc<dyn SmtpBackend>,
-) -> Ctx {
+async fn boot_with_smtp(tag: &str, provider: ProviderKind, smtp: Arc<dyn SmtpBackend>) -> Ctx {
     let root = std::env::temp_dir().join(format!("m41l-outbox-{tag}-{}", uuid::Uuid::new_v4()));
     let paths = AppPaths::from_root(root.join("m41-mail"));
     let creds = Arc::new(InMemoryCredentialStore::new());
     let core = Arc::new(
-        CoreHandle::boot_with_ports(
-            paths.clone(),
-            creds.clone(),
-            Arc::new(StubImap::ok()),
-            smtp,
-        )
-        .await
-        .expect("boot core"),
+        CoreHandle::boot_with_ports(paths.clone(), creds.clone(), Arc::new(StubImap::ok()), smtp)
+            .await
+            .expect("boot core"),
     );
     let (imap_host, smtp_host) = match provider {
         ProviderKind::Gmail => ("imap.gmail.com", "smtp.gmail.com"),
@@ -399,7 +390,12 @@ impl Ctx {
             .expect("load outbox")
     }
 
-    async fn force_state(&self, outbox_id: &OutboxId, state: &'static str, class: Option<&'static str>) {
+    async fn force_state(
+        &self,
+        outbox_id: &OutboxId,
+        state: &'static str,
+        class: Option<&'static str>,
+    ) {
         let acct = self.account_id.clone();
         let id = outbox_id.clone();
         let guard = self.core.store.lock().await;
@@ -495,26 +491,26 @@ async fn send_draft_persists_eml_attachment_and_deletes_the_draft() {
     assert!(ctx.wait_terminal(&item.outbox_id).await.is_none());
     let rfc_message_id = item.rfc_message_id.clone();
     let acct = ctx.account_id.as_str().to_owned();
-    let (message_id, attachment_count, blob_uuid, filename): (String, i64, String, String) =
-        ctx.core
-            .read_pool
-            .read("check_local_sent_attachment", move |conn| {
-                let (message_id, count): (String, i64) = conn.query_row(
-                    "SELECT m.message_id, COUNT(a.attachment_id) \
+    let (message_id, attachment_count, blob_uuid, filename): (String, i64, String, String) = ctx
+        .core
+        .read_pool
+        .read("check_local_sent_attachment", move |conn| {
+            let (message_id, count): (String, i64) = conn.query_row(
+                "SELECT m.message_id, COUNT(a.attachment_id) \
                      FROM messages m JOIN attachments a ON a.message_id = m.message_id \
                      WHERE m.account_id = ?1 AND m.rfc_message_id = ?2",
-                    rusqlite::params![acct, rfc_message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                let (blob_uuid, filename): (String, String) = conn.query_row(
-                    "SELECT blob_uuid, filename FROM attachments WHERE message_id = ?1",
-                    rusqlite::params![message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                Ok((message_id, count, blob_uuid, filename))
-            })
-            .await
-            .expect("query local sent attachment");
+                rusqlite::params![acct, rfc_message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let (blob_uuid, filename): (String, String) = conn.query_row(
+                "SELECT blob_uuid, filename FROM attachments WHERE message_id = ?1",
+                rusqlite::params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((message_id, count, blob_uuid, filename))
+        })
+        .await
+        .expect("query local sent attachment");
     assert_eq!(attachment_count, 1);
     assert_eq!(filename, "report.txt");
     let message_id = crate::domain::MessageId::parse(&message_id).expect("message id");
@@ -596,7 +592,12 @@ async fn send_draft_invalid_recipients_preserve_the_draft_and_write_no_blobs() {
 #[tokio::test]
 async fn missing_draft_attachment_preserves_the_draft_without_an_outbox_row() {
     let smtp = Arc::new(RecordingSmtp::ok());
-    let ctx = boot("missing-attachment", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let ctx = boot(
+        "missing-attachment",
+        ProviderKind::Custom,
+        Arc::clone(&smtp),
+    )
+    .await;
     let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
 
     let source = ctx.root.join("gone.pdf");
@@ -606,10 +607,11 @@ async fn missing_draft_attachment_preserves_the_draft_without_an_outbox_row() {
         .add_draft_attachment_from_path(&draft_id, source)
         .await
         .expect("add attachment");
-    std::fs::remove_file(
-        ctx.paths
-            .draft_blob_path(&ctx.account_id, &draft_id, &attachment.attachment_id),
-    )
+    std::fs::remove_file(ctx.paths.draft_blob_path(
+        &ctx.account_id,
+        &draft_id,
+        &attachment.attachment_id,
+    ))
     .expect("remove draft blob");
 
     assert_eq!(
@@ -619,7 +621,13 @@ async fn missing_draft_attachment_preserves_the_draft_without_an_outbox_row() {
             .expect_err("missing attachment must fail"),
         crate::error::CoreError::Validation("Attachment unavailable")
     );
-    assert!(ctx.core.load_draft(&draft_id).await.expect("load").is_some());
+    assert!(
+        ctx.core
+            .load_draft(&draft_id)
+            .await
+            .expect("load")
+            .is_some()
+    );
     assert!(
         !ctx.paths
             .outbox_blobs_dir()
@@ -635,9 +643,7 @@ async fn missing_draft_attachment_preserves_the_draft_without_an_outbox_row() {
 async fn bcc_only_reaches_the_smtp_envelope() {
     let smtp = Arc::new(RecordingSmtp::ok());
     let ctx = boot("bcc", ProviderKind::Gmail, Arc::clone(&smtp)).await;
-    let draft_id = ctx
-        .seed_draft(&[], &[], &["hidden@example.test"])
-        .await;
+    let draft_id = ctx.seed_draft(&[], &[], &["hidden@example.test"]).await;
 
     let mut request = ctx.send_request(draft_id);
     request.to_addrs = Vec::new();
@@ -1033,12 +1039,11 @@ async fn sync_sent_before_local_completion_does_not_duplicate() {
         .await
         .expect("count sent and appends");
     assert_eq!(sent_count, 1, "the synced Sent row is not duplicated");
-    assert_eq!(append_count, 0, "no append is enqueued for an existing Sent copy");
-    Ctx::wait_dir_gone(
-        ctx.paths
-            .outbox_blob_dir(&ctx.account_id, &item.outbox_id),
-    )
-    .await;
+    assert_eq!(
+        append_count, 0,
+        "no append is enqueued for an existing Sent copy"
+    );
+    Ctx::wait_dir_gone(ctx.paths.outbox_blob_dir(&ctx.account_id, &item.outbox_id)).await;
     let blob_root = ctx.paths.blobs_dir().join(ctx.account_id.as_str());
     let leftovers: Vec<_> = std::fs::read_dir(&blob_root)
         .map(|entries| {
@@ -1485,7 +1490,8 @@ async fn boot_recovery_maps_stranded_pending_and_sending_rows() {
         .await
         .expect("send sending");
     ctx.wait_terminal(&sending_item.outbox_id).await;
-    ctx.force_state(&pending_item.outbox_id, "pending", None).await;
+    ctx.force_state(&pending_item.outbox_id, "pending", None)
+        .await;
     ctx.force_state(&sending_item.outbox_id, "sending", None)
         .await;
 
@@ -1526,10 +1532,7 @@ async fn boot_recovery_maps_stranded_pending_and_sending_rows() {
         Some("outbox_interrupted_during_send")
     );
     assert_eq!(
-        snapshot
-            .outbox_items
-            .first()
-            .map(|item| &item.outbox_id),
+        snapshot.outbox_items.first().map(|item| &item.outbox_id),
         Some(&pending_item.outbox_id),
         "snapshot keeps oldest-first order"
     );
@@ -1776,7 +1779,11 @@ async fn edit_outbox_item_restores_body_headers_and_attachments_as_a_new_draft()
     assert_eq!(edit.account_id, ctx.account_id);
     assert_eq!(edit.subject, "Outbox subject");
     assert_eq!(edit.to_addrs, vec![String::from("to@example.test")]);
-    assert!(edit.body_text.contains("Hello outbox"), "{:?}", edit.body_text);
+    assert!(
+        edit.body_text.contains("Hello outbox"),
+        "{:?}",
+        edit.body_text
+    );
     assert_eq!(edit.attachments.len(), 1);
     assert!(
         ctx.paths.draft_blob_exists(
@@ -1849,9 +1856,7 @@ async fn discard_refuses_sending_and_prunes_failed_rows() {
         delivery_unknown: false,
     }));
     let failed_ctx = boot("discard-failed", ProviderKind::Custom, failed_smtp).await;
-    let failed_draft = failed_ctx
-        .seed_draft(&["to@example.test"], &[], &[])
-        .await;
+    let failed_draft = failed_ctx.seed_draft(&["to@example.test"], &[], &[]).await;
     let failed = failed_ctx
         .core
         .send_draft(failed_ctx.send_request(failed_draft))
@@ -1985,7 +1990,12 @@ async fn reingesting_an_existing_sent_copy_reconciles_an_uncertain_outbox_row() 
         class: "smtp_permanent_rejected",
         delivery_unknown: false,
     }));
-    let ctx = boot("reingest-reconcile", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let ctx = boot(
+        "reingest-reconcile",
+        ProviderKind::Custom,
+        Arc::clone(&smtp),
+    )
+    .await;
     let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
     let item = ctx
         .core
@@ -2233,9 +2243,7 @@ async fn edit_outbox_item_missing_blobs_keeps_the_outbox_row() {
             .outbox_eml_exists(&ctx.account_id, &item.outbox_id)
     );
 
-    let eml_path = ctx
-        .paths
-        .outbox_eml_path(&ctx.account_id, &item.outbox_id);
+    let eml_path = ctx.paths.outbox_eml_path(&ctx.account_id, &item.outbox_id);
     std::fs::remove_file(&eml_path).expect("remove outbox eml");
     let err = ctx
         .core
@@ -2258,7 +2266,12 @@ async fn local_persist_failed_uncertain_item_requires_edit_or_discard() {
         class: "smtp_permanent_rejected",
         delivery_unknown: false,
     }));
-    let ctx = boot("retry-local-persist", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let ctx = boot(
+        "retry-local-persist",
+        ProviderKind::Custom,
+        Arc::clone(&smtp),
+    )
+    .await;
     let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
     let item = ctx
         .core
@@ -2284,10 +2297,7 @@ async fn local_persist_failed_uncertain_item_requires_edit_or_discard() {
     assert_eq!(smtp.calls().len(), 1, "retry must not reach SMTP");
     let stored = ctx.stored_item(&item.outbox_id).await.expect("outbox row");
     assert_eq!(stored.state, OutboxState::Uncertain);
-    assert_eq!(
-        stored.error_class.as_deref(),
-        Some("local_persist_failed")
-    );
+    assert_eq!(stored.error_class.as_deref(), Some("local_persist_failed"));
 
     ctx.finish().await;
 }
@@ -2376,7 +2386,10 @@ async fn resume_recovery_reconciles_sent_copies_and_returns_deleted_ids() {
     };
     assert_eq!(deleted, vec![delivered.outbox_id.clone()]);
     assert!(ctx.stored_item(&delivered.outbox_id).await.is_none());
-    let recovered = ctx.stored_item(&stranded.outbox_id).await.expect("stranded row");
+    let recovered = ctx
+        .stored_item(&stranded.outbox_id)
+        .await
+        .expect("stranded row");
     assert_eq!(recovered.state, OutboxState::Uncertain);
     assert_eq!(
         recovered.error_class.as_deref(),
@@ -2546,9 +2559,14 @@ async fn edit_to_draft_preserves_reply_headers_and_resent_sent_stays_in_thread()
         .expect("edit reply to draft");
     assert_eq!(edit.thread_id, Some(thread_id.clone()));
     assert_eq!(edit.in_reply_to.as_deref(), Some("source@example.test"));
-    let references = edit.references_header.as_deref().expect("references header");
+    let references = edit
+        .references_header
+        .as_deref()
+        .expect("references header");
     assert!(
-        references.split_whitespace().any(|id| id == "root@example.test"),
+        references
+            .split_whitespace()
+            .any(|id| id == "root@example.test"),
         "{references}"
     );
     assert!(
@@ -2578,10 +2596,7 @@ async fn edit_to_draft_preserves_reply_headers_and_resent_sent_stays_in_thread()
     let calls = smtp.calls();
     assert_eq!(calls.len(), 2);
     let eml = String::from_utf8_lossy(&calls[1].eml).to_ascii_lowercase();
-    assert!(
-        eml.contains("in-reply-to: <source@example.test>"),
-        "{eml}"
-    );
+    assert!(eml.contains("in-reply-to: <source@example.test>"), "{eml}");
     assert!(
         eml.contains("references: <root@example.test> <source@example.test>"),
         "{eml}"
@@ -2628,7 +2643,10 @@ async fn missing_smtp_password_fails_the_item_without_calling_smtp() {
     let failed = ctx.stored_item(&item.outbox_id).await.expect("outbox row");
     assert_eq!(failed.state, OutboxState::Failed);
     assert_eq!(failed.error_class.as_deref(), Some("credentials"));
-    assert!(smtp.calls().is_empty(), "missing credentials never reach SMTP");
+    assert!(
+        smtp.calls().is_empty(),
+        "missing credentials never reach SMTP"
+    );
     let snapshot = ctx.core.snapshot().await.expect("snapshot");
     assert!(
         snapshot
@@ -2644,7 +2662,12 @@ async fn missing_smtp_password_fails_the_item_without_calling_smtp() {
 #[tokio::test]
 async fn smtp_auth_user_envelope_mode_uses_the_login_not_the_identity() {
     let smtp = Arc::new(RecordingSmtp::ok());
-    let ctx = boot("envelope-auth-user", ProviderKind::Custom, Arc::clone(&smtp)).await;
+    let ctx = boot(
+        "envelope-auth-user",
+        ProviderKind::Custom,
+        Arc::clone(&smtp),
+    )
+    .await;
     {
         let acct = ctx.account_id.as_str().to_owned();
         let guard = ctx.core.store.lock().await;

@@ -126,12 +126,11 @@ pub struct WindowsCredentialStore {
 impl WindowsCredentialStore {
     /// Creates a Windows Credential Manager store adapter.
     pub fn new() -> Result<Self, CoreError> {
-        let store = windows_native_keyring_store::Store::new().map_err(|_| {
-            CoreError::Credentials {
+        let store =
+            windows_native_keyring_store::Store::new().map_err(|_| CoreError::Credentials {
                 op: "init_store",
                 reason: "store_init_failed",
-            }
-        })?;
+            })?;
         Ok(Self { store })
     }
 
@@ -162,10 +161,12 @@ impl CredentialStore for WindowsCredentialStore {
         secret: &SecretString,
     ) -> Result<(), CoreError> {
         secret.validate()?;
-        let _guard = CREDMAN_PROCESS_MUTEX.lock().map_err(|_| CoreError::Credentials {
-            op: "cred_set",
-            reason: "mutex_poisoned",
-        })?;
+        let _guard = CREDMAN_PROCESS_MUTEX
+            .lock()
+            .map_err(|_| CoreError::Credentials {
+                op: "cred_set",
+                reason: "mutex_poisoned",
+            })?;
         let entry = self.build_entry(account_id, slot, "cred_set")?;
         entry
             .set_password(secret.expose_secret())
@@ -173,10 +174,12 @@ impl CredentialStore for WindowsCredentialStore {
     }
 
     fn get(&self, account_id: &AccountId, slot: CredentialSlot) -> Result<SecretString, CoreError> {
-        let _guard = CREDMAN_PROCESS_MUTEX.lock().map_err(|_| CoreError::Credentials {
-            op: "cred_get",
-            reason: "mutex_poisoned",
-        })?;
+        let _guard = CREDMAN_PROCESS_MUTEX
+            .lock()
+            .map_err(|_| CoreError::Credentials {
+                op: "cred_get",
+                reason: "mutex_poisoned",
+            })?;
         let entry = self.build_entry(account_id, slot, "cred_get")?;
         match entry.get_password() {
             Ok(raw) => Ok(SecretString::new(raw)),
@@ -188,10 +191,12 @@ impl CredentialStore for WindowsCredentialStore {
     }
 
     fn delete(&self, account_id: &AccountId, slot: CredentialSlot) -> Result<(), CoreError> {
-        let _guard = CREDMAN_PROCESS_MUTEX.lock().map_err(|_| CoreError::Credentials {
-            op: "cred_delete",
-            reason: "mutex_poisoned",
-        })?;
+        let _guard = CREDMAN_PROCESS_MUTEX
+            .lock()
+            .map_err(|_| CoreError::Credentials {
+                op: "cred_delete",
+                reason: "mutex_poisoned",
+            })?;
         let entry = self.build_entry(account_id, slot, "cred_delete")?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),

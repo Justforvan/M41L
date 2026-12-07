@@ -1,7 +1,7 @@
 //! Labels, TLS rows, badges, toggles, rules, and text/pick-list inputs.
 
 use iced::overlay::menu;
-use iced::widget::{button, column, container, pick_list, row, space, text, text_input, rule};
+use iced::widget::{button, column, container, pick_list, row, rule, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Shadow};
 use mail_core::domain::TlsMode;
 
@@ -164,11 +164,7 @@ pub(in crate::app) fn toggle_switch<'a>(
         .width(Length::Fixed(44.0))
         .height(Length::Fixed(24.0))
         .padding(3)
-        .align_x(if on {
-            Alignment::End
-        } else {
-            Alignment::Start
-        })
+        .align_x(if on { Alignment::End } else { Alignment::Start })
         .align_y(Alignment::Center)
         .style(move |_theme| container::Style {
             background: Some(Background::Color(if on {
@@ -225,18 +221,26 @@ pub(in crate::app) fn hairline_rule<'a>() -> Element<'a, Message> {
 
 pub(in crate::app) fn input_style(status: text_input::Status) -> text_input::Style {
     let (bg, border_color, border_width) = match status {
-        text_input::Status::Focused { .. } => {
-            (tokens::SURFACE_PURE, tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-        }
-        text_input::Status::Hovered => {
-            (tokens::SURFACE_WELL, tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH)
-        }
-        text_input::Status::Active => {
-            (tokens::CANVAS, tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH)
-        }
-        text_input::Status::Disabled => {
-            (tokens::SURFACE_WELL, tokens::BORDER_HAIRLINE, tokens::HAIRLINE_WIDTH)
-        }
+        text_input::Status::Focused { .. } => (
+            tokens::SURFACE_PURE,
+            tokens::PRIMARY,
+            tokens::FOCUS_RING_WIDTH,
+        ),
+        text_input::Status::Hovered => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+        ),
+        text_input::Status::Active => (
+            tokens::CANVAS,
+            tokens::BORDER_CONTROL,
+            tokens::HAIRLINE_WIDTH,
+        ),
+        text_input::Status::Disabled => (
+            tokens::SURFACE_WELL,
+            tokens::BORDER_HAIRLINE,
+            tokens::HAIRLINE_WIDTH,
+        ),
     };
 
     text_input::Style {
@@ -255,9 +259,11 @@ pub(in crate::app) fn input_style(status: text_input::Status) -> text_input::Sty
 
 pub(in crate::app) fn pick_list_style(status: pick_list::Status) -> pick_list::Style {
     let (bg, border_color, border_width) = match status {
-        pick_list::Status::Opened { .. } => {
-            (tokens::SURFACE_PURE, tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-        }
+        pick_list::Status::Opened { .. } => (
+            tokens::SURFACE_PURE,
+            tokens::PRIMARY,
+            tokens::FOCUS_RING_WIDTH,
+        ),
         pick_list::Status::Hovered => (
             tokens::SURFACE_WELL,
             tokens::BORDER_CONTROL,

@@ -101,7 +101,9 @@ pub fn resolve_folder_mappings(
     for folder in StandardFolder::REMAPPABLE_FOLDERS {
         if let Some(raw_name) = existing_manual.get(&folder) {
             let canonical = canonical_remote_folder_name(raw_name);
-            if !canonical.is_empty() && canonical != "INBOX" && used_remote.insert(canonical.clone())
+            if !canonical.is_empty()
+                && canonical != "INBOX"
+                && used_remote.insert(canonical.clone())
             {
                 mapped_folders.insert(folder);
                 resolved.push(FolderMapping {
@@ -121,7 +123,9 @@ pub fn resolve_folder_mappings(
             continue;
         }
         let special_match = match folder {
-            StandardFolder::Sent => find_by_special_use(&selectable, SpecialUse::Sent, &used_remote),
+            StandardFolder::Sent => {
+                find_by_special_use(&selectable, SpecialUse::Sent, &used_remote)
+            }
             StandardFolder::Archive => {
                 find_by_special_use(&selectable, SpecialUse::Archive, &used_remote)
                     .or_else(|| find_by_special_use(&selectable, SpecialUse::All, &used_remote))
@@ -160,9 +164,10 @@ pub fn resolve_folder_mappings(
             StandardFolder::Inbox | StandardFolder::Drafts => continue,
         };
 
-        if let Some(found) = selectable.iter().find(|m| {
-            m.name.eq_ignore_ascii_case(fallback_name) && !used_remote.contains(&m.name)
-        }) {
+        if let Some(found) = selectable
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(fallback_name) && !used_remote.contains(&m.name))
+        {
             used_remote.insert(found.name.clone());
             mapped_folders.insert(folder);
             resolved.push(FolderMapping {

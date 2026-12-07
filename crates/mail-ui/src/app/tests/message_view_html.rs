@@ -55,13 +55,7 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
         <img src="https://cdn.example/remote.png" alt="Remote">
     "#;
 
-    let mut detail = sample_detail(
-        &acct_id,
-        &tid,
-        &mid_html,
-        MessageBodyState::Cached,
-        false,
-    );
+    let mut detail = sample_detail(&acct_id, &tid, &mid_html, MessageBodyState::Cached, false);
     detail.messages[0].body_plain = String::from("Plain fallback text");
     detail.messages[0].raw_plain = Some(String::from("Plain fallback text"));
     detail.messages[0].raw_html = Some(html_body.to_owned());
@@ -161,7 +155,9 @@ fn html_reading_cid_raster_vs_svg_panic_degradation_and_hyperlink_validation() {
 
     // Hyperlink validation routing: https -> external opener, mailto -> internal effect,
     // dangerous schemes & UNC paths -> silent rejection.
-    let _ = state.update(Message::OpenHyperlink(String::from("https://example.com/a")));
+    let _ = state.update(Message::OpenHyperlink(String::from(
+        "https://example.com/a",
+    )));
     assert_eq!(
         state.opened_external_urls,
         vec![String::from("https://example.com/a")]
@@ -318,8 +314,7 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
         .enable_all()
         .build()
         .expect("rt");
-    let (root, paths, _creds, core) =
-        rt.block_on(boot_test_core("msg-view-3-3", Ok(()), Ok(())));
+    let (root, paths, _creds, core) = rt.block_on(boot_test_core("msg-view-3-3", Ok(()), Ok(())));
     let mut snap = rt.block_on(core.snapshot()).expect("snap");
     let acct = dummy_account();
     let acct_id = acct.account_id.clone();
@@ -400,7 +395,9 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
     assert!(load_task.units() > 0);
     assert!(state.message_view.loading_remote_images.contains(&mid_html));
     assert_eq!(
-        state.update(Message::LoadRemoteImages(mid_html.clone())).units(),
+        state
+            .update(Message::LoadRemoteImages(mid_html.clone()))
+            .units(),
         0
     );
 
@@ -427,12 +424,20 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
     // Retry succeeds: clears notice and populates `allow_remote_images` + `remote_handles`.
     let retry_task = state.update(Message::LoadRemoteImages(mid_html.clone()));
     assert!(retry_task.units() > 0);
-    assert!(!state.message_view.remote_image_notices.contains_key(&mid_html));
+    assert!(
+        !state
+            .message_view
+            .remote_image_notices
+            .contains_key(&mid_html)
+    );
 
     // Deliver validated PNG blob keyed by exact pre-redirect URL.
     let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
     let mut blobs = HashMap::new();
-    blobs.insert(String::from("https://cdn.example/chart.png"), png_bytes.clone());
+    blobs.insert(
+        String::from("https://cdn.example/chart.png"),
+        png_bytes.clone(),
+    );
     let _ = state.update(Message::RemoteImagesLoaded(
         remote_seq,
         mid_html.clone(),
@@ -440,13 +445,24 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
     ));
     assert!(state.message_view.allow_remote_images.contains(&mid_html));
     assert!(!state.message_view.loading_remote_images.contains(&mid_html));
-    assert!(!state.message_view.remote_image_notices.contains_key(&mid_html));
+    assert!(
+        !state
+            .message_view
+            .remote_image_notices
+            .contains_key(&mid_html)
+    );
     if let Some(MessageHtmlState::Ready(prepared)) = state.message_view.html_states.get(&mid_html) {
         assert_eq!(
-            prepared.session.remote_image("https://cdn.example/chart.png"),
+            prepared
+                .session
+                .remote_image("https://cdn.example/chart.png"),
             Some(png_bytes.as_slice())
         );
-        assert!(prepared.remote_handles.contains_key("https://cdn.example/chart.png"));
+        assert!(
+            prepared
+                .remote_handles
+                .contains_key("https://cdn.example/chart.png")
+        );
     } else {
         panic!("expected Ready HTML state");
     }
@@ -504,7 +520,10 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
     state.error_banner = None;
 
     // 5. OpenThread clears non-default ephemeral state, bumps sequences, and ignores stale callbacks.
-    state.message_view.loading_remote_images.insert(mid_html.clone());
+    state
+        .message_view
+        .loading_remote_images
+        .insert(mid_html.clone());
     state.message_view.plain_text_mode = true;
     state.message_view.browser_fallback_notice = Some(String::from("stale notice"));
     let old_remote_seq = state.message_view.remote_images_seq;
@@ -540,8 +559,14 @@ fn story_3_3_ephemeral_remote_images_plain_text_toggle_and_browser_fallback() {
     assert_eq!(state.opened_external_urls.len(), opened_count_before);
 
     // 6. Exiting thread clears non-default ephemeral state, bumps sequences, and ignores stale callbacks.
-    state.message_view.allow_remote_images.insert(mid_html.clone());
-    state.message_view.loading_remote_images.insert(mid_html.clone());
+    state
+        .message_view
+        .allow_remote_images
+        .insert(mid_html.clone());
+    state
+        .message_view
+        .loading_remote_images
+        .insert(mid_html.clone());
     state.message_view.plain_text_mode = true;
     state.message_view.browser_fallback_notice = Some(String::from("exit notice"));
     let pre_exit_remote_seq = state.message_view.remote_images_seq;

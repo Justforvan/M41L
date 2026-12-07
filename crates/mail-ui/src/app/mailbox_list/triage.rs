@@ -5,12 +5,10 @@ use std::sync::Arc;
 use iced::Task;
 use iced::widget::operation;
 use iced::widget::scrollable::AbsoluteOffset;
-use mail_core::domain::{
-    AccountId, StandardFolder, ThreadId, ThreadTriageAction, TriageOutcome,
-};
+use mail_core::domain::{AccountId, StandardFolder, ThreadId, ThreadTriageAction, TriageOutcome};
 
-use super::triage_controls_for_folder;
 use super::RowTriageControl;
+use super::triage_controls_for_folder;
 use crate::app::focus::{MailboxFocus, SurfaceFocus};
 use crate::app::modal::ConfirmationModal;
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
@@ -38,10 +36,7 @@ impl AppState {
     }
 
     pub(in crate::app) fn handle_mailbox_focus_row_move(&mut self, delta: isize) -> Task<Message> {
-        if self.shutting_down
-            || self.modal.is_some()
-            || self.mailbox.floating_menu.is_some()
-        {
+        if self.shutting_down || self.modal.is_some() || self.mailbox.floating_menu.is_some() {
             return Task::none();
         }
         self.mailbox.heading_focused = false;
@@ -51,17 +46,13 @@ impl AppState {
             }
             self.restored_focus = None;
             let len = self.mailbox.draft_page.rows.len();
-            let next_idx = match self
-                .mailbox
-                .focused_draft_row
-                .as_ref()
-                .and_then(|id| {
-                    self.mailbox
-                        .draft_page
-                        .rows
-                        .iter()
-                        .position(|row| &row.draft_id == id)
-                }) {
+            let next_idx = match self.mailbox.focused_draft_row.as_ref().and_then(|id| {
+                self.mailbox
+                    .draft_page
+                    .rows
+                    .iter()
+                    .position(|row| &row.draft_id == id)
+            }) {
                 Some(cur) => ((cur as isize) + delta).rem_euclid(len as isize) as usize,
                 None => {
                     if delta >= 0 {
@@ -84,12 +75,13 @@ impl AppState {
         }
         self.restored_focus = None;
         let len = self.mailbox.page.rows.len();
-        let next_idx = match self
-            .mailbox
-            .focused_thread_row
-            .as_ref()
-            .and_then(|id| self.mailbox.page.rows.iter().position(|r| &r.thread_id == id))
-        {
+        let next_idx = match self.mailbox.focused_thread_row.as_ref().and_then(|id| {
+            self.mailbox
+                .page
+                .rows
+                .iter()
+                .position(|r| &r.thread_id == id)
+        }) {
             Some(cur) => ((cur as isize) + delta).rem_euclid(len as isize) as usize,
             None => {
                 if delta >= 0 {
@@ -127,12 +119,13 @@ impl AppState {
                     .focused_draft_row
                     .clone()
                     .expect("focused draft row");
-                self.surface_focus = Some(SurfaceFocus::Mailbox(if self.mailbox.focused_draft_discard
-                {
-                    MailboxFocus::DraftDiscard(draft_id)
-                } else {
-                    MailboxFocus::DraftRow(draft_id)
-                }));
+                self.surface_focus = Some(SurfaceFocus::Mailbox(
+                    if self.mailbox.focused_draft_discard {
+                        MailboxFocus::DraftDiscard(draft_id)
+                    } else {
+                        MailboxFocus::DraftRow(draft_id)
+                    },
+                ));
             }
             return Task::none();
         }
@@ -142,7 +135,11 @@ impl AppState {
         let controls = triage_controls_for_folder(self.mailbox.folder);
         if controls.is_empty() {
             self.mailbox.focused_triage_control = None;
-            let thread_id = self.mailbox.focused_thread_row.clone().expect("focused row");
+            let thread_id = self
+                .mailbox
+                .focused_thread_row
+                .clone()
+                .expect("focused row");
             self.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::Row(thread_id)));
             return Task::none();
         }
@@ -162,7 +159,11 @@ impl AppState {
             }
         };
         self.mailbox.focused_triage_control = Some(controls[next_idx]);
-        let thread_id = self.mailbox.focused_thread_row.clone().expect("focused row");
+        let thread_id = self
+            .mailbox
+            .focused_thread_row
+            .clone()
+            .expect("focused row");
         self.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::RowTriage(
             thread_id,
             controls[next_idx],
@@ -221,7 +222,11 @@ impl AppState {
             ),
             RowTriageControl::Delete => {
                 if self.mailbox.folder == StandardFolder::Trash {
-                    self.handle_request_expunge_from_trash(row.account_id, row.thread_id, row.subject)
+                    self.handle_request_expunge_from_trash(
+                        row.account_id,
+                        row.thread_id,
+                        row.subject,
+                    )
                 } else {
                     self.handle_thread_triage_requested(
                         row.account_id,
@@ -426,8 +431,7 @@ impl AppState {
             let removed = self.mailbox.page.rows.remove(pos);
             self.mailbox.page.total_count = self.mailbox.page.total_count.saturating_sub(1);
             if removed.is_unread {
-                self.mailbox.page.unread_count =
-                    self.mailbox.page.unread_count.saturating_sub(1);
+                self.mailbox.page.unread_count = self.mailbox.page.unread_count.saturating_sub(1);
             }
             let clamped = super::MailboxListState::clamp_page_for(
                 self.mailbox.current_page,

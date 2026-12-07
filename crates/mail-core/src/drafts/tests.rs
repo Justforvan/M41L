@@ -2,9 +2,7 @@ use super::{
     MAX_REFERENCES, MAX_REFERENCES_BYTES, build_forward_body, build_references, forward_subject,
     match_identity, reply_seed, reply_subject,
 };
-use crate::domain::{
-    AccountId, MessageId, SenderIdentity, SenderIdentityId, StandardFolder,
-};
+use crate::domain::{AccountId, MessageId, SenderIdentity, SenderIdentityId, StandardFolder};
 use crate::store::DraftSeedSource;
 
 fn identity(name: &str, email: &str, is_default: bool) -> SenderIdentity {
@@ -27,11 +25,12 @@ fn source() -> DraftSeedSource {
             String::from("me@example.com"),
             String::from("team@example.com"),
         ],
-        cc_addresses: vec![String::from("boss@example.com"), String::from("ME@example.com")],
+        cc_addresses: vec![
+            String::from("boss@example.com"),
+            String::from("ME@example.com"),
+        ],
         delivered_to: Some(String::from("me@example.com")),
-        reply_to: Some(String::from(
-            "reply-one@example.com, reply-two@example.com",
-        )),
+        reply_to: Some(String::from("reply-one@example.com, reply-two@example.com")),
         rfc_message_id: Some(String::from("source@example.com")),
         references: vec![
             String::from("root@example.com"),

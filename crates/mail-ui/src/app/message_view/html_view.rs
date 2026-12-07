@@ -79,17 +79,15 @@ pub(crate) fn prepare_html_session_blocking(
             );
             "html_prepare_failed"
         })?;
-        let mut session =
-            EmailDocumentSession::from_prepared(prepared, RenderTheme::default()).map_err(
-                |err| {
-                    tracing::warn!(
-                        target: "mail_ui::html_render",
-                        error = %err,
-                        "html_session_degraded_to_plain"
-                    );
-                    "html_session_failed"
-                },
-            )?;
+        let mut session = EmailDocumentSession::from_prepared(prepared, RenderTheme::default())
+            .map_err(|err| {
+                tracing::warn!(
+                    target: "mail_ui::html_render",
+                    error = %err,
+                    "html_session_degraded_to_plain"
+                );
+                "html_session_failed"
+            })?;
         session.set_cid_blobs(cid_blobs);
         Ok(session)
     })
@@ -283,14 +281,12 @@ fn view_block<'a>(
                 });
             let quoted = row![
                 bar,
-                container(inner)
-                    .width(Fill)
-                    .padding(Padding {
-                        top: tokens::SPACE_1,
-                        bottom: tokens::SPACE_1,
-                        left: tokens::SPACE_3,
-                        right: 0.0,
-                    }),
+                container(inner).width(Fill).padding(Padding {
+                    top: tokens::SPACE_1,
+                    bottom: tokens::SPACE_1,
+                    left: tokens::SPACE_3,
+                    right: 0.0,
+                }),
             ]
             .width(Fill);
             Some(quoted.into())
@@ -312,9 +308,9 @@ fn view_block<'a>(
                     marker_el,
                     view_blocks(item_blocks, prepared, depth + 1, max_image_width)
                 ]
-                    .spacing(tokens::SPACE_2)
-                    .align_y(Alignment::Start)
-                    .width(Fill);
+                .spacing(tokens::SPACE_2)
+                .align_y(Alignment::Start)
+                .width(Fill);
                 list_col = list_col.push(item_row);
             }
             Some(
@@ -384,23 +380,13 @@ fn view_block<'a>(
                 && let Some(handle) = prepared.cid_handles.get(cid_key)
             {
                 let img = image(handle.clone()).width(Length::Shrink);
-                return Some(
-                    container(img)
-                        .max_width(max_image_width)
-                        .clip(true)
-                        .into(),
-                );
+                return Some(container(img).max_width(max_image_width).clip(true).into());
             }
             if let Some(url) = remote_url.as_deref()
                 && let Some(handle) = prepared.remote_handles.get(url)
             {
                 let img = image(handle.clone()).width(Length::Shrink);
-                return Some(
-                    container(img)
-                        .max_width(max_image_width)
-                        .clip(true)
-                        .into(),
-                );
+                return Some(container(img).max_width(max_image_width).clip(true).into());
             }
             if !alt.is_empty() {
                 return Some(

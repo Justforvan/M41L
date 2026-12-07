@@ -10,8 +10,8 @@ use mail_core::domain::{AccountId, MessageId};
 use mail_render::document::EmailDocumentSession;
 use mail_render::links::{ValidatedLink, validate_hyperlink};
 
-use super::html_view::{self, MessageHtmlState, PreparedHtmlSession};
 use super::BROWSER_FALLBACK_NOTICE;
+use super::html_view::{self, MessageHtmlState, PreparedHtmlSession};
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
 
 /// Calm per-message notice shown when a `Load images` request returns zero validated images
@@ -125,7 +125,10 @@ impl AppState {
             || self.modal.is_some()
             || self.surface != ActiveSurface::MessageView
             || self.message_view.allow_remote_images.contains(&message_id)
-            || self.message_view.loading_remote_images.contains(&message_id)
+            || self
+                .message_view
+                .loading_remote_images
+                .contains(&message_id)
         {
             return Task::none();
         }
@@ -212,17 +215,12 @@ impl AppState {
     /// Exports the latest HTML message in the viewed thread as a CSP-hardened snapshot in `tmp/`
     /// and opens it in the user's default browser in 1 click.
     pub(in crate::app) fn handle_open_in_browser(&mut self) -> Task<Message> {
-        if self.shutting_down
-            || self.modal.is_some()
-            || self.surface != ActiveSurface::MessageView
+        if self.shutting_down || self.modal.is_some() || self.surface != ActiveSurface::MessageView
         {
             return Task::none();
         }
-        let Some((account_id, message_id, raw_html)) = self
-            .message_view
-            .detail
-            .as_ref()
-            .and_then(|detail| {
+        let Some((account_id, message_id, raw_html)) =
+            self.message_view.detail.as_ref().and_then(|detail| {
                 detail.messages.iter().rev().find_map(|m| {
                     let html = m.raw_html.as_deref().filter(|h| !h.trim().is_empty())?;
                     Some((m.account_id.clone(), m.message_id.clone(), html.to_owned()))

@@ -34,7 +34,9 @@ impl AppState {
         folder: StandardFolder,
         preserve_modal: bool,
     ) -> Task<Message> {
-        if self.shutting_down || (!preserve_modal && self.modal.is_some()) || self.onboarding_saving()
+        if self.shutting_down
+            || (!preserve_modal && self.modal.is_some())
+            || self.onboarding_saving()
         {
             return Task::none();
         }
@@ -187,15 +189,13 @@ impl AppState {
                 // If opening from a state not already marked read in MailboxList, mark unread
                 // messages in the active folder read once per thread open. QuickReply Drafts
                 // entries suppress this so recovery never changes read state.
-                if !self.message_view.auto_marked_read
-                    && !self.message_view.suppress_auto_mark_read
+                if !self.message_view.auto_marked_read && !self.message_view.suppress_auto_mark_read
                 {
                     self.message_view.auto_marked_read = true;
                     let has_folder_unread = folder != StandardFolder::Drafts
-                        && detail
-                            .messages
-                            .iter()
-                            .any(|m| m.is_unread && is_in_flag_triage_scope(m.standard_folder, folder));
+                        && detail.messages.iter().any(|m| {
+                            m.is_unread && is_in_flag_triage_scope(m.standard_folder, folder)
+                        });
                     if has_folder_unread {
                         for msg in &mut detail.messages {
                             if is_in_flag_triage_scope(msg.standard_folder, folder) {
@@ -243,11 +243,17 @@ impl AppState {
                                 msg.raw_plain.clone(),
                             ));
                         }
-                    } else if !self.message_view.body_statuses.contains_key(&msg.message_id) {
-                        tasks.push(self.spawn_fetch_body_task(
-                            msg.account_id.clone(),
-                            msg.message_id.clone(),
-                        ));
+                    } else if !self
+                        .message_view
+                        .body_statuses
+                        .contains_key(&msg.message_id)
+                    {
+                        tasks.push(
+                            self.spawn_fetch_body_task(
+                                msg.account_id.clone(),
+                                msg.message_id.clone(),
+                            ),
+                        );
                     }
                 }
 
@@ -349,8 +355,7 @@ impl AppState {
                     msg.snippet = fetched.snippet;
                     msg.has_attachments = fetched.has_attachments;
                     msg.attachments = fetched.attachments;
-                    if let Some(raw_html) =
-                        msg.raw_html.as_deref().filter(|h| !h.trim().is_empty())
+                    if let Some(raw_html) = msg.raw_html.as_deref().filter(|h| !h.trim().is_empty())
                     {
                         html_prep_args = Some((
                             msg.account_id.clone(),
@@ -362,12 +367,8 @@ impl AppState {
                 if let Some((account_id, raw_html, raw_plain)) = html_prep_args
                     && !self.message_view.html_states.contains_key(&message_id)
                 {
-                    return self.spawn_prepare_html_task(
-                        account_id,
-                        message_id,
-                        raw_html,
-                        raw_plain,
-                    );
+                    return self
+                        .spawn_prepare_html_task(account_id, message_id, raw_html, raw_plain);
                 }
             }
             Err(BodyFetchError::Offline) => {
@@ -388,9 +389,7 @@ impl AppState {
         &mut self,
         action: ThreadTriageAction,
     ) -> Task<Message> {
-        if self.surface != ActiveSurface::MessageView
-            || self.shutting_down
-            || self.modal.is_some()
+        if self.surface != ActiveSurface::MessageView || self.shutting_down || self.modal.is_some()
         {
             return Task::none();
         }
@@ -409,7 +408,8 @@ impl AppState {
             return Task::none();
         }
         let opens_modal = action == ThreadTriageAction::ExpungeFromTrash
-            || (action == ThreadTriageAction::MoveToTrash && active_folder == StandardFolder::Trash);
+            || (action == ThreadTriageAction::MoveToTrash
+                && active_folder == StandardFolder::Trash);
         let exits_immediately = matches!(
             action,
             ThreadTriageAction::ArchiveThreadInboxOnly
@@ -417,8 +417,8 @@ impl AppState {
                 | ThreadTriageAction::MarkNotJunk
         ) && !opens_modal;
         if (opens_modal || exits_immediately)
-            && let Some(task) = self
-                .flush_quick_reply_before(QuickReplyLeave::Triage(action), exits_immediately)
+            && let Some(task) =
+                self.flush_quick_reply_before(QuickReplyLeave::Triage(action), exits_immediately)
         {
             return task;
         }

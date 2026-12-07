@@ -3,8 +3,8 @@ use std::time::Duration;
 use iced::widget::text_editor;
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
-    AccountId, AccountRemovalInspection, AddAccountRequest, MessageId, ProviderKind, StandardFolder,
-    ThreadId, TlsMode,
+    AccountId, AccountRemovalInspection, AddAccountRequest, MessageId, ProviderKind,
+    StandardFolder, ThreadId, TlsMode,
 };
 use mail_core::service::CoreEvent;
 
@@ -327,19 +327,12 @@ async fn deep_link_saves_a_dirty_composer_before_opening_the_thread() {
     ));
     assert!(state.composer.as_ref().expect("composer").dirty);
 
-    let save_task = state.handle_deep_link_open(
-        account_id.clone(),
-        thread_id.clone(),
-        StandardFolder::Inbox,
-    );
+    let save_task =
+        state.handle_deep_link_open(account_id.clone(), thread_id.clone(), StandardFolder::Inbox);
     assert!(state.composer.is_some(), "composer stays while saving");
     assert_eq!(
         state.deep_link_open,
-        Some((
-            account_id.clone(),
-            thread_id.clone(),
-            StandardFolder::Inbox
-        ))
+        Some((account_id.clone(), thread_id.clone(), StandardFolder::Inbox))
     );
     let saved = drive_output(save_task).await;
     let _ = state.update(saved);
@@ -404,10 +397,7 @@ async fn deep_link_saves_a_dirty_composer_behind_an_open_modal() {
 
     assert!(state.modal.is_some(), "an open modal must stay untouched");
     assert_eq!(state.surface, ActiveSurface::MessageView);
-    assert_eq!(
-        state.message_view.thread_id.as_ref(),
-        Some(&target_thread)
-    );
+    assert_eq!(state.message_view.thread_id.as_ref(), Some(&target_thread));
     let conn = rusqlite::Connection::open(paths.db_path()).expect("open db");
     let subject: String = conn
         .query_row(
@@ -555,8 +545,7 @@ async fn open_thread_foregrounds_the_window_alongside_its_lookup() {
 
 #[tokio::test]
 async fn ipc_dispatch_emits_focus_open_thread_and_ignores_malformed_frames() {
-    let (root, _paths, _creds, core) =
-        boot_test_core("ui-ipc-dispatch", Ok(()), Ok(())).await;
+    let (root, _paths, _creds, core) = boot_test_core("ui-ipc-dispatch", Ok(()), Ok(())).await;
     let mut control_rx = core
         .take_control_receiver()
         .await
@@ -604,11 +593,8 @@ async fn deep_link_opens_an_inbox_thread_while_the_mailbox_shows_junk() {
     );
     state.mailbox.folder = StandardFolder::Junk;
 
-    let _ = state.handle_deep_link_open(
-        account_id.clone(),
-        thread_id.clone(),
-        StandardFolder::Inbox,
-    );
+    let _ =
+        state.handle_deep_link_open(account_id.clone(), thread_id.clone(), StandardFolder::Inbox);
 
     assert_eq!(state.surface, ActiveSurface::MessageView);
     assert_eq!(state.message_view.thread_id.as_ref(), Some(&thread_id));
@@ -692,11 +678,8 @@ async fn deep_link_flushes_a_dirty_quick_reply_on_the_same_thread() {
         .draft_id
         .clone();
 
-    let save_task = state.handle_deep_link_open(
-        account_id.clone(),
-        thread_id.clone(),
-        StandardFolder::Inbox,
-    );
+    let save_task =
+        state.handle_deep_link_open(account_id.clone(), thread_id.clone(), StandardFolder::Inbox);
     assert!(save_task.units() > 0, "dirty quick reply must flush first");
     assert_eq!(state.message_view.thread_id.as_ref(), Some(&thread_id));
     let saved = drive_output(save_task).await;
@@ -738,11 +721,8 @@ async fn deep_link_discards_a_clean_new_composer_and_opens_the_thread() {
     let _ = state.update(created);
     let draft_id = state.composer.as_ref().expect("composer").draft_id.clone();
 
-    let discard_task = state.handle_deep_link_open(
-        account_id.clone(),
-        thread_id.clone(),
-        StandardFolder::Inbox,
-    );
+    let discard_task =
+        state.handle_deep_link_open(account_id.clone(), thread_id.clone(), StandardFolder::Inbox);
     let discarded = drive_output(discard_task).await;
     let _ = state.update(discarded);
 
@@ -788,11 +768,8 @@ async fn deep_link_save_failure_keeps_the_composer_and_clears_the_pending_target
     ));
     let save_seq = state.composer.as_ref().expect("composer").save_seq;
 
-    let _ = state.handle_deep_link_open(
-        account_id.clone(),
-        thread_id.clone(),
-        StandardFolder::Inbox,
-    );
+    let _ =
+        state.handle_deep_link_open(account_id.clone(), thread_id.clone(), StandardFolder::Inbox);
     let _ = state.update(Message::ComposerSaved(
         draft_id.clone(),
         save_seq,

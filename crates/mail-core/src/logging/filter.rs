@@ -9,7 +9,10 @@ use super::RESTRICTED_CRATE_TARGETS;
 pub fn build_env_filter(rust_log: Option<&str>) -> EnvFilter {
     let mut kept_parts: Vec<String> = Vec::new();
     let mut exact_restricted_set = [false; RESTRICTED_CRATE_TARGETS.len()];
-    let raw = rust_log.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("info");
+    let raw = rust_log
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("info");
 
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         // Drop span/field directives (`[span]=trace`) so dynamic scopes cannot elevate restricted crates.

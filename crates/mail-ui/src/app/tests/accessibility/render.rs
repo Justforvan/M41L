@@ -63,7 +63,10 @@ fn all_surfaces_render_at_640_without_panicking() {
     let _ = state.view();
 
     // New Message composer.
-    let _ = state.open_composer(Some(account_id.clone()), mail_core::domain::DraftPrefill::Compose);
+    let _ = state.open_composer(
+        Some(account_id.clone()),
+        mail_core::domain::DraftPrefill::Compose,
+    );
     assert_eq!(state.surface, ActiveSurface::Composer);
     let _ = state.view();
 
@@ -77,9 +80,8 @@ fn all_surfaces_render_at_640_without_panicking() {
         account.display_name =
             String::from("A very long personal account display name that must wrap or clip");
     }
-    state.mailbox.floating_menu = Some(crate::app::mailbox_list::FloatingMenu::AccountPopover {
-        highlighted: 0,
-    });
+    state.mailbox.floating_menu =
+        Some(crate::app::mailbox_list::FloatingMenu::AccountPopover { highlighted: 0 });
     state.surface = ActiveSurface::MailboxList;
     let _ = state.view();
     state.mailbox.floating_menu = None;
@@ -96,8 +98,7 @@ fn focused_stops_render_and_loading_has_no_tick_subscription() {
         .enable_all()
         .build()
         .expect("rt");
-    let (root, _paths, _creds, core) =
-        rt.block_on(boot_test_core("surface-ring", Ok(()), Ok(())));
+    let (root, _paths, _creds, core) = rt.block_on(boot_test_core("surface-ring", Ok(()), Ok(())));
     let mut snap = rt.block_on(core.snapshot()).expect("snap");
     let account = dummy_account();
     let account_id = account.account_id.clone();
@@ -128,7 +129,10 @@ fn focused_stops_render_and_loading_has_no_tick_subscription() {
     state.message_view.loading = true;
     let _ = state.view();
     let recipes = subscription::into_recipes(state.subscription()).len();
-    assert_eq!(recipes, 5, "loading state must not add an animation subscription");
+    assert_eq!(
+        recipes, 5,
+        "loading state must not add an animation subscription"
+    );
 
     let _ = state.update(Message::WindowResized(iced::Size::new(1040.0, 720.0)));
     assert_eq!(
