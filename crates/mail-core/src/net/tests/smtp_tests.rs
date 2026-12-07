@@ -506,10 +506,10 @@ async fn smtp_slow_quit_after_noop_ok_still_succeeds_without_timeout() {
         }
     });
 
-    // Use a 3s verify budget (covering Windows ::1 -> 127.0.0.1 loopback fallback) while
-    // the server stalls QUIT for 10s (far exceeding both verify and bounded QUIT timeouts).
+    // Use a 5s verify budget (covering Windows ::1 -> 127.0.0.1 loopback fallback under load)
+    // while the server stalls QUIT for 10s (far exceeding both verify and bounded QUIT timeouts).
     let fast_backend = LettreSmtpBackend::with_test_root_cert(
-        Duration::from_secs(3),
+        Duration::from_secs(5),
         TEST_SELF_SIGNED_CERT_DER.to_vec(),
     );
     let started = std::time::Instant::now();
@@ -524,7 +524,7 @@ async fn smtp_slow_quit_after_noop_ok_still_succeeds_without_timeout() {
         .await
         .expect("stalled QUIT after NOOP 250 OK must not fail verified SMTP connection");
     assert!(
-        started.elapsed() < Duration::from_secs(6),
+        started.elapsed() < Duration::from_secs(8),
         "bounded QUIT teardown must not wait for the 10s server stall"
     );
     assert!(

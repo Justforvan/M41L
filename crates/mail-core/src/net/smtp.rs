@@ -8,9 +8,9 @@ use std::time::Duration;
 use lettre::address::{Address, Envelope};
 use lettre::transport::smtp::PoolConfig;
 use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, DEFAULT_MECHANISMS};
-#[cfg(test)]
-use lettre::transport::smtp::client::Certificate;
 use lettre::transport::smtp::client::{AsyncSmtpConnection, Tls, TlsParameters};
+#[cfg(test)]
+use lettre::transport::smtp::client::{Certificate, CertificateStore};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::transport::smtp::response::{Category, Detail, Severity};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
@@ -153,6 +153,7 @@ impl LettreSmtpBackend {
             let cert = Certificate::from_der(cert_der.clone())
                 .map_err(|err| map_lettre_error(&err, true, tls_mode, host.to_owned(), port))?;
             return TlsParameters::builder(host.to_owned())
+                .certificate_store(CertificateStore::None)
                 .add_root_certificate(cert)
                 .build_rustls()
                 .map_err(|err| map_lettre_error(&err, true, tls_mode, host.to_owned(), port));

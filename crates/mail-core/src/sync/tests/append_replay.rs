@@ -449,6 +449,13 @@ async fn append_lookup_failure_defers_without_appending_a_duplicate() {
         state.fail_header_search = true;
     }
 
+    {
+        let conn = harness.db();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .expect("busy");
+        seed_local_sent_row(&conn, &harness.acct_id, "Local sent body");
+    }
+
     let outbox_id = OutboxId::new_v7();
     let eml = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Local sent subject\r\nMessage-ID: <local-sent@example.com>\r\n\r\nBody\r\n";
     seed_pending_append(&harness, &outbox_id, Some(LOCAL_MESSAGE_ID), eml);
