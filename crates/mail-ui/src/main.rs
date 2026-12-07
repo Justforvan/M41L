@@ -96,7 +96,9 @@ impl iced::Executor for SharedTokioExecutor {
 
 fn main() -> iced::Result {
     // Parse the toast/second-instance deep link before touching logs, paths, or SQLite.
-    let launch_intent = ipc::launch_intent_from_args(std::env::args().skip(1));
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let toast_activated = notifications::is_toast_activated_args(&cli_args);
+    let launch_intent = ipc::launch_intent_from_args(cli_args);
 
     // Install ring as the sole rustls crypto provider before any TLS or async work.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -111,7 +113,12 @@ fn main() -> iced::Result {
         Ok(guard) => guard,
         Err(SingleInstanceError::AlreadyRunning) => {
             // The primary owns SQLite; forward one frame if it is reachable and exit silently.
-            let _ = ipc::forward_launch_intent(&launch_intent);
+            if toast_activated && matches!(launch_intent, LaunchIntent::Focus) {
+                notifications::forward_toast_activation_from_secondary();
+            } else {
+                notifications::allow_set_foreground_window();
+                let _ = ipc::forward_launch_intent(&launch_intent);
+            }
             return Ok(());
         }
         Err(err) => {
@@ -171,7 +178,7 @@ fn main() -> iced::Result {
             None
         }
     };
-    core.install_notifier(notifications::spawn_notifier());
+    core.install_notifier(notifications::spawn_notifier(Arc::clone(&core)));
     match launch_intent {
         LaunchIntent::Focus => core.emit_focus(),
         LaunchIntent::OpenThread(thread_id) => core.emit_open_thread(thread_id),
