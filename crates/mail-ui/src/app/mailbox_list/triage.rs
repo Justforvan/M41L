@@ -12,6 +12,7 @@ use super::triage_controls_for_folder;
 use crate::app::focus::{MailboxFocus, SurfaceFocus};
 use crate::app::modal::ConfirmationModal;
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
+use crate::theme::tokens;
 
 impl AppState {
     pub(in crate::app) fn handle_thread_row_hovered(
@@ -68,7 +69,13 @@ impl AppState {
             self.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::DraftRow(
                 self.mailbox.focused_draft_row.clone().expect("draft row"),
             )));
-            return Task::none();
+            return operation::scroll_to(
+                self.mailbox.scrollable_id.clone(),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some((next_idx as f32) * tokens::THREAD_ROW_STRIDE),
+                },
+            );
         }
         if self.mailbox.page.rows.is_empty() {
             return Task::none();
@@ -99,7 +106,13 @@ impl AppState {
                 .clone()
                 .expect("focused row"),
         )));
-        Task::none()
+        operation::scroll_to(
+            self.mailbox.scrollable_id.clone(),
+            AbsoluteOffset {
+                x: None,
+                y: Some((next_idx as f32) * tokens::THREAD_ROW_STRIDE),
+            },
+        )
     }
 
     pub(in crate::app) fn handle_mailbox_focus_triage_move(

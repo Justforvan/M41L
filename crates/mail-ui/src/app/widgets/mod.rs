@@ -20,9 +20,9 @@ pub(super) use self::inputs::{
     input_style, pick_list_menu_style, pick_list_style, tls_mode_row, toggle_switch,
 };
 pub(super) use self::styles::{
-    IconButtonStyle, focus_ring, icon_tooltip_style, quiet_scrollbar_style,
+    IconButtonStyle, focus_ring, focus_ring_pill, icon_tooltip_style, quiet_scrollbar_style,
     quiet_vertical_scrollbar, send_pill, tooltip_icon_button, view_loading_status,
 };
 // Style probes used by in-crate widget tests keep their historical `widgets::` path.
 #[allow(unused_imports)]
-pub(super) use self::styles::focus_ring_style;
+pub(super) use self::styles::{focus_ring_pill_style, focus_ring_style};

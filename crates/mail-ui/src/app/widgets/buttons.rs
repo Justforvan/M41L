@@ -77,7 +77,7 @@ pub(in crate::app) fn primary_pill_style(status: button::Status) -> button::Styl
     match status {
         button::Status::Disabled => button::Style {
             background: Some(Background::Color(tokens::SURFACE_WELL)),
-            text_color: tokens::INK_MUTED,
+            text_color: tokens::INK_SECONDARY,
             border: Border {
                 color: tokens::BORDER_CONTROL,
                 width: tokens::HAIRLINE_WIDTH,
@@ -143,11 +143,7 @@ pub(in crate::app) fn secondary_button_style(status: button::Status) -> button::
     }
 }
 
-pub(in crate::app) fn icon_button_style(
-    active: bool,
-    focused: bool,
-    status: button::Status,
-) -> button::Style {
+pub(in crate::app) fn icon_button_style(active: bool, status: button::Status) -> button::Style {
     let (background, border_color, border_width, text_color) = if active {
         (
             Some(Background::Color(tokens::PRIMARY_SOFT)),
@@ -167,11 +163,6 @@ pub(in crate::app) fn icon_button_style(
             button::Status::Disabled => (None, Color::TRANSPARENT, 0.0, tokens::INK_MUTED),
         }
     };
-    let (border_color, border_width) = if focused && status != button::Status::Disabled {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-    } else {
-        (border_color, border_width)
-    };
 
     button::Style {
         background,
@@ -188,7 +179,6 @@ pub(in crate::app) fn icon_button_style(
 
 pub(in crate::app) fn triage_icon_button_style(
     active: bool,
-    focused: bool,
     status: button::Status,
 ) -> button::Style {
     let (background, text_color) = match status {
@@ -210,18 +200,13 @@ pub(in crate::app) fn triage_icon_button_style(
         ),
         button::Status::Disabled => (None, tokens::INK_MUTED),
     };
-    let (border_color, border_width) = if focused && status != button::Status::Disabled {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-    } else {
-        (Color::TRANSPARENT, 0.0)
-    };
 
     button::Style {
         background,
         text_color,
         border: Border {
-            color: border_color,
-            width: border_width,
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: tokens::RADIUS_SM.into(),
         },
         shadow: Shadow::default(),
@@ -229,10 +214,7 @@ pub(in crate::app) fn triage_icon_button_style(
     }
 }
 
-pub(in crate::app) fn danger_icon_button_style(
-    focused: bool,
-    status: button::Status,
-) -> button::Style {
+pub(in crate::app) fn danger_icon_button_style(status: button::Status) -> button::Style {
     let (background, text_color) = match status {
         button::Status::Hovered | button::Status::Pressed => {
             (Some(Background::Color(tokens::DANGER_SOFT)), tokens::DANGER)
@@ -240,18 +222,13 @@ pub(in crate::app) fn danger_icon_button_style(
         button::Status::Active => (None, tokens::DANGER),
         button::Status::Disabled => (None, tokens::INK_MUTED),
     };
-    let (border_color, border_width) = if focused && status != button::Status::Disabled {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-    } else {
-        (Color::TRANSPARENT, 0.0)
-    };
 
     button::Style {
         background,
         text_color,
         border: Border {
-            color: border_color,
-            width: border_width,
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: tokens::RADIUS_SM.into(),
         },
         shadow: Shadow::default(),
@@ -271,25 +248,20 @@ pub(in crate::app) fn modal_cancel_button_style(
     style
 }
 
-pub(in crate::app) fn danger_pill_style(focused: bool, status: button::Status) -> button::Style {
+pub(in crate::app) fn danger_pill_style(status: button::Status) -> button::Style {
     let background = match status {
         button::Status::Hovered | button::Status::Pressed | button::Status::Disabled => {
             tokens::DANGER_STRONG
         }
         button::Status::Active => tokens::DANGER,
     };
-    let (border_color, border_width) = if focused && status != button::Status::Disabled {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-    } else {
-        (Color::TRANSPARENT, 0.0)
-    };
 
     button::Style {
         background: Some(Background::Color(background)),
         text_color: tokens::ON_PRIMARY,
         border: Border {
-            color: border_color,
-            width: border_width,
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: tokens::RADIUS_FULL.into(),
         },
         shadow: Shadow::default(),

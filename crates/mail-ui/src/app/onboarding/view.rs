@@ -17,14 +17,14 @@ use super::session::{
 };
 use crate::app::focus::{
     ONBOARDING_EMAIL_ID, ONBOARDING_IMAP_HOST_ID, ONBOARDING_IMAP_PASSWORD_ID,
-    ONBOARDING_IMAP_PORT_ID, ONBOARDING_IMAP_USER_ID, ONBOARDING_PASSWORD_ID,
+    ONBOARDING_IMAP_PORT_ID, ONBOARDING_IMAP_USER_ID, ONBOARDING_PASSWORD_ID, ONBOARDING_SCROLL_ID,
     ONBOARDING_SMTP_HOST_ID, ONBOARDING_SMTP_PASSWORD_ID, ONBOARDING_SMTP_PORT_ID,
     ONBOARDING_SMTP_USER_ID, OnboardingFocus, SurfaceFocus,
 };
 use crate::app::widgets::{
-    IconButtonStyle, disclosure_button_style, field_label, focus_ring, hairline_rule,
-    icon_tooltip_style, modal_cancel_button_style, preset_button_style, primary_pill_style,
-    quiet_scrollbar_style, quiet_vertical_scrollbar, tooltip_icon_button,
+    IconButtonStyle, disclosure_button_style, field_label, focus_ring, focus_ring_pill,
+    hairline_rule, icon_tooltip_style, modal_cancel_button_style, preset_button_style,
+    primary_pill_style, quiet_scrollbar_style, quiet_vertical_scrollbar, tooltip_icon_button,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -32,7 +32,6 @@ use crate::theme::{icons, tokens};
 /// Optional trailing tools inside an icon field.
 #[allow(clippy::large_enum_variant)]
 enum Trailing {
-    None,
     Alert,
     Eye {
         visible: bool,
@@ -59,69 +58,88 @@ impl AppState {
             return space().into();
         };
         let gutter_x = tokens::fluid_gutter_x(self.window_width);
+        let chrome_height = tokens::icon_button_size(self.window_width);
 
-        let header = row![
-            self.view_onboarding_header(session),
-            space().width(Fill),
-            text(format!("{}/{}", session.step_index(), session.total()))
-                .size(tokens::LABEL_MD.size)
-                .line_height(tokens::LABEL_MD.line_height)
-                .font(tokens::LABEL_MD.font)
-                .color(tokens::INK_MUTED),
-        ]
-        .align_y(Alignment::Center)
-        .width(Fill);
-
-        let canvas = container(
-            column![header, self.view_onboarding_progress(session)]
-                .spacing(tokens::SPACE_3)
-                .width(Fill),
+        let header = container(
+            row![
+                self.view_onboarding_header(session),
+                space().width(Fill),
+                text(format!("{}/{}", session.step_index(), session.total()))
+                    .size(tokens::LABEL_MD.size)
+                    .line_height(tokens::LABEL_MD.line_height)
+                    .font(tokens::LABEL_MD.font)
+                    .color(tokens::INK_MUTED),
+            ]
+            .align_y(Alignment::Center)
+            .width(Fill),
         )
         .width(Fill)
-        .max_width(tokens::CANVAS_MAX_AUTH);
+        .height(Length::Fixed(chrome_height))
+        .center_y(Length::Fixed(chrome_height));
 
-        let body = container(self.view_onboarding_body(session))
-            .width(Fill)
-            .max_width(tokens::CANVAS_MAX_AUTH)
-            .padding(Padding {
-                top: tokens::SPACE_2,
-                bottom: tokens::SPACE_6,
-                left: gutter_x,
-                right: gutter_x + tokens::SPACE_3,
-            })
-            .center_x(Fill);
+        let header_block = column![header, self.view_onboarding_progress(session)]
+            .spacing(tokens::SPACE_3)
+            .width(Fill);
 
-        let footer = container(self.view_onboarding_footer(session))
+        let body_slot: Element<'_, Message> = if matches!(session.step, Step::Welcome | Step::Done)
+            && self.mailbox.viewport_height >= 500.0
+        {
+            container(self.view_onboarding_body(session))
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .into()
+        } else {
+            scrollable(
+                container(self.view_onboarding_body(session))
+                    .width(Fill)
+                    .padding(Padding {
+                        top: tokens::SPACE_6,
+                        bottom: tokens::SPACE_6,
+                        left: 0.0,
+                        right: tokens::SPACE_3,
+                    }),
+            )
+            .id(iced::widget::Id::new(ONBOARDING_SCROLL_ID))
             .width(Fill)
-            .max_width(tokens::CANVAS_MAX_AUTH)
+            .height(Fill)
+            .direction(quiet_vertical_scrollbar())
+            .style(|_theme, status| quiet_scrollbar_style(status))
+            .into()
+        };
+
+        let footer_block = container(self.view_onboarding_footer(session))
+            .width(Fill)
             .padding(Padding {
-                top: tokens::SPACE_3,
+                top: tokens::SPACE_4,
+                bottom: 0.0,
+                left: 0.0,
+                right: 0.0,
+            });
+
+        let stage = container(
+            column![header_block, body_slot, footer_block]
+                .width(Fill)
+                .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .max_width(tokens::CANVAS_MAX_AUTH)
+        .max_height(660.0);
+
+        container(stage)
+            .width(Fill)
+            .height(Fill)
+            .padding(Padding {
+                top: tokens::CANVAS_GUTTER_TOP,
                 bottom: tokens::SPACE_6,
                 left: gutter_x,
                 right: gutter_x,
             })
-            .center_x(Fill);
-
-        column![
-            container(canvas)
-                .width(Fill)
-                .padding(Padding {
-                    top: tokens::CANVAS_GUTTER_TOP,
-                    bottom: tokens::SPACE_3,
-                    left: gutter_x,
-                    right: gutter_x,
-                })
-                .center_x(Fill),
-            scrollable(body)
-                .width(Fill)
-                .height(Fill)
-                .direction(quiet_vertical_scrollbar())
-                .style(|_theme, status| quiet_scrollbar_style(status)),
-            footer,
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into()
+            .center_x(Fill)
+            .center_y(Fill)
+            .into()
     }
 
     fn view_onboarding_header<'a>(
@@ -214,46 +232,74 @@ impl AppState {
             .style(|_theme, _status| svg::Style {
                 color: Some(tokens::PRIMARY),
             });
-        let envelope = icons::icon(icons::IconKind::Envelope, 48.0, tokens::INK_MUTED);
+        let envelope = icons::icon(icons::IconKind::Envelope, 44.0, tokens::INK_MUTED);
         let heading = tooltip(
             text(copy::WELCOME_HEADING)
-                .size(tokens::DISPLAY_LG.size)
-                .line_height(tokens::DISPLAY_LG.line_height)
-                .font(tokens::DISPLAY_LG.font)
+                .size(tokens::HEADLINE_LG.size)
+                .line_height(tokens::HEADLINE_LG.line_height)
+                .font(tokens::HEADLINE_LG.font)
                 .color(tokens::INK_PRIMARY),
             body_text(copy::WELCOME_DESCRIPTION),
             tooltip::Position::Bottom,
         )
         .style(|_theme| icon_tooltip_style());
-        column![
-            container(logo).width(Fill).center_x(Fill),
-            container(envelope).width(Fill).center_x(Fill),
-            heading,
-        ]
-        .spacing(tokens::SPACE_6)
-        .width(Fill)
-        .align_x(Alignment::Center)
-        .into()
+        column![logo, heading, envelope]
+            .spacing(tokens::SPACE_6)
+            .width(Fill)
+            .align_x(Alignment::Center)
+            .into()
     }
 
     fn view_provider<'a>(&'a self, session: &'a OnboardingSession) -> Element<'a, Message> {
+        let icon_size = tokens::icon_button_size(self.window_width);
+        let mut heading_tools = row![tooltip_icon_button(
+            icons::IconKind::Help,
+            icons::ICON_SIZE,
+            icon_size,
+            control_names().provider_help,
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.onboarding_focused(&OnboardingFocus::ProviderHelp),
+            },
+            Some(Message::OnboardingOpenHelp(
+                super::HelpTrigger::ProviderHelp
+            )),
+            tooltip::Position::Bottom,
+        )]
+        .spacing(tokens::SPACE_1)
+        .align_y(Alignment::Center);
+
+        if session.provider_view == ProviderView::CustomServers {
+            heading_tools = heading_tools.push(tooltip_icon_button(
+                icons::IconKind::Grid,
+                icons::ICON_SIZE,
+                icon_size,
+                control_names().back_to_providers,
+                IconButtonStyle::Normal {
+                    active: false,
+                    focused: self.onboarding_focused(&OnboardingFocus::ShowTiles),
+                },
+                Some(Message::OnboardingShowProviderTiles),
+                tooltip::Position::Bottom,
+            ));
+            heading_tools = heading_tools.push(tooltip_icon_button(
+                icons::IconKind::ChevronDown,
+                icons::ICON_SIZE_SM,
+                icon_size,
+                control_names().advanced,
+                IconButtonStyle::Normal {
+                    active: session.custom.advanced_open,
+                    focused: self.onboarding_focused(&OnboardingFocus::AdvancedToggle),
+                },
+                Some(Message::OnboardingToggleAdvanced),
+                tooltip::Position::Bottom,
+            ));
+        }
+
         let heading = row![
             self.heading(session.heading()),
             space().width(Fill),
-            tooltip_icon_button(
-                icons::IconKind::Help,
-                icons::ICON_SIZE,
-                tokens::icon_button_size(self.window_width),
-                control_names().provider_help,
-                IconButtonStyle::Normal {
-                    active: false,
-                    focused: self.onboarding_focused(&OnboardingFocus::ProviderHelp),
-                },
-                Some(Message::OnboardingOpenHelp(
-                    super::HelpTrigger::ProviderHelp
-                )),
-                tooltip::Position::Bottom,
-            ),
+            heading_tools,
         ]
         .align_y(Alignment::Center)
         .width(Fill);
@@ -270,17 +316,17 @@ impl AppState {
     }
 
     fn view_provider_tiles<'a>(&'a self, session: &'a OnboardingSession) -> Element<'a, Message> {
-        let mut rows = column![].spacing(tokens::SPACE_2).width(Fill);
+        let mut rows = column![].spacing(tokens::SPACE_3).width(Fill);
         for pair in mail_core::presets::ALL_PROVIDERS.chunks(2) {
-            let mut grid_row = row![].spacing(tokens::SPACE_2).width(Fill);
+            let mut grid_row = row![].spacing(tokens::SPACE_3).width(Fill);
             for kind in pair {
                 let kind = *kind;
                 let selected = session.provider == kind;
                 let focused = self.onboarding_focused(&OnboardingFocus::ProviderTile(kind));
-                let check = if selected {
-                    icons::icon(icons::IconKind::Check, 16.0, tokens::PRIMARY_STRONG)
+                let check: Element<'_, Message> = if selected {
+                    icons::icon(icons::IconKind::Check, 16.0, tokens::PRIMARY).into()
                 } else {
-                    icons::icon(icons::IconKind::Check, 16.0, Color::TRANSPARENT)
+                    space().width(16.0).height(16.0).into()
                 };
                 let tile = button(
                     container(
@@ -288,29 +334,35 @@ impl AppState {
                             row![space().width(Fill), check]
                                 .width(Fill)
                                 .align_y(Alignment::Center),
+                            space().height(Fill),
                             text(copy::provider_label(kind))
                                 .size(tokens::HEADLINE_SM.size)
                                 .line_height(tokens::HEADLINE_SM.line_height)
                                 .font(tokens::HEADLINE_SM.font)
                                 .color(tokens::INK_PRIMARY),
                         ]
-                        .spacing(tokens::SPACE_2)
-                        .width(Fill),
+                        .width(Fill)
+                        .height(Fill),
                     )
                     .width(Fill)
+                    .height(Fill)
                     .padding(tokens::SPACE_4),
                 )
+                .padding(0)
                 .width(Fill)
-                .height(Length::Fixed(92.0))
-                .style(move |_theme, status| preset_button_style(selected, focused, status))
+                .height(Length::Fixed(96.0))
+                .style(move |_theme, status| preset_button_style(selected, false, status))
                 .on_press(Message::OnboardingProviderSelected(kind));
                 grid_row = grid_row.push(
-                    tooltip(
-                        tile,
-                        body_text(copy::provider_hint(kind)),
-                        tooltip::Position::Bottom,
+                    container(
+                        tooltip(
+                            focus_ring(tile, focused),
+                            body_text(copy::provider_hint(kind)),
+                            tooltip::Position::Bottom,
+                        )
+                        .style(|_theme| icon_tooltip_style()),
                     )
-                    .style(|_theme| icon_tooltip_style()),
+                    .width(Fill),
                 );
             }
             rows = rows.push(grid_row);
@@ -319,75 +371,40 @@ impl AppState {
     }
 
     fn view_custom_servers<'a>(&'a self, session: &'a OnboardingSession) -> Element<'a, Message> {
-        let grid_button = tooltip_icon_button(
-            icons::IconKind::Grid,
-            icons::ICON_SIZE,
-            tokens::icon_button_size(self.window_width),
-            control_names().back_to_providers,
-            IconButtonStyle::Normal {
-                active: false,
-                focused: self.onboarding_focused(&OnboardingFocus::ShowTiles),
-            },
-            Some(Message::OnboardingShowProviderTiles),
-            tooltip::Position::Bottom,
+        let imap_host = described(
+            self.icon_field(
+                icons::IconKind::Server,
+                session.imap_host_placeholder(),
+                &session.custom.imap_host,
+                false,
+                ONBOARDING_IMAP_HOST_ID,
+                self.onboarding_focused(&OnboardingFocus::ImapHost),
+                session.field_errors.get(SetupField::ImapHost).is_some(),
+                |value| Message::OnboardingCustomHostChanged(SetupProtocol::Imap, value),
+                Trailing::Alert,
+            ),
+            copy::IMAP_HOST,
+            None,
+        );
+        let smtp_host = described(
+            self.icon_field(
+                icons::IconKind::Server,
+                session.smtp_host_placeholder(),
+                &session.custom.smtp_host,
+                false,
+                ONBOARDING_SMTP_HOST_ID,
+                self.onboarding_focused(&OnboardingFocus::SmtpHost),
+                session.field_errors.get(SetupField::SmtpHost).is_some(),
+                |value| Message::OnboardingCustomHostChanged(SetupProtocol::Smtp, value),
+                Trailing::Alert,
+            ),
+            copy::SMTP_HOST,
+            None,
         );
 
-        let hosts = row![
-            described(
-                self.icon_field(
-                    icons::IconKind::Server,
-                    session.imap_host_placeholder(),
-                    &session.custom.imap_host,
-                    false,
-                    ONBOARDING_IMAP_HOST_ID,
-                    self.onboarding_focused(&OnboardingFocus::ImapHost),
-                    session.field_errors.get(SetupField::ImapHost).is_some(),
-                    |value| Message::OnboardingCustomHostChanged(SetupProtocol::Imap, value),
-                    Trailing::None,
-                ),
-                copy::IMAP_HOST,
-                None,
-            ),
-            described(
-                self.icon_field(
-                    icons::IconKind::Server,
-                    session.smtp_host_placeholder(),
-                    &session.custom.smtp_host,
-                    false,
-                    ONBOARDING_SMTP_HOST_ID,
-                    self.onboarding_focused(&OnboardingFocus::SmtpHost),
-                    session.field_errors.get(SetupField::SmtpHost).is_some(),
-                    |value| Message::OnboardingCustomHostChanged(SetupProtocol::Smtp, value),
-                    Trailing::None,
-                ),
-                copy::SMTP_HOST,
-                None,
-            ),
-        ]
-        .spacing(tokens::SPACE_4)
-        .width(Fill);
-
-        let advanced = tooltip_icon_button(
-            icons::IconKind::ChevronDown,
-            icons::ICON_SIZE_SM,
-            38.0,
-            control_names().advanced,
-            IconButtonStyle::Normal {
-                active: session.custom.advanced_open,
-                focused: self.onboarding_focused(&OnboardingFocus::AdvancedToggle),
-            },
-            Some(Message::OnboardingToggleAdvanced),
-            tooltip::Position::Top,
-        );
-
-        let mut stack = column![
-            row![grid_button, space().width(Fill), advanced]
-                .spacing(tokens::SPACE_2)
-                .align_y(Alignment::Center),
-            hosts,
-        ]
-        .spacing(tokens::SPACE_4)
-        .width(Fill);
+        let mut stack = column![imap_host, smtp_host]
+            .spacing(tokens::SPACE_4)
+            .width(Fill);
         if session.custom.advanced_open {
             stack = stack.push(self.view_advanced_panel(session));
         }
@@ -405,7 +422,7 @@ impl AppState {
                 self.onboarding_focused(&OnboardingFocus::ImapPort),
                 session.field_errors.get(SetupField::ImapPort).is_some(),
                 |value| Message::OnboardingCustomPortChanged(SetupProtocol::Imap, value),
-                Trailing::None,
+                Trailing::Alert,
             ),
             copy::IMAP_PORT,
             None,
@@ -420,97 +437,117 @@ impl AppState {
                 self.onboarding_focused(&OnboardingFocus::SmtpPort),
                 session.field_errors.get(SetupField::SmtpPort).is_some(),
                 |value| Message::OnboardingCustomPortChanged(SetupProtocol::Smtp, value),
-                Trailing::None,
+                Trailing::Alert,
             ),
             copy::SMTP_PORT,
             None,
         );
 
-        let imap_user = described(
-            self.icon_field(
-                icons::IconKind::AtSign,
-                copy::USERNAME,
-                &session.custom.imap_username_override,
-                false,
-                ONBOARDING_IMAP_USER_ID,
-                self.onboarding_focused(&OnboardingFocus::ImapUsername),
-                session.field_errors.get(SetupField::ImapUsername).is_some(),
-                |value| Message::OnboardingCustomUsernameChanged(SetupProtocol::Imap, value),
-                Trailing::None,
+        let imap_user = column![
+            column_label(copy::IMAP),
+            described(
+                self.icon_field(
+                    icons::IconKind::AtSign,
+                    copy::USERNAME,
+                    &session.custom.imap_username_override,
+                    false,
+                    ONBOARDING_IMAP_USER_ID,
+                    self.onboarding_focused(&OnboardingFocus::ImapUsername),
+                    session.field_errors.get(SetupField::ImapUsername).is_some(),
+                    |value| Message::OnboardingCustomUsernameChanged(SetupProtocol::Imap, value),
+                    Trailing::Alert,
+                ),
+                copy::IMAP_USERNAME,
+                None,
             ),
-            copy::IMAP_USERNAME,
-            None,
-        );
-        let smtp_user = described(
-            self.icon_field(
-                icons::IconKind::AtSign,
-                copy::USERNAME,
-                &session.custom.smtp_username_override,
-                false,
-                ONBOARDING_SMTP_USER_ID,
-                self.onboarding_focused(&OnboardingFocus::SmtpUsername),
-                session.field_errors.get(SetupField::SmtpUsername).is_some(),
-                |value| Message::OnboardingCustomUsernameChanged(SetupProtocol::Smtp, value),
-                Trailing::None,
+        ]
+        .spacing(tokens::SPACE_1)
+        .width(Fill);
+        let smtp_user = column![
+            column_label(copy::SMTP),
+            described(
+                self.icon_field(
+                    icons::IconKind::AtSign,
+                    copy::USERNAME,
+                    &session.custom.smtp_username_override,
+                    false,
+                    ONBOARDING_SMTP_USER_ID,
+                    self.onboarding_focused(&OnboardingFocus::SmtpUsername),
+                    session.field_errors.get(SetupField::SmtpUsername).is_some(),
+                    |value| Message::OnboardingCustomUsernameChanged(SetupProtocol::Smtp, value),
+                    Trailing::Alert,
+                ),
+                copy::SMTP_USERNAME,
+                None,
             ),
-            copy::SMTP_USERNAME,
-            None,
-        );
+        ]
+        .spacing(tokens::SPACE_1)
+        .width(Fill);
 
-        let imap_password = described(
-            self.icon_field(
-                icons::IconKind::Key,
-                copy::PASSWORD,
-                session.custom.imap_password_override.expose_secret(),
-                !session.custom.imap_password_visible,
-                ONBOARDING_IMAP_PASSWORD_ID,
-                self.onboarding_focused(&OnboardingFocus::ImapPassword),
-                session.field_errors.get(SetupField::ImapPassword).is_some(),
-                |value| {
-                    Message::OnboardingCustomPasswordChanged(
-                        SetupProtocol::Imap,
-                        mail_core::credentials::SecretString::new(value),
-                    )
-                },
-                Trailing::Eye {
-                    visible: session.custom.imap_password_visible,
-                    label: session.protocol_eye_name(SetupProtocol::Imap),
-                    focused: self.onboarding_focused(&OnboardingFocus::ImapEye),
-                    on_press: Message::OnboardingToggleProtocolPasswordVisibility(
-                        SetupProtocol::Imap,
-                    ),
-                },
+        let imap_password = column![
+            column_label(copy::IMAP),
+            described(
+                self.icon_field(
+                    icons::IconKind::Key,
+                    copy::PASSWORD,
+                    session.custom.imap_password_override.expose_secret(),
+                    !session.custom.imap_password_visible,
+                    ONBOARDING_IMAP_PASSWORD_ID,
+                    self.onboarding_focused(&OnboardingFocus::ImapPassword),
+                    session.field_errors.get(SetupField::ImapPassword).is_some(),
+                    |value| {
+                        Message::OnboardingCustomPasswordChanged(
+                            SetupProtocol::Imap,
+                            mail_core::credentials::SecretString::new(value),
+                        )
+                    },
+                    Trailing::Eye {
+                        visible: session.custom.imap_password_visible,
+                        label: session.protocol_eye_name(SetupProtocol::Imap),
+                        focused: self.onboarding_focused(&OnboardingFocus::ImapEye),
+                        on_press: Message::OnboardingToggleProtocolPasswordVisibility(
+                            SetupProtocol::Imap,
+                        ),
+                    },
+                ),
+                copy::IMAP_PASSWORD,
+                Some(copy::OPTIONAL_FALLBACK),
             ),
-            copy::IMAP_PASSWORD,
-            Some(copy::OPTIONAL_FALLBACK),
-        );
-        let smtp_password = described(
-            self.icon_field(
-                icons::IconKind::Key,
-                copy::PASSWORD,
-                session.custom.smtp_password_override.expose_secret(),
-                !session.custom.smtp_password_visible,
-                ONBOARDING_SMTP_PASSWORD_ID,
-                self.onboarding_focused(&OnboardingFocus::SmtpPassword),
-                session.field_errors.get(SetupField::SmtpPassword).is_some(),
-                |value| {
-                    Message::OnboardingCustomPasswordChanged(
-                        SetupProtocol::Smtp,
-                        mail_core::credentials::SecretString::new(value),
-                    )
-                },
-                Trailing::Eye {
-                    visible: session.custom.smtp_password_visible,
-                    label: session.protocol_eye_name(SetupProtocol::Smtp),
-                    focused: self.onboarding_focused(&OnboardingFocus::SmtpEye),
-                    on_press: Message::OnboardingToggleProtocolPasswordVisibility(
-                        SetupProtocol::Smtp,
-                    ),
-                },
+        ]
+        .spacing(tokens::SPACE_1)
+        .width(Fill);
+        let smtp_password = column![
+            column_label(copy::SMTP),
+            described(
+                self.icon_field(
+                    icons::IconKind::Key,
+                    copy::PASSWORD,
+                    session.custom.smtp_password_override.expose_secret(),
+                    !session.custom.smtp_password_visible,
+                    ONBOARDING_SMTP_PASSWORD_ID,
+                    self.onboarding_focused(&OnboardingFocus::SmtpPassword),
+                    session.field_errors.get(SetupField::SmtpPassword).is_some(),
+                    |value| {
+                        Message::OnboardingCustomPasswordChanged(
+                            SetupProtocol::Smtp,
+                            mail_core::credentials::SecretString::new(value),
+                        )
+                    },
+                    Trailing::Eye {
+                        visible: session.custom.smtp_password_visible,
+                        label: session.protocol_eye_name(SetupProtocol::Smtp),
+                        focused: self.onboarding_focused(&OnboardingFocus::SmtpEye),
+                        on_press: Message::OnboardingToggleProtocolPasswordVisibility(
+                            SetupProtocol::Smtp,
+                        ),
+                    },
+                ),
+                copy::SMTP_PASSWORD,
+                Some(copy::OPTIONAL_FALLBACK),
             ),
-            copy::SMTP_PASSWORD,
-            Some(copy::OPTIONAL_FALLBACK),
-        );
+        ]
+        .spacing(tokens::SPACE_1)
+        .width(Fill);
 
         column![
             hairline_rule(),
@@ -520,10 +557,12 @@ impl AppState {
                 self.tls_row(SetupProtocol::Imap, session.custom.imap_tls),
                 self.tls_row(SetupProtocol::Smtp, session.custom.smtp_tls),
             ),
-            layout_pair(imap_user, smtp_user),
-            layout_pair(imap_password, smtp_password),
+            imap_user,
+            smtp_user,
+            imap_password,
+            smtp_password,
         ]
-        .spacing(tokens::SPACE_3)
+        .spacing(tokens::SPACE_4)
         .width(Fill)
         .into()
     }
@@ -545,26 +584,32 @@ impl AppState {
                 SetupProtocol::Smtp => OnboardingFocus::SmtpTls(mode),
             });
             modes = modes.push(
-                button(
-                    container(
-                        text(copy::tls_label(mode))
-                            .size(tokens::LABEL_MD.size)
-                            .line_height(tokens::LABEL_MD.line_height)
-                            .font(tokens::LABEL_MD.font),
+                container(focus_ring(
+                    button(
+                        container(
+                            text(copy::tls_label(mode))
+                                .size(tokens::LABEL_MD.size)
+                                .line_height(tokens::LABEL_MD.line_height)
+                                .font(tokens::LABEL_MD.font),
+                        )
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
                     )
                     .width(Fill)
-                    .center_x(Fill),
-                )
-                .width(Fill)
-                .height(tokens::tap_height(self.window_width))
-                .padding(Padding {
-                    top: tokens::SPACE_2,
-                    bottom: tokens::SPACE_2,
-                    left: tokens::SPACE_2,
-                    right: tokens::SPACE_2,
-                })
-                .style(move |_theme, status| preset_button_style(active, focused, status))
-                .on_press(Message::OnboardingCustomTlsSelected(protocol, mode)),
+                    .height(tokens::tap_height(self.window_width))
+                    .padding(Padding {
+                        top: tokens::SPACE_2,
+                        bottom: tokens::SPACE_2,
+                        left: tokens::SPACE_2,
+                        right: tokens::SPACE_2,
+                    })
+                    .style(move |_theme, status| preset_button_style(active, false, status))
+                    .on_press(Message::OnboardingCustomTlsSelected(protocol, mode)),
+                    focused,
+                ))
+                .width(Fill),
             );
         }
         container(
@@ -592,10 +637,10 @@ impl AppState {
     fn view_email<'a>(&'a self, session: &'a OnboardingSession) -> Element<'a, Message> {
         let kicker = tooltip(
             text(copy::provider_label(session.provider))
-                .size(tokens::LABEL_LG.size)
-                .line_height(tokens::LABEL_LG.line_height)
-                .font(tokens::LABEL_LG.font)
-                .color(tokens::INK_SECONDARY),
+                .size(tokens::LABEL_MD.size)
+                .line_height(tokens::LABEL_MD.line_height)
+                .font(tokens::LABEL_MD.font)
+                .color(tokens::INK_MUTED),
             body_text(copy::provider_sentence(session.provider)),
             tooltip::Position::Bottom,
         )
@@ -649,44 +694,53 @@ impl AppState {
         };
 
         let mut stack = column![kicker, email_field]
-            .spacing(tokens::SPACE_4)
+            .spacing(tokens::SPACE_6)
             .width(Fill);
         if let Some(hint) = session.mismatch_hint() {
             let focused = self.onboarding_focused(&OnboardingFocus::MismatchChip(hint));
             let chip = tooltip(
-                button(
-                    row![
-                        icons::icon(
-                            icons::IconKind::Swap,
-                            icons::ICON_SIZE_SM,
-                            tokens::PRIMARY_STRONG
-                        ),
-                        text(copy::provider_label(hint))
-                            .size(tokens::LABEL_MD.size)
-                            .line_height(tokens::LABEL_MD.line_height)
-                            .font(tokens::LABEL_MD.font)
-                            .color(tokens::PRIMARY_STRONG),
-                    ]
-                    .spacing(tokens::SPACE_2)
-                    .align_y(Alignment::Center),
-                )
-                .padding(Padding {
-                    top: tokens::SPACE_1,
-                    bottom: tokens::SPACE_1,
-                    left: tokens::SPACE_2,
-                    right: tokens::SPACE_3,
-                })
-                .style(move |_theme, status| {
-                    let mut style = disclosure_button_style(status);
-                    style.border.color = tokens::BORDER_HAIRLINE;
-                    style.border.width = tokens::HAIRLINE_WIDTH;
-                    if focused {
-                        style.border.color = tokens::PRIMARY;
-                        style.border.width = tokens::FOCUS_RING_WIDTH;
-                    }
-                    style
-                })
-                .on_press(Message::OnboardingMismatchChipPressed),
+                focus_ring_pill(
+                    button(
+                        row![
+                            icons::icon(
+                                icons::IconKind::Swap,
+                                icons::ICON_SIZE_SM,
+                                tokens::PRIMARY_STRONG
+                            ),
+                            text(copy::provider_label(hint))
+                                .size(tokens::LABEL_MD.size)
+                                .line_height(tokens::LABEL_MD.line_height)
+                                .font(tokens::LABEL_MD.font)
+                                .color(tokens::PRIMARY_STRONG),
+                        ]
+                        .spacing(tokens::SPACE_2)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(Padding {
+                        top: tokens::SPACE_2,
+                        bottom: tokens::SPACE_2,
+                        left: tokens::SPACE_3,
+                        right: tokens::SPACE_3,
+                    })
+                    .style(move |_theme, status| button::Style {
+                        background: Some(Background::Color(match status {
+                            button::Status::Hovered | button::Status::Pressed => {
+                                tokens::SURFACE_WELL
+                            }
+                            _ => tokens::PRIMARY_SOFT,
+                        })),
+                        text_color: tokens::PRIMARY_STRONG,
+                        border: Border {
+                            color: tokens::PRIMARY,
+                            width: tokens::HAIRLINE_WIDTH,
+                            radius: tokens::RADIUS_FULL.into(),
+                        },
+                        shadow: iced::Shadow::default(),
+                        snap: true,
+                    })
+                    .on_press(Message::OnboardingMismatchChipPressed),
+                    focused,
+                ),
                 body_text(copy::mismatch_sentence(hint)),
                 tooltip::Position::Bottom,
             )
@@ -709,9 +763,14 @@ impl AppState {
         )
         .style(|_theme| icon_tooltip_style());
 
-        let heading = row![lock, self.heading(copy::CONNECTION_HEADING)]
-            .spacing(tokens::SPACE_2)
-            .align_y(Alignment::Center);
+        let heading = row![
+            self.heading(copy::CONNECTION_HEADING),
+            space().width(Fill),
+            lock,
+        ]
+        .spacing(tokens::SPACE_2)
+        .align_y(Alignment::Center)
+        .width(Fill);
 
         let request = session.prepared_request.as_ref();
         let imap_host = request
@@ -721,17 +780,22 @@ impl AppState {
             .map(|req| req.smtp_host.trim().to_owned())
             .unwrap_or_default();
 
-        focus_ring(
+        let checks = focus_ring(
             column![
-                heading,
+                hairline_rule(),
                 self.view_status_row(SetupProtocol::Imap, &imap_host, session),
                 hairline_rule(),
                 self.view_status_row(SetupProtocol::Smtp, &smtp_host, session),
+                hairline_rule(),
             ]
-            .spacing(tokens::SPACE_4)
             .width(Fill),
             self.onboarding_focused(&OnboardingFocus::StatusRegion),
-        )
+        );
+
+        column![heading, checks]
+            .spacing(tokens::SPACE_6)
+            .width(Fill)
+            .into()
     }
 
     fn view_status_row<'a>(
@@ -744,6 +808,7 @@ impl AppState {
             SetupProtocol::Imap => (copy::IMAP, session.imap),
             SetupProtocol::Smtp => (copy::SMTP, session.smtp),
         };
+        let failed = matches!(state, ProtocolState::Failed(_));
         let (glyph, ink, word) = match state {
             ProtocolState::Checking => (icons::IconKind::Sync, tokens::INK_MUTED, copy::CHECKING),
             ProtocolState::Verified => (icons::IconKind::Check, tokens::PRIMARY, copy::VERIFIED),
@@ -752,6 +817,16 @@ impl AppState {
         let protocol_icon = match protocol {
             SetupProtocol::Imap => icons::IconKind::Server,
             SetupProtocol::Smtp => icons::IconKind::Send,
+        };
+        let lead_ink = if failed {
+            tokens::DANGER
+        } else {
+            tokens::INK_MUTED
+        };
+        let label_ink = if failed {
+            tokens::DANGER
+        } else {
+            tokens::INK_PRIMARY
         };
 
         let mut cluster = row![
@@ -791,23 +866,35 @@ impl AppState {
             ));
         }
 
-        row![
-            icons::icon(protocol_icon, icons::ICON_SIZE_SM, tokens::INK_MUTED),
-            text(label)
-                .size(tokens::LABEL_LG.size)
-                .line_height(tokens::LABEL_LG.line_height)
-                .font(tokens::LABEL_LG.font)
-                .color(tokens::INK_PRIMARY),
-            text(host.to_owned())
-                .size(tokens::MONO_SM.size)
-                .line_height(tokens::MONO_SM.line_height)
-                .font(tokens::MONO_SM.font)
-                .color(tokens::INK_MUTED),
-            space().width(Fill),
-            cluster,
-        ]
-        .spacing(tokens::SPACE_2)
-        .align_y(Alignment::Center)
+        container(
+            row![
+                icons::icon(protocol_icon, icons::ICON_SIZE_SM, lead_ink),
+                column![
+                    text(label)
+                        .size(tokens::LABEL_LG.size)
+                        .line_height(tokens::LABEL_LG.line_height)
+                        .font(tokens::LABEL_LG.font)
+                        .color(label_ink),
+                    text(host.to_owned())
+                        .size(tokens::MONO_SM.size)
+                        .line_height(tokens::MONO_SM.line_height)
+                        .font(tokens::MONO_SM.font)
+                        .color(tokens::INK_MUTED),
+                ]
+                .spacing(tokens::SPACE_1)
+                .width(Fill),
+                cluster,
+            ]
+            .spacing(tokens::SPACE_3)
+            .align_y(Alignment::Center)
+            .width(Fill),
+        )
+        .padding(Padding {
+            top: tokens::SPACE_4,
+            bottom: tokens::SPACE_4,
+            left: 0.0,
+            right: 0.0,
+        })
         .width(Fill)
         .into()
     }
@@ -832,15 +919,11 @@ impl AppState {
             tooltip::Position::Bottom,
         )
         .style(|_theme| icon_tooltip_style());
-        column![
-            container(check).width(Fill).center_x(Fill),
-            heading,
-            address,
-        ]
-        .spacing(tokens::SPACE_4)
-        .width(Fill)
-        .align_x(Alignment::Start)
-        .into()
+        column![check, heading, address]
+            .spacing(tokens::SPACE_4)
+            .width(Fill)
+            .align_x(Alignment::Center)
+            .into()
     }
 
     fn view_onboarding_footer<'a>(
@@ -949,11 +1032,17 @@ impl AppState {
         let glyph = match session.step {
             Step::Done => Some(icons::IconKind::Inbox),
             Step::Welcome | Step::Provider | Step::Email => Some(icons::IconKind::ArrowRight),
-            Step::Connection => None,
+            Step::Connection => match session.phase {
+                ConnectionPhase::Ready => Some(icons::IconKind::ArrowRight),
+                ConnectionPhase::Failed | ConnectionPhase::SaveFailed => {
+                    Some(icons::IconKind::Sync)
+                }
+                ConnectionPhase::Testing | ConnectionPhase::Saving => None,
+            },
         };
         let mut label = row![].spacing(tokens::SPACE_2).align_y(Alignment::Center);
         if let Some(glyph) = glyph {
-            label = label.push(icons::icon(glyph, icons::ICON_SIZE_SM, ink));
+            label = label.push(icons::icon(glyph, icons::ICON_SIZE, ink));
         }
         label = label.push(
             text(session.primary_label())
@@ -963,13 +1052,13 @@ impl AppState {
                 .color(ink),
         );
 
-        let pill = button(container(label).width(Fill).center_x(Fill).center_y(Fill))
-            .width(Fill)
-            .height(tokens::MIN_TAP_TARGET)
+        let pill = button(container(label).height(Fill).center_y(Fill))
+            .width(Length::Shrink)
+            .height(Length::Fixed(46.0))
             .padding(Padding {
-                top: tokens::SPACE_3,
-                bottom: tokens::SPACE_3,
-                left: tokens::SPACE_6,
+                top: 0.0,
+                bottom: 0.0,
+                left: 20.0,
                 right: tokens::SPACE_6,
             })
             .style(|_theme, status| primary_pill_style(status))
@@ -978,7 +1067,7 @@ impl AppState {
                 _ => Message::OnboardingPrimaryPressed,
             }));
 
-        let pill = focus_ring(pill, focused);
+        let pill = focus_ring_pill(pill, focused);
         match session.primary_description() {
             Some(description) => tooltip(pill, body_text(description), tooltip::Position::Top)
                 .style(|_theme| icon_tooltip_style())
@@ -987,7 +1076,7 @@ impl AppState {
         }
     }
 
-    /// One icon field: lead glyph, persistent accessible name, optional trailing tools.
+    /// One icon field: lead glyph, persistent accessible name, optional trailing tools, and bottom rule.
     #[allow(clippy::too_many_arguments)]
     fn icon_field<'a>(
         &'a self,
@@ -1001,20 +1090,28 @@ impl AppState {
         on_input: impl Fn(String) -> Message + 'a,
         trailing: Trailing,
     ) -> Element<'a, Message> {
-        let (border_color, border_width) = if invalid {
+        let (rule_color, rule_height) = if invalid {
             (tokens::DANGER, tokens::FOCUS_RING_WIDTH)
         } else if focused {
             (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
         } else {
             (tokens::BORDER_CONTROL, tokens::HAIRLINE_WIDTH)
         };
+        let lead_color = if invalid {
+            tokens::DANGER
+        } else if focused {
+            tokens::PRIMARY
+        } else {
+            tokens::INK_MUTED
+        };
 
         let mut tools = row![].spacing(tokens::SPACE_1).align_y(Alignment::Center);
+        let mut has_tools = false;
         match trailing {
-            Trailing::None => {}
             Trailing::Alert => {
                 if invalid {
                     tools = tools.push(icons::icon(icons::IconKind::Alert, 16.0, tokens::DANGER));
+                    has_tools = true;
                 }
             }
             Trailing::Eye {
@@ -1039,6 +1136,7 @@ impl AppState {
                     Some(on_press),
                     tooltip::Position::Top,
                 ));
+                has_tools = true;
             }
             Trailing::HelpAndEye {
                 help,
@@ -1075,6 +1173,7 @@ impl AppState {
                     Some(eye),
                     tooltip::Position::Top,
                 ));
+                has_tools = true;
             }
         }
 
@@ -1082,47 +1181,44 @@ impl AppState {
             .id(iced::widget::Id::new(id))
             .font(tokens::BODY_MD.font)
             .size(tokens::BODY_MD.size)
+            .line_height(tokens::BODY_MD.line_height)
             .width(Fill)
-            .padding(0)
+            .padding(Padding {
+                top: 15.0,
+                bottom: 15.0,
+                left: 0.0,
+                right: 0.0,
+            })
             .secure(secure)
             .style(|_theme, _status| bare_input_style())
             .on_input(on_input);
 
-        container(
-            row![
-                icons::icon(
-                    icon,
-                    icons::ICON_SIZE,
-                    if invalid {
-                        tokens::DANGER
-                    } else if focused {
-                        tokens::PRIMARY
-                    } else {
-                        tokens::INK_MUTED
-                    }
-                ),
-                input,
-                tools,
-            ]
-            .spacing(tokens::SPACE_2)
+        let mut field_row = row![icons::icon(icon, icons::ICON_SIZE, lead_color), input]
+            .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)
-            .width(Fill),
-        )
-        .height(Length::Fixed(54.0))
-        .padding(Padding {
-            top: tokens::SPACE_2,
-            bottom: tokens::SPACE_2,
-            left: 0.0,
-            right: tokens::SPACE_2,
-        })
-        .style(move |_theme| container::Style {
-            border: Border {
-                color: border_color,
-                width: border_width,
-                radius: 0.0.into(),
-            },
-            ..container::Style::default()
-        })
+            .width(Fill);
+        if has_tools {
+            field_row = field_row.push(tools);
+        }
+
+        let bottom_rule = container(space())
+            .width(Fill)
+            .height(Length::Fixed(rule_height))
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(rule_color)),
+                ..container::Style::default()
+            });
+
+        column![
+            container(field_row).width(Fill).padding(Padding {
+                top: 0.0,
+                bottom: 0.0,
+                left: tokens::SPACE_1,
+                right: tokens::SPACE_1,
+            }),
+            bottom_rule,
+        ]
+        .width(Fill)
         .into()
     }
 
@@ -1227,40 +1323,9 @@ impl AppState {
                     copy::COPY_EMAIL
                 };
                 let copy_focused = self.onboarding_focused(&OnboardingFocus::HelpCopy);
-                let copy_button = button(
-                    text(copy_label)
-                        .size(tokens::LABEL_LG.size)
-                        .line_height(tokens::LABEL_LG.line_height)
-                        .font(tokens::LABEL_LG.font),
-                )
-                .height(tokens::tap_height(self.window_width))
-                .padding(Padding {
-                    top: tokens::SPACE_2,
-                    bottom: tokens::SPACE_2,
-                    left: tokens::SPACE_3,
-                    right: tokens::SPACE_3,
-                })
-                .style(move |_theme, status| modal_cancel_button_style(copy_focused, status))
-                .on_press_maybe(
-                    (!email_empty && copy_state != CopyState::Copied)
-                        .then_some(Message::OnboardingCopyEmail),
-                );
-                let copy_button: Element<'_, Message> = if email_empty {
-                    tooltip(
-                        copy_button,
-                        body_text(copy::COPY_EMAIL_EMPTY),
-                        tooltip::Position::Top,
-                    )
-                    .style(|_theme| icon_tooltip_style())
-                    .into()
-                } else {
-                    copy_button.into()
-                };
-                footer = footer.push(copy_button);
-                if let Some(link) = content.link {
-                    let link_focused = self.onboarding_focused(&OnboardingFocus::HelpLink);
-                    let link_button = button(
-                        text(link.label())
+                let copy_button = focus_ring(
+                    button(
+                        text(copy_label)
                             .size(tokens::LABEL_LG.size)
                             .line_height(tokens::LABEL_LG.line_height)
                             .font(tokens::LABEL_LG.font),
@@ -1272,8 +1337,45 @@ impl AppState {
                         left: tokens::SPACE_3,
                         right: tokens::SPACE_3,
                     })
-                    .style(move |_theme, status| modal_cancel_button_style(link_focused, status))
-                    .on_press(Message::OnboardingOpenExternalLink(link));
+                    .style(move |_theme, status| modal_cancel_button_style(false, status))
+                    .on_press_maybe(
+                        (!email_empty && copy_state != CopyState::Copied)
+                            .then_some(Message::OnboardingCopyEmail),
+                    ),
+                    copy_focused,
+                );
+                let copy_button: Element<'_, Message> = if email_empty {
+                    tooltip(
+                        copy_button,
+                        body_text(copy::COPY_EMAIL_EMPTY),
+                        tooltip::Position::Top,
+                    )
+                    .style(|_theme| icon_tooltip_style())
+                    .into()
+                } else {
+                    copy_button
+                };
+                footer = footer.push(copy_button);
+                if let Some(link) = content.link {
+                    let link_focused = self.onboarding_focused(&OnboardingFocus::HelpLink);
+                    let link_button = focus_ring(
+                        button(
+                            text(link.label())
+                                .size(tokens::LABEL_LG.size)
+                                .line_height(tokens::LABEL_LG.line_height)
+                                .font(tokens::LABEL_LG.font),
+                        )
+                        .height(tokens::tap_height(self.window_width))
+                        .padding(Padding {
+                            top: tokens::SPACE_2,
+                            bottom: tokens::SPACE_2,
+                            left: tokens::SPACE_3,
+                            right: tokens::SPACE_3,
+                        })
+                        .style(move |_theme, status| modal_cancel_button_style(false, status))
+                        .on_press(Message::OnboardingOpenExternalLink(link)),
+                        link_focused,
+                    );
                     footer = footer.push(link_button);
                 }
             }
@@ -1290,23 +1392,28 @@ impl AppState {
 
         let done_focused = self.onboarding_focused(&OnboardingFocus::HelpDone);
         footer = footer.push(space().width(Fill));
-        footer = footer.push(
+        footer = footer.push(focus_ring_pill(
             button(
-                text(copy::DONE)
-                    .size(tokens::LABEL_LG.size)
-                    .line_height(tokens::LABEL_LG.line_height)
-                    .font(tokens::LABEL_LG.font),
+                container(
+                    text(copy::DONE)
+                        .size(tokens::LABEL_LG.size)
+                        .line_height(tokens::LABEL_LG.line_height)
+                        .font(tokens::LABEL_LG.font),
+                )
+                .height(Fill)
+                .center_y(Fill),
             )
-            .height(tokens::tap_height(self.window_width))
+            .height(Length::Fixed(40.0))
             .padding(Padding {
-                top: tokens::SPACE_2,
-                bottom: tokens::SPACE_2,
-                left: tokens::SPACE_4,
-                right: tokens::SPACE_4,
+                top: 0.0,
+                bottom: 0.0,
+                left: tokens::SPACE_6,
+                right: tokens::SPACE_6,
             })
-            .style(move |_theme, status| modal_cancel_button_style(done_focused, status))
+            .style(|_theme, status| primary_pill_style(status))
             .on_press(Message::OnboardingCloseHelp),
-        );
+            done_focused,
+        ));
 
         let header = row![
             text(title)
@@ -1323,21 +1430,25 @@ impl AppState {
         container(
             column![
                 header,
-                scrollable(body)
-                    .height(Fill)
-                    .direction(quiet_vertical_scrollbar())
-                    .style(|_theme, status| quiet_scrollbar_style(status)),
+                scrollable(container(body).width(Fill).padding(Padding {
+                    top: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                    right: tokens::SPACE_2,
+                }))
+                .height(Length::Shrink)
+                .direction(quiet_vertical_scrollbar())
+                .style(|_theme, status| quiet_scrollbar_style(status)),
+                hairline_rule(),
                 footer,
             ]
             .spacing(tokens::SPACE_4)
-            .width(Fill)
-            .height(Fill),
+            .width(Fill),
         )
         .width(Fill)
-        .height(Length::Fixed(
-            (self.mailbox.viewport_height - tokens::SPACE_8).max(240.0),
-        ))
+        .height(Length::Shrink)
         .max_width(tokens::MODAL_MAX_WIDTH)
+        .max_height((self.mailbox.viewport_height - tokens::SPACE_12).clamp(260.0, 560.0))
         .padding(tokens::SPACE_6)
         .style(|_theme| container::Style {
             background: Some(Background::Color(tokens::SURFACE_PURE)),

@@ -2084,8 +2084,18 @@ async fn onboarding_label_in_name_and_live_status() {
     assert_eq!(copy::IMAP_HOST, "IMAP host");
     assert!(copy::IMAP_HOST.contains("IMAP"));
     assert!(copy::SMTP_HOST.contains("SMTP"));
-    assert!(copy::IMAP_PASSWORD.contains("Password"));
-    assert!(copy::SMTP_PASSWORD.contains("Password"));
+    assert_eq!(copy::IMAP_PASSWORD, "IMAP password");
+    assert_eq!(copy::SMTP_PASSWORD, "SMTP password");
+    assert!(
+        copy::IMAP_PASSWORD
+            .to_ascii_lowercase()
+            .contains("password")
+    );
+    assert!(
+        copy::SMTP_PASSWORD
+            .to_ascii_lowercase()
+            .contains("password")
+    );
     assert_eq!(copy::SHOW_IMAP_PASSWORD, "Show IMAP password");
     assert_eq!(copy::HIDE_SMTP_PASSWORD, "Hide SMTP password");
 
@@ -2491,6 +2501,10 @@ async fn onboarding_reduced_motion_and_render() {
     apply(&mut state, Message::OnboardingToggleAdvanced);
     render(&state);
     apply(&mut state, Message::OnboardingShowProviderTiles);
+    apply(
+        &mut state,
+        Message::OnboardingProviderSelected(ProviderKind::ICloud),
+    );
     to_email(&mut state);
     render(&state);
     fill_email(&mut state, "alice@icloud.com", "secret-pass");

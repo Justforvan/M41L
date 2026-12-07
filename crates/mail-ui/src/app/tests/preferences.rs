@@ -3,24 +3,15 @@
 use std::sync::Arc;
 
 use mail_core::credentials::{CredentialSlot, CredentialStore, SecretString};
-use mail_core::domain::{AccountId, AppSettings, AppSnapshot, ProviderKind, TlsMode};
+use mail_core::domain::{
+    AccountId, AddAccountRequest, AppSettings, AppSnapshot, ProviderKind, TlsMode,
+};
 use mail_core::error::CoreError;
 use mail_core::service::CoreEvent;
 
 use super::{boot_controllable_test_core, drive_output, dummy_account};
 use crate::app::preferences::AccountRowStatus;
-use crate::app::sign_in::{SignInForm, SignInMode};
 use crate::app::{ActiveSurface, AppState, Message, format_user_error};
-
-/// Opens the retained v1 add form the way the pre-6-1 `+` handler did.
-///
-/// The user-facing add path is now Onboarding; these tests keep the v1 form and its
-/// Preferences return path under regression.
-fn open_v1_add_form(state: &mut AppState) {
-    state.reset_sign_in(SignInForm::for_add_from_preferences());
-    state.error_banner = None;
-    state.surface = ActiveSurface::SignIn;
-}
 
 #[tokio::test]
 async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
@@ -41,37 +32,56 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
 
     let (root, _paths, creds, imap_stub, smtp_stub, core) =
         boot_controllable_test_core("prefs-flow", Ok(()), Ok(())).await;
+
+    // 1) Seed two accounts (iCloud with distinct imap_username + Fastmail) via CoreHandle.
+    let acct1 = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("Personal"),
+            from_email: String::from("hello@m41domain.example"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice"),
+            imap_password: SecretString::new("app-pass-1"),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: SecretString::new("app-pass-1"),
+        })
+        .await
+        .expect("seed acct1");
+    let _acct2 = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::Fastmail,
+            display_name: String::from("Work"),
+            from_email: String::from("work@fastmail.example"),
+            imap_host: String::from("imap.fastmail.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("work@fastmail.example"),
+            imap_password: SecretString::new("fast-pass"),
+            smtp_host: String::from("smtp.fastmail.com"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("work@fastmail.example"),
+            smtp_password: SecretString::new("fast-pass"),
+        })
+        .await
+        .expect("seed acct2");
     let snapshot = core.snapshot().await.expect("snapshot");
     let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
-
-    // 1) Initial zero-account onboarding adds first iCloud account.
-    let _ = state.update(Message::EmailChanged(String::from("alice@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("app-pass-1")));
-    let _ = state.update(Message::DisplayNameChanged(String::from("Personal")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "hello@m41domain.example",
-    )));
-    let _ = state.update(Message::ImapUsernameChanged(String::from("alice")));
-    let add1_task = state.update(Message::ConnectSubmitted);
-    let add1_done = drive_output(add1_task).await;
-    let reload1 = state.update(add1_done);
-    let snap1 = drive_output(reload1).await;
-    let _ = state.update(snap1);
     assert_eq!(state.surface, ActiveSurface::MailboxList);
-    assert_eq!(state.snapshot.accounts.len(), 1);
-    let acct1_id = state.snapshot.accounts[0].account_id.clone();
+    assert_eq!(state.snapshot.accounts.len(), 2);
+    let acct1_id = acct1.account_id.clone();
 
-    // 2) The retained v1 add form stays put across a background SnapshotLoaded.
+    // 2) Edit Account stays put across a background SnapshotLoaded; Cancel resets and returns.
     let _ = state.update(Message::OpenPreferences);
     assert_eq!(state.surface, ActiveSurface::Preferences);
-    open_v1_add_form(&mut state);
+    let _ = state.update(Message::OpenEditAccount(acct1_id.clone()));
     assert_eq!(state.surface, ActiveSurface::SignIn);
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: true
-        }
-    );
+    assert_eq!(state.sign_in.account_id, Some(acct1_id.clone()));
     let _ = state.update(Message::DisplayNameChanged(String::from("Draft Work")));
     let _ = state.update(Message::SnapshotLoaded(
         state.snapshot_seq,
@@ -80,35 +90,15 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
     assert_eq!(
         state.surface,
         ActiveSurface::SignIn,
-        "background snapshot refresh must not bounce out of Add account form"
+        "background snapshot refresh must not bounce out of Edit account form"
     );
     assert_eq!(state.sign_in.display_name, "Draft Work");
 
     // Cancel returns to Preferences and resets SignInForm.
     let _ = state.update(Message::CancelSignIn);
     assert_eq!(state.surface, ActiveSurface::Preferences);
+    assert_eq!(state.sign_in.account_id, None);
     assert!(state.sign_in.display_name.is_empty());
-
-    // Add second account (Fastmail) from Preferences -> returns directly to Preferences with 2 accounts.
-    open_v1_add_form(&mut state);
-    let _ = state.update(Message::SelectPreset(ProviderKind::Fastmail));
-    let _ = state.update(Message::EmailChanged(String::from("work@fastmail.example")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("fast-pass")));
-    let _ = state.update(Message::DisplayNameChanged(String::from("Work")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "work@fastmail.example",
-    )));
-    let add2_task = state.update(Message::ConnectSubmitted);
-    let add2_done = drive_output(add2_task).await;
-    let reload2 = state.update(add2_done);
-    assert_eq!(
-        state.surface,
-        ActiveSurface::Preferences,
-        "adding from Preferences must return to Preferences"
-    );
-    let snap2 = drive_output(reload2).await;
-    let _ = state.update(snap2);
-    assert_eq!(state.snapshot.accounts.len(), 2);
 
     // 3) Test connection: busy dedupe, Connected, Auth rejected, Missing credentials.
     let test_task = state.update(Message::TestAccountConnection(acct1_id.clone()));
@@ -165,12 +155,7 @@ async fn preferences_multi_account_add_test_edit_and_offline_identities_flow() {
     // 4) Edit mode: prefilled fields, servers_expanded = true, blank password, SnapshotLoaded stays on Edit.
     let _ = state.update(Message::OpenEditAccount(acct1_id.clone()));
     assert_eq!(state.surface, ActiveSurface::SignIn);
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Edit {
-            account_id: acct1_id.clone()
-        }
-    );
+    assert_eq!(state.sign_in.account_id, Some(acct1_id.clone()));
     assert!(state.sign_in.servers_expanded);
     assert!(state.sign_in.password.expose_secret().is_empty());
     assert_eq!(state.sign_in.display_name, "Personal");
@@ -393,13 +378,9 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
     let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
 
     // 1) OpenAddAccount / OpenEditAccount blocked when zero accounts exist.
+    assert_eq!(state.surface, ActiveSurface::Onboarding);
     assert_eq!(state.update(Message::OpenAddAccount).units(), 0);
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: false
-        }
-    );
+    assert_eq!(state.sign_in.account_id, None);
     assert_eq!(
         state
             .update(Message::OpenEditAccount(AccountId::new_v7()))
@@ -407,42 +388,32 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
         0
     );
 
-    // 2) SnapshotLoaded(Ok) during initial onboarding resets SignInForm and invalidates prior generation.
-    let _ = state.update(Message::EmailChanged(String::from("alice@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("typed-secret")));
-    let _ = state.update(Message::DisplayNameChanged(String::from("Personal")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "hello@m41domain.example",
-    )));
-    let inflight_add_task = state.update(Message::ConnectSubmitted);
-    assert!(state.sign_in.connecting);
-    let stale_add_seq = state.sign_in_seq;
-    let inflight_add_msg = drive_output(inflight_add_task).await;
-
-    // Background SnapshotLoaded(Ok) arrives with the committed account before AddAccountCompleted lands.
+    // 2) Background SnapshotLoaded(Ok) while on FirstRun Welcome transitions to MailboxList.
+    let seeded = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("Personal"),
+            from_email: String::from("hello@m41domain.example"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice@icloud.com"),
+            imap_password: SecretString::new("typed-secret"),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: SecretString::new("typed-secret"),
+        })
+        .await
+        .expect("seed account");
     let db_snap = core.snapshot().await.expect("db snap");
-    let acct_id = db_snap.accounts[0].account_id.clone();
+    let acct_id = seeded.account_id.clone();
     let _ = state.update(Message::SnapshotLoaded(state.snapshot_seq, Ok(db_snap)));
     assert_eq!(state.surface, ActiveSurface::MailboxList);
-    assert!(!state.sign_in.connecting);
-    assert!(state.sign_in.password.expose_secret().is_empty());
-    assert!(state.sign_in.email.is_empty());
-    assert_ne!(state.sign_in_seq, stale_add_seq);
-
-    // Stale AddAccountCompleted (both Ok and Err) from prior generation must be ignored.
+    assert!(state.onboarding.is_none());
     let _ = state.update(Message::OpenPreferences);
-    assert_eq!(state.update(inflight_add_msg).units(), 0);
     assert_eq!(state.surface, ActiveSurface::Preferences);
-    assert_eq!(
-        state
-            .update(Message::AddAccountCompleted(
-                stale_add_seq,
-                Err(String::from("stale-add-err")),
-            ))
-            .units(),
-        0
-    );
-    assert!(state.error_banner.is_none());
 
     // 3) In-flight TestAccountConnection is invalidated when UpdateAccountCompleted(Ok) saves the account.
     let inflight_test_task = state.update(Message::TestAccountConnection(acct_id.clone()));
@@ -496,12 +467,12 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
     );
     assert!(!state.account_statuses.contains_key(&acct_id));
 
-    // 4) Stale UpdateAccountCompleted (both Ok and Err) ignored after form reset.
+    // 4) Stale UpdateAccountCompleted (both Ok and Err) ignored after form reset and reopen.
     let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
     let old_edit_seq = state.sign_in_seq;
     let _ = state.update(Message::CancelSignIn);
-    open_v1_add_form(&mut state);
-    let active_add_seq = state.sign_in_seq;
+    let _ = state.update(Message::OpenEditAccount(acct_id.clone()));
+    let active_edit_seq = state.sign_in_seq;
     let count_before = state.snapshot.accounts.len();
     assert_eq!(
         state
@@ -513,7 +484,7 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
         0
     );
     assert_eq!(state.surface, ActiveSurface::SignIn);
-    assert_eq!(state.sign_in_seq, active_add_seq);
+    assert_eq!(state.sign_in_seq, active_edit_seq);
     assert_eq!(state.snapshot.accounts.len(), count_before);
     let _ = state.update(Message::CancelSignIn);
     assert_eq!(
@@ -549,39 +520,49 @@ async fn stale_test_invalidation_sign_in_generation_guards_and_empty_or_busy_ope
 async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_pruning() {
     let (root, _paths, creds, _imap, _smtp, core) =
         boot_controllable_test_core("edit-prune", Ok(()), Ok(())).await;
-    let snapshot = core.snapshot().await.expect("snapshot");
-    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
 
     // Seed two accounts: iCloud (distinct imap_username) and Fastmail.
-    let _ = state.update(Message::EmailChanged(String::from("alice@icloud.com")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new(
-        "old-icloud-pass",
-    )));
-    let _ = state.update(Message::DisplayNameChanged(String::from("Personal")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "hello@m41domain.example",
-    )));
-    let _ = state.update(Message::ImapUsernameChanged(String::from("alice-imap")));
-    let t1 = state.update(Message::ConnectSubmitted);
-    let m1 = drive_output(t1).await;
-    let r1 = state.update(m1);
-    let s1 = drive_output(r1).await;
-    let _ = state.update(s1);
-    let acct1_id = state.snapshot.accounts[0].account_id.clone();
-
+    let acct1 = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("Personal"),
+            from_email: String::from("hello@m41domain.example"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice-imap"),
+            imap_password: SecretString::new("old-icloud-pass"),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: SecretString::new("old-icloud-pass"),
+        })
+        .await
+        .expect("seed acct1");
+    let acct2 = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::Fastmail,
+            display_name: String::from("Work"),
+            from_email: String::from("work@fastmail.fm"),
+            imap_host: String::from("imap.fastmail.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("work@fastmail.fm"),
+            imap_password: SecretString::new("fast-pass"),
+            smtp_host: String::from("smtp.fastmail.com"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("work@fastmail.fm"),
+            smtp_password: SecretString::new("fast-pass"),
+        })
+        .await
+        .expect("seed acct2");
+    let snapshot = core.snapshot().await.expect("snapshot");
+    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
     let _ = state.update(Message::OpenPreferences);
-    open_v1_add_form(&mut state);
-    let _ = state.update(Message::SelectPreset(ProviderKind::Fastmail));
-    let _ = state.update(Message::EmailChanged(String::from("work@fastmail.fm")));
-    let _ = state.update(Message::PasswordChanged(SecretString::new("fast-pass")));
-    let _ = state.update(Message::DisplayNameChanged(String::from("Work")));
-    let _ = state.update(Message::FromEmailChanged(String::from("work@fastmail.fm")));
-    let t2 = state.update(Message::ConnectSubmitted);
-    let m2 = drive_output(t2).await;
-    let r2 = state.update(m2);
-    let s2 = drive_output(r2).await;
-    let _ = state.update(s2);
-    let acct2_id = state.snapshot.accounts[1].account_id.clone();
+    let acct1_id = acct1.account_id.clone();
+    let acct2_id = acct2.account_id.clone();
 
     // 1) Edit mode: EmailChanged preserves custom imap_username; invalid port rejected keeping fields;
     //    provider/server edits + PasswordChanged persist to snapshot and update keyring.
@@ -780,12 +761,7 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
         }),
     ));
     assert_eq!(state.surface, ActiveSurface::Preferences);
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: false
-        }
-    );
+    assert_eq!(state.sign_in.account_id, None);
     assert!(state.sign_in.display_name.is_empty());
     assert!(state.error_banner.is_none());
     assert!(!state.testing_accounts.contains_key(&acct1_id));
@@ -822,12 +798,7 @@ async fn edit_mode_password_server_wiring_identity_error_recovery_and_snapshot_p
         session.mode == crate::app::onboarding::SessionMode::FirstRun
             && session.step == crate::app::onboarding::Step::Welcome
     }));
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: false
-        }
-    );
+    assert_eq!(state.sign_in.account_id, None);
     assert!(state.sign_in.display_name.is_empty());
     assert!(state.error_banner.is_none());
     assert!(state.testing_accounts.is_empty());

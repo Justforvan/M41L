@@ -6,8 +6,8 @@ use iced::futures::StreamExt;
 use iced_runtime::{Action, window as runtime_window};
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
-    AccountId, AccountRemovalInspection, AppSettings, AppSnapshot, ProviderKind, SenderIdentityId,
-    TlsMode,
+    AccountId, AccountRemovalInspection, AddAccountRequest, AppSettings, AppSnapshot, ProviderKind,
+    SenderIdentityId, TlsMode,
 };
 use mail_core::service::{CoreEvent, RefreshSignal};
 
@@ -83,32 +83,11 @@ async fn app_state_selects_onboarding_when_empty_and_mailbox_when_account_presen
         0
     );
 
-    // Post-CloseRequested guards suppress ConnectSubmitted and AddAccountCompleted tasks/banner writes.
+    // Post-CloseRequested guards suppress ConnectSubmitted and UpdateAccountCompleted tasks/banner writes.
     state.sign_in.connecting = false;
     assert_eq!(state.update(Message::ConnectSubmitted).units(), 0);
     assert!(!state.sign_in.connecting);
-
-    state.sign_in.connecting = true;
     let cur_seq = state.sign_in_seq;
-    assert_eq!(
-        state
-            .update(Message::AddAccountCompleted(cur_seq, Ok(dummy_account())))
-            .units(),
-        0
-    );
-    assert!(!state.sign_in.connecting);
-
-    state.sign_in.connecting = true;
-    assert_eq!(
-        state
-            .update(Message::AddAccountCompleted(
-                cur_seq,
-                Err(String::from("ignored-err")),
-            ))
-            .units(),
-        0
-    );
-    assert!(!state.sign_in.connecting);
     assert_eq!(state.error_banner.as_deref(), Some("Storage read failed"));
 
     // Post-CloseRequested guards suppress Preferences, Edit, Test, and Identity handlers.
@@ -401,16 +380,33 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
     assert!(!debug_str.contains("top-secret-pw"));
 
     let (root, _paths, _creds, core) = boot_test_core("edge-cases", Ok(()), Ok(())).await;
+    let seeded = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::ICloud,
+            display_name: String::from("Initial"),
+            from_email: String::from("alice@custom.example"),
+            imap_host: String::from("imap.mail.me.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("alice@icloud.com"),
+            imap_password: SecretString::new("initial-pass"),
+            smtp_host: String::from("smtp.mail.me.com"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("alice@icloud.com"),
+            smtp_password: SecretString::new("initial-pass"),
+        })
+        .await
+        .expect("seed account");
     let snapshot = core.snapshot().await.expect("snapshot");
     let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+    let _ = state.update(Message::OpenPreferences);
+    let _ = state.update(Message::OpenEditAccount(seeded.account_id.clone()));
 
     // SelectPreset preserves filled user fields, and EmailChanged preserves non-whitespace custom overrides.
     let _ = state.update(Message::EmailChanged(String::from("alice@example.com")));
     let _ = state.update(Message::PasswordChanged(SecretString::new("keep-pass")));
     let _ = state.update(Message::DisplayNameChanged(String::from("Alice")));
-    let _ = state.update(Message::FromEmailChanged(String::from(
-        "alice@custom.example",
-    )));
 
     // Whitespace-only username input must NOT lock in a custom override.
     let _ = state.update(Message::ImapUsernameChanged(String::from("   ")));
@@ -430,10 +426,9 @@ async fn active_account_preferences_retention_preset_field_preservation_servers_
     assert_eq!(state.sign_in.email, "carol@example.com");
     assert_eq!(state.sign_in.password.expose_secret(), "keep-pass");
     assert_eq!(state.sign_in.display_name, "Alice");
-    assert_eq!(state.sign_in.from_email, "alice@custom.example");
     assert!(state.sign_in.servers_expanded);
 
-    // Customize all Servers fields and verify persisted values after Connect.
+    // Customize all Servers fields and verify persisted values after Save.
     let _ = state.update(Message::ImapHostChanged(String::from("imap.custom.test")));
     let _ = state.update(Message::ImapPortChanged(String::from("1993")));
     let _ = state.update(Message::ImapTlsModeSelected(TlsMode::RequiredStartTls));

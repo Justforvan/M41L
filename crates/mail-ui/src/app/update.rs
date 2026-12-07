@@ -100,12 +100,6 @@ impl AppState {
                 }
                 Task::none()
             }
-            Message::FromEmailChanged(val) => {
-                if !self.sign_in.connecting {
-                    self.sign_in.from_email = val;
-                }
-                Task::none()
-            }
             Message::ToggleServers => {
                 if !self.sign_in.connecting {
                     self.sign_in.servers_expanded = !self.sign_in.servers_expanded;
@@ -162,9 +156,6 @@ impl AppState {
             }
             Message::ConnectSubmitted => self.handle_connect_submitted(),
             Message::CancelSignIn => self.handle_cancel_sign_in(),
-            Message::AddAccountCompleted(seq, result) => {
-                self.handle_add_account_completed(seq, result)
-            }
             Message::UpdateAccountCompleted(seq, result) => {
                 self.handle_update_account_completed(seq, result)
             }
@@ -348,14 +339,14 @@ impl AppState {
                 Task::none()
             }
             Message::SelectFoldersAccount(account_id) => {
-                if self.modal.is_none() {
-                    self.selected_folders_account = Some(account_id);
-                    self.folder_mapping_error = None;
-                }
-                Task::none()
+                self.handle_select_folders_account(account_id)
             }
+            Message::CycleFoldersAccount => self.handle_cycle_folders_account(),
             Message::SetFolderMapping(account_id, standard_folder, remote_folder_name) => {
                 self.handle_set_folder_mapping(account_id, standard_folder, remote_folder_name)
+            }
+            Message::CycleFolderMapping(standard_folder) => {
+                self.handle_cycle_folder_mapping(standard_folder)
             }
             Message::FolderMappingUpdated(account_id, result) => {
                 self.handle_folder_mapping_updated(account_id, result)

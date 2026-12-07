@@ -53,6 +53,13 @@ pub(in crate::app) fn tooltip_icon_button<'a>(
         }
     };
 
+    let ring_focused = on_press.is_some()
+        && match style {
+            IconButtonStyle::Normal { focused, .. }
+            | IconButtonStyle::Triage { focused, .. }
+            | IconButtonStyle::Danger { focused } => focused,
+        };
+
     let btn = button(
         container(icons::icon(kind, icon_size, icon_color))
             .width(Fill)
@@ -63,21 +70,32 @@ pub(in crate::app) fn tooltip_icon_button<'a>(
     .width(button_size)
     .height(button_size)
     .style(move |_theme, status| match style {
-        IconButtonStyle::Normal { active, focused } => icon_button_style(active, focused, status),
-        IconButtonStyle::Triage {
-            active, focused, ..
-        } => triage_icon_button_style(active, focused, status),
-        IconButtonStyle::Danger { focused } => danger_icon_button_style(focused, status),
+        IconButtonStyle::Normal { active, .. } => icon_button_style(active, status),
+        IconButtonStyle::Triage { active, .. } => triage_icon_button_style(active, status),
+        IconButtonStyle::Danger { .. } => danger_icon_button_style(status),
     })
     .on_press_maybe(on_press);
 
-    tooltip(btn, tooltip_label(label), position)
-        .style(|_theme| icon_tooltip_style())
-        .into()
+    tooltip(
+        focus_ring(btn, ring_focused),
+        tooltip_label(label),
+        position,
+    )
+    .style(|_theme| icon_tooltip_style())
+    .into()
 }
 
 /// Shared keyboard focus ring style: `2px PRIMARY` at a `2px` padding offset when focused.
 pub(in crate::app) fn focus_ring_style(focused: bool) -> container::Style {
+    focus_ring_style_with_radius(focused, tokens::RADIUS_SM)
+}
+
+/// Pill-shaped keyboard focus ring style: `2px PRIMARY` at `RADIUS_FULL` when focused.
+pub(in crate::app) fn focus_ring_pill_style(focused: bool) -> container::Style {
+    focus_ring_style_with_radius(focused, tokens::RADIUS_FULL)
+}
+
+fn focus_ring_style_with_radius(focused: bool, radius: f32) -> container::Style {
     container::Style {
         background: None,
         border: Border {
@@ -87,7 +105,7 @@ pub(in crate::app) fn focus_ring_style(focused: bool) -> container::Style {
                 Color::TRANSPARENT
             },
             width: tokens::FOCUS_RING_WIDTH,
-            radius: tokens::RADIUS_SM.into(),
+            radius: radius.into(),
         },
         ..container::Style::default()
     }
@@ -103,6 +121,17 @@ pub(in crate::app) fn focus_ring<'a>(
     container(content)
         .padding(tokens::FOCUS_RING_OFFSET)
         .style(move |_theme| focus_ring_style(focused))
+        .into()
+}
+
+/// Pill-shaped keyboard focus ring (`2px PRIMARY` at a `2px` offset) for full-radius pills.
+pub(in crate::app) fn focus_ring_pill<'a>(
+    content: impl Into<Element<'a, Message>>,
+    focused: bool,
+) -> Element<'a, Message> {
+    container(content)
+        .padding(tokens::FOCUS_RING_OFFSET)
+        .style(move |_theme| focus_ring_pill_style(focused))
         .into()
 }
 
@@ -149,7 +178,7 @@ pub(in crate::app) fn send_pill<'a>(
     });
     if enabled {
         // A PRIMARY border on the PRIMARY fill is invisible; the ring belongs outside the pill.
-        focus_ring(btn.on_press(on_press), focused)
+        focus_ring_pill(btn.on_press(on_press), focused)
     } else {
         let disabled: Element<'a, Message> = btn.on_press_maybe(None).into();
         match disabled_reason {

@@ -20,7 +20,10 @@ use crate::app::modal::{
     map_modal_event,
 };
 use crate::app::preferences::AccountRowStatus;
-use crate::app::widgets::{danger_icon_button_style, danger_pill_style, modal_cancel_button_style};
+use crate::app::widgets::{
+    danger_icon_button_style, danger_pill_style, focus_ring_pill_style, focus_ring_style,
+    modal_cancel_button_style,
+};
 use crate::app::{ActiveSurface, AppState, Message};
 use crate::theme::tokens;
 
@@ -324,16 +327,20 @@ async fn confirmation_modal_enforces_depth_1_keyboard_focus_trap_and_focus_resto
         );
     }
 
-    // Focus ring styles render exact 2px tokens::PRIMARY border when focused.
+    // Outer focus rings render 2px tokens::PRIMARY; wrapped danger styles keep no inner ring.
     let cancel_focused = modal_cancel_button_style(true, button::Status::Active);
     assert_eq!(cancel_focused.border.color, tokens::PRIMARY);
     assert_eq!(cancel_focused.border.width, tokens::FOCUS_RING_WIDTH);
-    let confirm_focused = danger_pill_style(true, button::Status::Active);
-    assert_eq!(confirm_focused.border.color, tokens::PRIMARY);
-    assert_eq!(confirm_focused.border.width, tokens::FOCUS_RING_WIDTH);
-    let trigger_focused = danger_icon_button_style(true, button::Status::Active);
-    assert_eq!(trigger_focused.border.color, tokens::PRIMARY);
-    assert_eq!(trigger_focused.border.width, tokens::FOCUS_RING_WIDTH);
+    let confirm_style = danger_pill_style(button::Status::Active);
+    assert_eq!(confirm_style.border.width, 0.0);
+    let trigger_style = danger_icon_button_style(button::Status::Active);
+    assert_eq!(trigger_style.border.width, 0.0);
+    let ring = focus_ring_style(true);
+    assert_eq!(ring.border.color, tokens::PRIMARY);
+    assert_eq!(ring.border.width, tokens::FOCUS_RING_WIDTH);
+    let pill_ring = focus_ring_pill_style(true);
+    assert_eq!(pill_ring.border.color, tokens::PRIMARY);
+    assert_eq!(pill_ring.border.width, tokens::FOCUS_RING_WIDTH);
 
     // Esc dismisses without mutating SQLite/CredMan and restores focus ring to triggering Remove button.
     let esc_msg = map_modal_event(

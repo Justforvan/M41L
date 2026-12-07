@@ -13,9 +13,10 @@ use super::{FloatingMenu, MailboxListState, PageNavItem, visible_page_items};
 use crate::app::focus::{MAILBOX_SEARCH_ID, MailboxFocus, SurfaceFocus};
 use crate::app::modal::FocusTarget;
 use crate::app::widgets::{
-    IconButtonStyle, account_monogram, focus_ring, hairline_rule, icon_tooltip_style,
-    primary_pill_style, quiet_scrollbar_style, quiet_vertical_scrollbar, secondary_button_style,
-    tooltip_icon_button, view_loading_status, view_outbox_banner, view_warning_banner,
+    IconButtonStyle, account_monogram, focus_ring, focus_ring_pill, hairline_rule,
+    icon_tooltip_style, primary_pill_style, quiet_scrollbar_style, quiet_vertical_scrollbar,
+    secondary_button_style, tooltip_icon_button, view_loading_status, view_outbox_banner,
+    view_warning_banner,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -38,18 +39,19 @@ impl AppState {
             });
 
         let logo_btn = tooltip(
-            button(
-                container(logo_svg)
-                    .center_x(icon_btn_size)
-                    .center_y(icon_btn_size),
-            )
-            .width(icon_btn_size)
-            .height(icon_btn_size)
-            .padding(0)
-            .style(move |_theme, status| {
-                header_trigger_style(self.mailbox_focused(&MailboxFocus::Logo), status)
-            })
-            .on_press(Message::LogoScrollToTop),
+            focus_ring(
+                button(
+                    container(logo_svg)
+                        .center_x(icon_btn_size)
+                        .center_y(icon_btn_size),
+                )
+                .width(icon_btn_size)
+                .height(icon_btn_size)
+                .padding(0)
+                .style(|_theme, status| header_trigger_style(status))
+                .on_press(Message::LogoScrollToTop),
+                self.mailbox_focused(&MailboxFocus::Logo),
+            ),
             text("Scroll to top")
                 .size(tokens::LABEL_MD.size)
                 .line_height(tokens::LABEL_MD.line_height)
@@ -65,7 +67,8 @@ impl AppState {
         );
         let folder_focused = folder_open
             || matches!(self.restored_focus, Some(FocusTarget::FolderTrigger))
-            || self.mailbox_focused(&MailboxFocus::Folder);
+            || self.mailbox_focused(&MailboxFocus::Folder)
+            || self.mailbox.heading_focused;
 
         let folder_trigger = button(
             row![
@@ -89,10 +92,9 @@ impl AppState {
             left: tokens::SPACE_2,
             right: tokens::SPACE_2,
         })
-        .style(move |_theme, status| header_trigger_style(folder_focused, status))
+        .style(|_theme, status| header_trigger_style(status))
         .on_press(Message::ToggleFolderDropdown);
-        // Landing from Onboarding marks the folder heading as the focused element.
-        let folder_trigger = focus_ring(folder_trigger, self.mailbox.heading_focused);
+        let folder_trigger = focus_ring(folder_trigger, folder_focused);
 
         let is_syncing = self.is_active_scope_syncing();
 
@@ -193,8 +195,9 @@ impl AppState {
             left: tokens::SPACE_2,
             right: tokens::SPACE_2,
         })
-        .style(move |_theme, status| header_trigger_style(account_focused, status))
+        .style(|_theme, status| header_trigger_style(status))
         .on_press(Message::ToggleAccountPopover);
+        let account_trigger = focus_ring(account_trigger, account_focused);
 
         let mut header = row![
             logo_btn,
@@ -310,15 +313,9 @@ impl AppState {
                     left: tokens::SPACE_4,
                     right: tokens::SPACE_4,
                 })
-                .style(move |_theme, status| {
-                    let mut style = secondary_button_style(status);
-                    if self.mailbox_focused(&MailboxFocus::Reset) {
-                        style.border.color = tokens::PRIMARY;
-                        style.border.width = tokens::FOCUS_RING_WIDTH;
-                    }
-                    style
-                })
+                .style(|_theme, status| secondary_button_style(status))
                 .on_press(Message::ResetMailboxFilters);
+                let reset_btn = focus_ring(reset_btn, self.mailbox_focused(&MailboxFocus::Reset));
 
                 return container(
                     column![
@@ -579,15 +576,12 @@ impl AppState {
             left: tokens::SPACE_3,
             right: tokens::SPACE_3,
         })
-        .style(move |_theme, status| {
-            let mut style = secondary_button_style(status);
-            if self.mailbox_focused(&MailboxFocus::PrevPage) {
-                style.border.color = tokens::PRIMARY;
-                style.border.width = tokens::FOCUS_RING_WIDTH;
-            }
-            style
-        })
+        .style(|_theme, status| secondary_button_style(status))
         .on_press_maybe(prev_enabled.then_some(Message::MailboxPrevPage));
+        let prev_btn = focus_ring(
+            prev_btn,
+            prev_enabled && self.mailbox_focused(&MailboxFocus::PrevPage),
+        );
 
         let next_btn = button(
             text("Next")
@@ -602,15 +596,12 @@ impl AppState {
             left: tokens::SPACE_3,
             right: tokens::SPACE_3,
         })
-        .style(move |_theme, status| {
-            let mut style = secondary_button_style(status);
-            if self.mailbox_focused(&MailboxFocus::NextPage) {
-                style.border.color = tokens::PRIMARY;
-                style.border.width = tokens::FOCUS_RING_WIDTH;
-            }
-            style
-        })
+        .style(|_theme, status| secondary_button_style(status))
         .on_press_maybe(next_enabled.then_some(Message::MailboxNextPage));
+        let next_btn = focus_ring(
+            next_btn,
+            next_enabled && self.mailbox_focused(&MailboxFocus::NextPage),
+        );
 
         let mut controls = row![
             text(page_label)
@@ -651,19 +642,15 @@ impl AppState {
                             left: tokens::SPACE_3,
                             right: tokens::SPACE_3,
                         })
-                        .style(move |_theme, status| {
-                            let mut style = pagination_number_style(is_current, status);
-                            if focused {
-                                style.border.color = tokens::PRIMARY;
-                                style.border.width = tokens::FOCUS_RING_WIDTH;
-                            }
-                            style
-                        })
+                        .style(move |_theme, status| pagination_number_style(is_current, status))
                         .on_press_maybe(
                             (interactions_enabled && !is_current)
                                 .then_some(Message::MailboxGoToPage(page_idx)),
                         );
-                        controls = controls.push(page_btn);
+                        controls = controls.push(focus_ring(
+                            page_btn,
+                            interactions_enabled && !is_current && focused,
+                        ));
                     }
                 }
             }
@@ -700,7 +687,7 @@ impl AppState {
         let vertical = tokens::tap_padding(self.window_width, 10.0, tokens::BODY_MD.line_height.0);
         let trailing_padding = if has_raw_query {
             if narrow {
-                tokens::MIN_TAP_TARGET + tokens::SPACE_1
+                tokens::MIN_TAP_TARGET + tokens::SPACE_2
             } else {
                 38.0
             }
@@ -764,7 +751,7 @@ impl AppState {
                     top: 0.0,
                     bottom: 0.0,
                     left: 0.0,
-                    right: tokens::SPACE_1,
+                    right: if narrow { 0.0 } else { tokens::SPACE_1 },
                 });
             search_stack = search_stack.push(trailing_clear);
         }
@@ -817,14 +804,12 @@ impl AppState {
             left: tokens::SPACE_4,
             right: tokens::SPACE_4,
         })
-        .style(move |_theme, status| {
-            filter_chip_style(
-                unread_active,
-                self.mailbox_focused(&MailboxFocus::UnreadFilter),
-                status,
-            )
-        })
+        .style(move |_theme, status| filter_chip_style(unread_active, status))
         .on_press(Message::ToggleUnreadFilter);
+        let unread_chip = focus_ring_pill(
+            unread_chip,
+            self.mailbox_focused(&MailboxFocus::UnreadFilter),
+        );
 
         let starred_active = self.mailbox.starred_only;
         let starred_ink = if starred_active {
@@ -857,14 +842,12 @@ impl AppState {
             left: tokens::SPACE_4,
             right: tokens::SPACE_4,
         })
-        .style(move |_theme, status| {
-            filter_chip_style(
-                starred_active,
-                self.mailbox_focused(&MailboxFocus::StarredFilter),
-                status,
-            )
-        })
+        .style(move |_theme, status| filter_chip_style(starred_active, status))
         .on_press(Message::ToggleStarredFilter);
+        let starred_chip = focus_ring_pill(
+            starred_chip,
+            self.mailbox_focused(&MailboxFocus::StarredFilter),
+        );
 
         let control_row = row![search_stack, unread_chip, starred_chip]
             .spacing(tokens::SPACE_2)
@@ -922,11 +905,7 @@ fn search_input_style(status: text_input::Status) -> text_input::Style {
     }
 }
 
-pub(crate) fn filter_chip_style(
-    active: bool,
-    focused: bool,
-    status: button::Status,
-) -> button::Style {
+pub(crate) fn filter_chip_style(active: bool, status: button::Status) -> button::Style {
     let (background, border_color, border_width, text_color) = if active {
         (
             Some(Background::Color(tokens::PRIMARY_SOFT)),
@@ -955,11 +934,6 @@ pub(crate) fn filter_chip_style(
                 tokens::INK_MUTED,
             ),
         }
-    };
-    let (border_color, border_width) = if focused {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-    } else {
-        (border_color, border_width)
     };
 
     button::Style {
@@ -1003,27 +977,22 @@ fn compose_pill_button<'a>(height: f32, focused: bool) -> Element<'a, Message> {
     .style(|_theme, status| primary_pill_style(status))
     .on_press(Message::ComposeRequested);
     // A PRIMARY border on the PRIMARY fill is invisible; the ring belongs outside the pill.
-    focus_ring(btn, focused)
+    focus_ring_pill(btn, focused)
 }
 
-fn header_trigger_style(focused: bool, status: button::Status) -> button::Style {
+fn header_trigger_style(status: button::Status) -> button::Style {
     let background = match status {
         button::Status::Hovered | button::Status::Pressed => {
             Some(Background::Color(tokens::SURFACE_WELL))
         }
         button::Status::Active | button::Status::Disabled => None,
     };
-    let (border_color, border_width) = if focused {
-        (tokens::PRIMARY, tokens::FOCUS_RING_WIDTH)
-    } else {
-        (Color::TRANSPARENT, 0.0)
-    };
     button::Style {
         background,
         text_color: tokens::INK_PRIMARY,
         border: Border {
-            color: border_color,
-            width: border_width,
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: tokens::RADIUS_SM.into(),
         },
         shadow: Shadow::default(),

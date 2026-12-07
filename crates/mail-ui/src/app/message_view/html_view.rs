@@ -12,6 +12,7 @@ use mail_render::document::{
 };
 
 use crate::app::Message;
+use crate::app::widgets::focus_ring;
 use crate::app::widgets::hairline_rule;
 use crate::theme::{icons, tokens};
 
@@ -156,7 +157,7 @@ pub(crate) fn view_load_remote_images_button<'a>(
     .spacing(tokens::SPACE_2)
     .align_y(Alignment::Center);
 
-    button(content)
+    let btn = button(content)
         .height(tokens::tap_height(window_width))
         .padding(Padding {
             top: tokens::SPACE_1,
@@ -164,7 +165,7 @@ pub(crate) fn view_load_remote_images_button<'a>(
             left: tokens::SPACE_3,
             right: tokens::SPACE_3,
         })
-        .style(move |_theme, status| {
+        .style(|_theme, status| {
             let bg = match status {
                 button::Status::Hovered | button::Status::Pressed => tokens::SURFACE_WELL,
                 button::Status::Active | button::Status::Disabled => tokens::CANVAS,
@@ -173,23 +174,15 @@ pub(crate) fn view_load_remote_images_button<'a>(
                 background: Some(Background::Color(bg)),
                 text_color: tokens::INK_SECONDARY,
                 border: Border {
-                    color: if focused {
-                        tokens::PRIMARY
-                    } else {
-                        tokens::BORDER_HAIRLINE
-                    },
-                    width: if focused {
-                        tokens::FOCUS_RING_WIDTH
-                    } else {
-                        tokens::HAIRLINE_WIDTH
-                    },
+                    color: tokens::BORDER_HAIRLINE,
+                    width: tokens::HAIRLINE_WIDTH,
                     radius: tokens::RADIUS_SM.into(),
                 },
                 ..button::Style::default()
             }
         })
-        .on_press_maybe((enabled && !loading).then_some(Message::LoadRemoteImages(message_id)))
-        .into()
+        .on_press_maybe((enabled && !loading).then_some(Message::LoadRemoteImages(message_id)));
+    focus_ring(btn, enabled && !loading && focused)
 }
 
 /// Renders a Tier 1 [`SemanticDocument`] inside the flat `920px` `SURFACE_PURE` paper frame

@@ -2,7 +2,7 @@
 
 use mail_core::domain::{StandardFolder, SyncInterval};
 
-use super::{FocusStop, PreferencesFocus, SurfaceFocus, identity_input_id, inert, stop};
+use super::{FocusStop, PreferencesFocus, SurfaceFocus, identity_input_id, stop};
 use crate::app::{AppState, Message};
 
 impl AppState {
@@ -88,9 +88,10 @@ impl AppState {
 
         if let Some(_account) = self.selected_folders_account_summary() {
             if self.snapshot.accounts.len() >= 2 {
-                stops.push(inert(SurfaceFocus::Preferences(
-                    PreferencesFocus::FoldersAccount,
-                )));
+                stops.push(stop(
+                    SurfaceFocus::Preferences(PreferencesFocus::FoldersAccount),
+                    Message::CycleFoldersAccount,
+                ));
             }
             for folder in [
                 StandardFolder::Sent,
@@ -98,9 +99,10 @@ impl AppState {
                 StandardFolder::Trash,
                 StandardFolder::Junk,
             ] {
-                stops.push(inert(SurfaceFocus::Preferences(
-                    PreferencesFocus::FolderPicker(folder),
-                )));
+                stops.push(stop(
+                    SurfaceFocus::Preferences(PreferencesFocus::FolderPicker(folder)),
+                    Message::CycleFolderMapping(folder),
+                ));
             }
         }
 

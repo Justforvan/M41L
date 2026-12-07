@@ -241,7 +241,9 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
         .clip(true);
 
     let right_sibling: Element<'a, Message> = if reveal_triage {
-        let mut strip = row![].spacing(tokens::SPACE_1).align_y(Alignment::Center);
+        // Each tooltip_icon_button reserves 2px focus_ring padding on every side, giving 4px
+        // between adjacent buttons without widening the strip past the narrow/3:1 lane budget.
+        let mut strip = row![].spacing(0.0).align_y(Alignment::Center);
         for &ctrl in controls {
             let focused = state.focused_control == Some(ctrl);
             strip = strip.push(build_triage_button(
@@ -254,10 +256,10 @@ pub(super) fn view_thread_row<'a>(state: ThreadRowViewState<'a>) -> Element<'a, 
         }
         container(strip)
             .padding(Padding {
-                top: 2.0,
-                bottom: 2.0,
-                left: tokens::SPACE_1,
-                right: tokens::SPACE_1,
+                top: 0.0,
+                bottom: 0.0,
+                left: tokens::FOCUS_RING_OFFSET,
+                right: tokens::FOCUS_RING_OFFSET,
             })
             .style(|_theme| container::Style {
                 background: Some(Background::Color(tokens::SURFACE_WELL)),

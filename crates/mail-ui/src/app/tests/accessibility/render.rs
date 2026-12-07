@@ -33,24 +33,32 @@ fn all_surfaces_render_at_640_without_panicking() {
     state.surface = ActiveSurface::Onboarding;
     let _ = state.view();
 
-    // Sign In (edit form and retained v1 add form).
+    // Edit Account (collapsed and expanded servers).
     state.onboarding = None;
     state.surface = ActiveSurface::SignIn;
-    state.sign_in = SignInForm::new();
+    state.sign_in = SignInForm::for_edit(&state.snapshot.accounts[0]);
+    state.sign_in.servers_expanded = false;
     let _ = state.view();
     state.sign_in.servers_expanded = true;
     let _ = state.view();
 
-    // Mailbox list with a row, then the All Clear empty state.
+    // Mailbox list with a focused triage row, then the All Clear empty state.
+    let row = sample_row(&account_id);
+    let row_id = row.thread_id.clone();
     state.surface = ActiveSurface::MailboxList;
     state.mailbox.page_loaded = true;
     state.mailbox.page = ThreadListPage {
         total_count: 1,
         unread_count: 1,
         offset: 0,
-        rows: vec![sample_row(&account_id)],
+        rows: vec![row],
     };
+    state.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::RowTriage(
+        row_id,
+        crate::app::mailbox_list::RowTriageControl::Delete,
+    )));
     let _ = state.view();
+    state.surface_focus = None;
     state.mailbox.page = ThreadListPage::default();
     state.surface_focus = Some(SurfaceFocus::Mailbox(MailboxFocus::EmptySync));
     let _ = state.view();

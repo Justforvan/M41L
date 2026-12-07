@@ -1,4 +1,4 @@
-//! Sign In and Edit Account Light Calm view builders.
+//! Edit Account Light Calm view builders.
 
 use iced::widget::{
     Svg, button, column, container, row, scrollable, space, svg, text, text_input, tooltip,
@@ -8,14 +8,15 @@ use mail_core::credentials::SecretString;
 use mail_core::presets::{ALL_PROVIDERS, preset_for};
 
 use crate::app::focus::{
-    SIGN_IN_EMAIL_ID, SIGN_IN_FROM_ID, SIGN_IN_IMAP_HOST_ID, SIGN_IN_IMAP_PORT_ID,
-    SIGN_IN_IMAP_USER_ID, SIGN_IN_NAME_ID, SIGN_IN_PASSWORD_ID, SIGN_IN_SMTP_HOST_ID,
+    SIGN_IN_EMAIL_ID, SIGN_IN_IMAP_HOST_ID, SIGN_IN_IMAP_PORT_ID, SIGN_IN_IMAP_USER_ID,
+    SIGN_IN_NAME_ID, SIGN_IN_PASSWORD_ID, SIGN_IN_SCROLL_ID, SIGN_IN_SMTP_HOST_ID,
     SIGN_IN_SMTP_PORT_ID, SIGN_IN_SMTP_USER_ID, SignInFocus, SurfaceFocus,
 };
 use crate::app::widgets::{
-    IconButtonStyle, disclosure_button_style, field_label, focus_ring, hairline_rule, input_style,
-    preset_button_style, primary_pill_style, quiet_scrollbar_style, quiet_vertical_scrollbar,
-    secondary_button_style, tls_mode_row, tooltip_icon_button, view_loading_status,
+    IconButtonStyle, disclosure_button_style, field_label, focus_ring, focus_ring_pill,
+    hairline_rule, input_style, preset_button_style, primary_pill_style, quiet_scrollbar_style,
+    quiet_vertical_scrollbar, secondary_button_style, tls_mode_row, tooltip_icon_button,
+    view_loading_status,
 };
 use crate::app::{AppState, Message};
 use crate::theme::{icons, tokens};
@@ -26,8 +27,6 @@ impl AppState {
     }
 
     pub(in crate::app) fn view_sign_in(&self) -> Element<'_, Message> {
-        let has_accounts = !self.snapshot.accounts.is_empty();
-        let is_edit = self.sign_in.is_edit();
         let icon_btn_size = tokens::icon_button_size(self.window_width);
 
         let logo = Svg::new(svg::Handle::from_memory(tokens::LOGO_SVG_BYTES))
@@ -37,37 +36,28 @@ impl AppState {
                 color: Some(tokens::PRIMARY),
             });
 
-        let mut top_row = row![].spacing(tokens::SPACE_2).align_y(Alignment::Center);
-        if has_accounts {
-            let back_btn = tooltip_icon_button(
-                icons::IconKind::Back,
-                icons::ICON_SIZE,
-                icon_btn_size,
-                "Back",
-                IconButtonStyle::Normal {
-                    active: false,
-                    focused: self.sign_in_focused(&SignInFocus::Back),
-                },
-                (!self.sign_in.connecting).then_some(Message::CancelSignIn),
-                tooltip::Position::Bottom,
-            );
-            top_row = top_row.push(back_btn);
-        }
-        top_row = top_row.push(logo);
-
-        let heading = if is_edit {
-            "Edit account"
-        } else if has_accounts {
-            "Add account"
-        } else {
-            "Sign in"
-        };
+        let back_btn = tooltip_icon_button(
+            icons::IconKind::Back,
+            icons::ICON_SIZE,
+            icon_btn_size,
+            "Back",
+            IconButtonStyle::Normal {
+                active: false,
+                focused: self.sign_in_focused(&SignInFocus::Back),
+            },
+            (!self.sign_in.connecting).then_some(Message::CancelSignIn),
+            tooltip::Position::Bottom,
+        );
+        let top_row = row![back_btn, logo]
+            .spacing(tokens::SPACE_2)
+            .align_y(Alignment::Center);
 
         let mut preset_row = row![].spacing(tokens::SPACE_2).width(Fill);
         for kind in ALL_PROVIDERS {
             let preset = preset_for(kind);
             let selected = self.sign_in.provider == kind;
-            let focused = self.sign_in_focused(&SignInFocus::Preset(kind));
+            let focused =
+                !self.sign_in.connecting && self.sign_in_focused(&SignInFocus::Preset(kind));
             let btn = button(
                 container(
                     text(preset.label)
@@ -86,14 +76,14 @@ impl AppState {
                 left: tokens::SPACE_2,
                 right: tokens::SPACE_2,
             })
-            .style(move |_theme, status| preset_button_style(selected, focused, status))
+            .style(move |_theme, status| preset_button_style(selected, false, status))
             .on_press_maybe((!self.sign_in.connecting).then_some(Message::SelectPreset(kind)));
-            preset_row = preset_row.push(btn);
+            preset_row = preset_row.push(focus_ring(btn, focused));
         }
 
         let mut stack = column![
             top_row,
-            text(heading)
+            text("Edit account")
                 .size(tokens::HEADLINE_MD.size)
                 .line_height(tokens::HEADLINE_MD.line_height)
                 .font(tokens::HEADLINE_MD.font)
@@ -118,8 +108,6 @@ impl AppState {
             stack = stack.push(banner);
         }
 
-        let password_placeholder = if is_edit { "Unchanged" } else { "" };
-
         stack = stack
             .push(self.labeled_input(
                 "Email",
@@ -134,7 +122,7 @@ impl AppState {
             .push(self.labeled_input(
                 "Password",
                 self.sign_in.password.expose_secret(),
-                password_placeholder,
+                "Unchanged",
                 true,
                 false,
                 SIGN_IN_PASSWORD_ID,
@@ -151,19 +139,6 @@ impl AppState {
                 self.sign_in_focused(&SignInFocus::DisplayName),
                 Message::DisplayNameChanged,
             ));
-
-        if !is_edit {
-            stack = stack.push(self.labeled_input(
-                "From",
-                &self.sign_in.from_email,
-                "hello@domain.example",
-                false,
-                false,
-                SIGN_IN_FROM_ID,
-                self.sign_in_focused(&SignInFocus::FromEmail),
-                Message::FromEmailChanged,
-            ));
-        }
 
         let servers_toggle = button(
             row![
@@ -190,15 +165,12 @@ impl AppState {
             left: tokens::SPACE_1,
             right: tokens::SPACE_1,
         })
-        .style(move |_theme, status| {
-            let mut style = disclosure_button_style(status);
-            if self.sign_in_focused(&SignInFocus::ServersToggle) {
-                style.border.color = tokens::PRIMARY;
-                style.border.width = tokens::FOCUS_RING_WIDTH;
-            }
-            style
-        })
+        .style(|_theme, status| disclosure_button_style(status))
         .on_press_maybe((!self.sign_in.connecting).then_some(Message::ToggleServers));
+        let servers_toggle = focus_ring(
+            servers_toggle,
+            !self.sign_in.connecting && self.sign_in_focused(&SignInFocus::ServersToggle),
+        );
 
         stack = stack.push(hairline_rule()).push(servers_toggle);
 
@@ -210,11 +182,10 @@ impl AppState {
             stack = stack.push(view_loading_status("Verifying IMAP & SMTP connection..."));
         }
 
-        let primary_label = match (is_edit, self.sign_in.connecting) {
-            (true, true) => "Saving...",
-            (true, false) => "Save",
-            (false, true) => "Connecting...",
-            (false, false) => "Connect",
+        let primary_label = if self.sign_in.connecting {
+            "Saving..."
+        } else {
+            "Save"
         };
         let primary_btn = button(
             container(
@@ -238,45 +209,41 @@ impl AppState {
         .style(|_theme, status| primary_pill_style(status))
         .on_press_maybe((!self.sign_in.connecting).then_some(Message::ConnectSubmitted));
         // A PRIMARY border on the PRIMARY fill is invisible; the ring belongs outside the pill.
-        let primary_btn = focus_ring(primary_btn, self.sign_in_focused(&SignInFocus::Connect));
+        let primary_btn = focus_ring_pill(
+            primary_btn,
+            !self.sign_in.connecting && self.sign_in_focused(&SignInFocus::Connect),
+        );
 
-        if has_accounts {
-            let cancel_btn = button(
-                container(
-                    text("Cancel")
-                        .size(tokens::LABEL_LG.size)
-                        .line_height(tokens::LABEL_LG.line_height)
-                        .font(tokens::LABEL_LG.font),
-                )
-                .center_x(Fill)
-                .center_y(Fill),
+        let cancel_btn = button(
+            container(
+                text("Cancel")
+                    .size(tokens::LABEL_LG.size)
+                    .line_height(tokens::LABEL_LG.line_height)
+                    .font(tokens::LABEL_LG.font),
             )
-            .height(tokens::MIN_TAP_TARGET)
-            .padding(Padding {
-                top: tokens::SPACE_3,
-                bottom: tokens::SPACE_3,
-                left: tokens::SPACE_6,
-                right: tokens::SPACE_6,
-            })
-            .style(move |_theme, status| {
-                let mut style = secondary_button_style(status);
-                if self.sign_in_focused(&SignInFocus::Cancel) {
-                    style.border.color = tokens::PRIMARY;
-                    style.border.width = tokens::FOCUS_RING_WIDTH;
-                }
-                style
-            })
-            .on_press_maybe((!self.sign_in.connecting).then_some(Message::CancelSignIn));
+            .center_x(Fill)
+            .center_y(Fill),
+        )
+        .height(tokens::MIN_TAP_TARGET)
+        .padding(Padding {
+            top: tokens::SPACE_3,
+            bottom: tokens::SPACE_3,
+            left: tokens::SPACE_6,
+            right: tokens::SPACE_6,
+        })
+        .style(|_theme, status| secondary_button_style(status))
+        .on_press_maybe((!self.sign_in.connecting).then_some(Message::CancelSignIn));
+        let cancel_btn = focus_ring(
+            cancel_btn,
+            !self.sign_in.connecting && self.sign_in_focused(&SignInFocus::Cancel),
+        );
 
-            stack = stack.push(
-                row![cancel_btn, primary_btn]
-                    .spacing(tokens::SPACE_3)
-                    .align_y(Alignment::Center)
-                    .width(Fill),
-            );
-        } else {
-            stack = stack.push(primary_btn);
-        }
+        stack = stack.push(
+            row![cancel_btn, primary_btn]
+                .spacing(tokens::SPACE_3)
+                .align_y(Alignment::Center)
+                .width(Fill),
+        );
 
         let gutter_x = tokens::fluid_gutter_x(self.window_width);
         let centered = container(stack)
@@ -290,6 +257,7 @@ impl AppState {
             .center_x(Fill);
 
         scrollable(centered)
+            .id(iced::widget::Id::new(SIGN_IN_SCROLL_ID))
             .width(Fill)
             .height(Fill)
             .direction(quiet_vertical_scrollbar())

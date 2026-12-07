@@ -19,7 +19,7 @@ use super::mailbox_list::{self, map_floating_menu_event, map_mailbox_row_key_eve
 use super::message_view::map_quick_reply_key_event;
 use super::modal::{ConfirmationAction, FocusTarget, map_modal_event};
 use super::onboarding::{SessionMode, Step};
-use super::sign_in::{SignInForm, SignInMode};
+use super::sign_in::SignInForm;
 use super::{ActiveSurface, AppState, Message};
 
 impl AppState {
@@ -135,10 +135,7 @@ impl AppState {
             self.onboarding = None;
             let _ = self.start_first_run_onboarding();
         } else if self.surface == ActiveSurface::SignIn
-            && matches!(
-                &self.sign_in.mode,
-                SignInMode::Edit { account_id: edit_id } if edit_id == account_id
-            )
+            && self.sign_in.account_id.as_ref() == Some(account_id)
         {
             self.reset_sign_in(SignInForm::new());
             self.error_banner = None;
@@ -300,13 +297,13 @@ impl AppState {
             }
         };
 
-        let editing_missing = match &self.sign_in.mode {
-            SignInMode::Edit { account_id } if self.surface == ActiveSurface::SignIn => !snapshot
-                .accounts
-                .iter()
-                .any(|a| &a.account_id == account_id),
-            _ => false,
-        };
+        let editing_missing = self.surface == ActiveSurface::SignIn
+            && self.sign_in.account_id.as_ref().is_some_and(|account_id| {
+                !snapshot
+                    .accounts
+                    .iter()
+                    .any(|a| &a.account_id == account_id)
+            });
         let onboarding_saving = self
             .onboarding
             .as_ref()

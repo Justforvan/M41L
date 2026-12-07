@@ -5,6 +5,7 @@ mod view;
 #[cfg(test)]
 pub(crate) use self::view::preferences_folder_grid_columns;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use mail_core::domain::{
     AccountId, AccountPreferenceUpdate, AccountSummary, AppSettings, SenderIdentityId,
     StandardFolder, SyncInterval, validate_sender_identity_input,
 };
+use mail_core::presets::preset_for;
 
 use super::sign_in::SignInForm;
 use super::{ActiveSurface, AppState, Message, format_user_error};
@@ -46,7 +48,112 @@ impl fmt::Display for AccountPickerOption {
     }
 }
 
+/// Sorted non-INBOX remote folder choices shared by the folder pick lists and keyboard cycling.
+pub(super) fn folder_picker_options(acct: &AccountSummary) -> Vec<String> {
+    let preset = preset_for(acct.provider_kind).folder_fallbacks;
+    let mut base_options: BTreeSet<String> = acct
+        .remote_folders
+        .iter()
+        .filter(|name| !name.eq_ignore_ascii_case("INBOX"))
+        .cloned()
+        .collect();
+    for fallback in [preset.sent, preset.archive, preset.trash, preset.junk] {
+        if !fallback.is_empty() && !fallback.eq_ignore_ascii_case("INBOX") {
+            base_options.insert(fallback.to_owned());
+        }
+    }
+    for mapping in &acct.folder_mappings {
+        if mapping.standard_folder != StandardFolder::Inbox
+            && !mapping.remote_folder_name.eq_ignore_ascii_case("INBOX")
+        {
+            base_options.insert(mapping.remote_folder_name.clone());
+        }
+    }
+    base_options.into_iter().collect()
+}
+
+/// Resolves the currently displayed remote folder value for `folder` (explicit mapping or preset fallback).
+pub(super) fn current_folder_mapping(
+    acct: &AccountSummary,
+    folder: StandardFolder,
+) -> Option<String> {
+    let preset = preset_for(acct.provider_kind).folder_fallbacks;
+    acct.folder_mappings
+        .iter()
+        .find(|m| m.standard_folder == folder)
+        .map(|m| m.remote_folder_name.clone())
+        .or_else(|| {
+            let fb = match folder {
+                StandardFolder::Sent => preset.sent,
+                StandardFolder::Archive => preset.archive,
+                StandardFolder::Trash => preset.trash,
+                StandardFolder::Junk => preset.junk,
+                StandardFolder::Inbox | StandardFolder::Drafts => "",
+            };
+            (!fb.is_empty()).then(|| fb.to_owned())
+        })
+}
+
 impl AppState {
+    pub(super) fn handle_select_folders_account(&mut self, account_id: AccountId) -> Task<Message> {
+        if self.modal.is_none() {
+            self.selected_folders_account = Some(account_id);
+            self.folder_mapping_error = None;
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_cycle_folders_account(&mut self) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() || self.snapshot.accounts.len() < 2 {
+            return Task::none();
+        }
+        let current_idx = self
+            .selected_folders_account_summary()
+            .and_then(|acct| {
+                self.snapshot
+                    .accounts
+                    .iter()
+                    .position(|a| a.account_id == acct.account_id)
+            })
+            .unwrap_or(0);
+        let next_idx = (current_idx + 1) % self.snapshot.accounts.len();
+        let next_id = self.snapshot.accounts[next_idx].account_id.clone();
+        self.handle_select_folders_account(next_id)
+    }
+
+    pub(super) fn handle_cycle_folder_mapping(
+        &mut self,
+        standard_folder: StandardFolder,
+    ) -> Task<Message> {
+        if self.shutting_down || self.modal.is_some() {
+            return Task::none();
+        }
+        let Some(acct) = self.selected_folders_account_summary().cloned() else {
+            return Task::none();
+        };
+        let options = folder_picker_options(&acct);
+        if options.is_empty() {
+            return Task::none();
+        }
+        let current = current_folder_mapping(&acct, standard_folder);
+        let next_idx = match current
+            .as_deref()
+            .and_then(|cur| options.iter().position(|opt| opt == cur))
+        {
+            Some(idx) => (idx + 1) % options.len(),
+            None => 0,
+        };
+        let next_remote = options[next_idx].clone();
+        if options.len() == 1
+            && acct.folder_mappings.iter().any(|m| {
+                m.standard_folder == standard_folder && m.remote_folder_name == next_remote
+            })
+        {
+            return Task::none();
+        }
+        self.handle_set_folder_mapping(acct.account_id, standard_folder, next_remote)
+    }
+
     pub(super) fn handle_set_folder_mapping(
         &mut self,
         account_id: AccountId,

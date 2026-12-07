@@ -14,7 +14,7 @@ use mail_core::domain::{
 use super::mailbox_list::RowTriageControl;
 use super::preferences::AccountRowStatus;
 use super::widgets::{
-    danger_pill_style, focus_ring, inline_status_strip, modal_cancel_button_style,
+    danger_pill_style, focus_ring, focus_ring_pill, inline_status_strip, modal_cancel_button_style,
     primary_pill_style,
 };
 use super::{ActiveSurface, AppState, Message, format_user_error};
@@ -583,8 +583,9 @@ impl AppState {
             left: tokens::SPACE_6,
             right: tokens::SPACE_6,
         })
-        .style(move |_theme, status| modal_cancel_button_style(cancel_focused, status))
+        .style(|_theme, status| modal_cancel_button_style(false, status))
         .on_press_maybe((!modal.busy).then_some(Message::ModalDismissed));
+        let cancel_btn = focus_ring(cancel_btn, cancel_focused);
 
         let confirm_btn = button(
             container(
@@ -604,15 +605,11 @@ impl AppState {
             right: tokens::SPACE_6,
         })
         .style(move |_theme, status| match tone {
-            ConfirmationTone::Danger => danger_pill_style(confirm_focused, status),
+            ConfirmationTone::Danger => danger_pill_style(status),
             ConfirmationTone::Primary => primary_pill_style(status),
         })
         .on_press_maybe((!modal.busy).then_some(Message::ModalConfirmed));
-        let confirm_btn = match tone {
-            // The danger tone keeps its inline ring; the primary fill needs an outside ring.
-            ConfirmationTone::Danger => confirm_btn.into(),
-            ConfirmationTone::Primary => focus_ring(confirm_btn, confirm_focused),
-        };
+        let confirm_btn = focus_ring_pill(confirm_btn, confirm_focused);
 
         let mut body_col = column![
             text(modal.title())

@@ -1,4 +1,4 @@
-//! Sign In and Edit Account form state, request builders, and update handlers.
+//! Edit Account form state, request builder, and update handlers.
 
 mod view;
 
@@ -7,29 +7,20 @@ use std::sync::Arc;
 use iced::Task;
 use mail_core::credentials::SecretString;
 use mail_core::domain::{
-    AccountId, AccountSummary, AddAccountRequest, ProviderKind, TlsMode,
-    UpdateAccountConnectionRequest,
+    AccountId, AccountSummary, ProviderKind, TlsMode, UpdateAccountConnectionRequest,
 };
 use mail_core::presets::preset_for;
 
 use super::{ActiveSurface, AppState, Message, format_user_error};
 
-/// Distinguishes initial/additional account onboarding from editing an existing account.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SignInMode {
-    Add { return_to_preferences: bool },
-    Edit { account_id: AccountId },
-}
-
-/// Interactive state for the `UX-DR16` Sign In form (add and edit modes).
+/// Interactive state for the Edit Account form.
 #[derive(Debug, Clone)]
 pub struct SignInForm {
-    pub mode: SignInMode,
+    pub account_id: Option<AccountId>,
     pub provider: ProviderKind,
     pub email: String,
     pub password: SecretString,
     pub display_name: String,
-    pub from_email: String,
     pub servers_expanded: bool,
     pub imap_host: String,
     pub imap_port: String,
@@ -51,28 +42,15 @@ impl Default for SignInForm {
 }
 
 impl SignInForm {
-    /// Initializes Sign In defaulted to the local static `iCloud` preset.
+    /// Initializes an inactive form cleared to the local static `iCloud` preset defaults.
     pub fn new() -> Self {
-        Self::new_add(false)
-    }
-
-    /// Retained v1 add form used by regression tests; the user-facing add flow is Onboarding.
-    #[cfg(test)]
-    pub fn for_add_from_preferences() -> Self {
-        Self::new_add(true)
-    }
-
-    fn new_add(return_to_preferences: bool) -> Self {
         let preset = preset_for(ProviderKind::ICloud);
         Self {
-            mode: SignInMode::Add {
-                return_to_preferences,
-            },
+            account_id: None,
             provider: preset.provider_kind,
             email: String::new(),
             password: SecretString::new(String::new()),
             display_name: String::new(),
-            from_email: String::new(),
             servers_expanded: false,
             imap_host: preset.imap_host.to_owned(),
             imap_port: preset.imap_port.to_string(),
@@ -88,19 +66,16 @@ impl SignInForm {
         }
     }
 
-    /// Initializes Sign In in edit mode prefilled from an existing account with blank password.
+    /// Initializes the edit form prefilled from an existing account with blank password.
     pub fn for_edit(account: &AccountSummary) -> Self {
         let email = account.smtp_username.clone();
         let imap_username_custom = account.imap_username != email;
         Self {
-            mode: SignInMode::Edit {
-                account_id: account.account_id.clone(),
-            },
+            account_id: Some(account.account_id.clone()),
             provider: account.provider_kind,
             email,
             password: SecretString::new(String::new()),
             display_name: account.display_name.clone(),
-            from_email: String::new(),
             servers_expanded: true,
             imap_host: account.imap_host.clone(),
             imap_port: account.imap_port.to_string(),
@@ -116,8 +91,9 @@ impl SignInForm {
         }
     }
 
+    #[cfg(test)]
     pub fn is_edit(&self) -> bool {
-        matches!(self.mode, SignInMode::Edit { .. })
+        self.account_id.is_some()
     }
 
     /// Applies static local preset connection defaults while preserving entered user fields.
@@ -168,42 +144,9 @@ impl SignInForm {
         preset_for(self.provider).email_placeholder
     }
 
-    /// Builds an `AddAccountRequest` from the current form values.
-    pub fn build_request(&self) -> Result<AddAccountRequest, &'static str> {
-        let imap_port = parse_port(&self.imap_port, "Invalid IMAP port")?;
-        let smtp_port = parse_port(&self.smtp_port, "Invalid SMTP port")?;
-
-        let imap_username = if self.imap_username.trim().is_empty() {
-            self.email.clone()
-        } else {
-            self.imap_username.clone()
-        };
-        let smtp_username = if self.smtp_username.trim().is_empty() {
-            self.email.clone()
-        } else {
-            self.smtp_username.clone()
-        };
-
-        Ok(AddAccountRequest {
-            provider_kind: self.provider,
-            display_name: self.display_name.clone(),
-            from_email: self.from_email.clone(),
-            imap_host: self.imap_host.clone(),
-            imap_port,
-            imap_tls_mode: self.imap_tls_mode,
-            imap_username,
-            imap_password: self.password.clone(),
-            smtp_host: self.smtp_host.clone(),
-            smtp_port,
-            smtp_tls_mode: self.smtp_tls_mode,
-            smtp_username,
-            smtp_password: self.password.clone(),
-        })
-    }
-
-    /// Builds an `UpdateAccountConnectionRequest` in edit mode (blank password maps to `None`).
+    /// Builds an `UpdateAccountConnectionRequest` (blank password maps to `None`).
     pub fn build_update_request(&self) -> Result<UpdateAccountConnectionRequest, &'static str> {
-        let SignInMode::Edit { account_id } = &self.mode else {
+        let Some(account_id) = &self.account_id else {
             return Err("Account not found");
         };
         let imap_port = parse_port(&self.imap_port, "Invalid IMAP port")?;
@@ -256,52 +199,26 @@ impl AppState {
         if self.shutting_down || self.sign_in.connecting {
             return Task::none();
         }
-        match self.sign_in.mode {
-            SignInMode::Add { .. } => {
-                let req = match self.sign_in.build_request() {
-                    Ok(req) => req,
-                    Err(validation_err) => {
-                        self.error_banner = Some(validation_err.to_owned());
-                        return Task::none();
-                    }
-                };
-                self.sign_in_seq = self.sign_in_seq.wrapping_add(1);
-                let seq = self.sign_in_seq;
-                self.sign_in.connecting = true;
-                self.error_banner = None;
-                let core = Arc::clone(&self.core);
-                Task::perform(
-                    async move {
-                        core.add_account(req)
-                            .await
-                            .map_err(|err| format_user_error(&err))
-                    },
-                    move |res| Message::AddAccountCompleted(seq, res),
-                )
+        let req = match self.sign_in.build_update_request() {
+            Ok(req) => req,
+            Err(validation_err) => {
+                self.error_banner = Some(validation_err.to_owned());
+                return Task::none();
             }
-            SignInMode::Edit { .. } => {
-                let req = match self.sign_in.build_update_request() {
-                    Ok(req) => req,
-                    Err(validation_err) => {
-                        self.error_banner = Some(validation_err.to_owned());
-                        return Task::none();
-                    }
-                };
-                self.sign_in_seq = self.sign_in_seq.wrapping_add(1);
-                let seq = self.sign_in_seq;
-                self.sign_in.connecting = true;
-                self.error_banner = None;
-                let core = Arc::clone(&self.core);
-                Task::perform(
-                    async move {
-                        core.update_account_connection(req)
-                            .await
-                            .map_err(|err| format_user_error(&err))
-                    },
-                    move |res| Message::UpdateAccountCompleted(seq, res),
-                )
-            }
-        }
+        };
+        self.sign_in_seq = self.sign_in_seq.wrapping_add(1);
+        let seq = self.sign_in_seq;
+        self.sign_in.connecting = true;
+        self.error_banner = None;
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.update_account_connection(req)
+                    .await
+                    .map_err(|err| format_user_error(&err))
+            },
+            move |res| Message::UpdateAccountCompleted(seq, res),
+        )
     }
 
     pub(super) fn handle_cancel_sign_in(&mut self) -> Task<Message> {
@@ -309,73 +226,10 @@ impl AppState {
             return Task::none();
         }
         self.onboarding = None;
-        let return_to_preferences = matches!(
-            self.sign_in.mode,
-            SignInMode::Edit { .. }
-                | SignInMode::Add {
-                    return_to_preferences: true
-                }
-        );
         self.reset_sign_in(SignInForm::new());
         self.error_banner = None;
-        self.surface = if return_to_preferences {
-            ActiveSurface::Preferences
-        } else {
-            ActiveSurface::MailboxList
-        };
+        self.surface = ActiveSurface::Preferences;
         Task::none()
-    }
-
-    pub(super) fn handle_add_account_completed(
-        &mut self,
-        seq: u64,
-        result: Result<AccountSummary, String>,
-    ) -> Task<Message> {
-        if seq != self.sign_in_seq {
-            return Task::none();
-        }
-        match result {
-            Ok(summary) => {
-                if self.shutting_down {
-                    self.sign_in.connecting = false;
-                    return Task::none();
-                }
-                let return_to_preferences = matches!(
-                    self.sign_in.mode,
-                    SignInMode::Add {
-                        return_to_preferences: true
-                    }
-                );
-                self.onboarding = None;
-                if self.snapshot.settings.default_account_id.is_none() {
-                    self.snapshot.settings.default_account_id = Some(summary.account_id.clone());
-                }
-                if !self
-                    .snapshot
-                    .accounts
-                    .iter()
-                    .any(|acct| acct.account_id == summary.account_id)
-                {
-                    self.snapshot.accounts.push(summary);
-                }
-                self.reset_sign_in(SignInForm::new());
-                self.surface = if return_to_preferences {
-                    ActiveSurface::Preferences
-                } else {
-                    ActiveSurface::MailboxList
-                };
-                self.error_banner = None;
-                self.reload_snapshot_task()
-            }
-            Err(err_msg) => {
-                self.sign_in.connecting = false;
-                if self.shutting_down {
-                    return Task::none();
-                }
-                self.error_banner = Some(err_msg);
-                Task::none()
-            }
-        }
     }
 
     pub(super) fn handle_update_account_completed(

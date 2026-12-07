@@ -13,6 +13,7 @@ mod sign_in;
 use iced::event::{self, Event};
 use iced::keyboard;
 use iced::mouse;
+use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{Id, operation};
 use iced::{Task, window};
 use mail_core::domain::{
@@ -24,12 +25,12 @@ use mail_core::service::SetupProtocol;
 use super::mailbox_list::RowTriageControl;
 use super::modal::FocusTarget;
 use super::{ActiveSurface, AppState, Message};
+use crate::theme::tokens;
 
-/// Widget ids for the Sign In text stops (`Id::new` only accepts `&'static str`).
+/// Widget ids for the Edit Account text stops (`Id::new` only accepts `&'static str`).
 pub(crate) const SIGN_IN_EMAIL_ID: &str = "m41l-sign-in-email";
 pub(crate) const SIGN_IN_PASSWORD_ID: &str = "m41l-sign-in-password";
 pub(crate) const SIGN_IN_NAME_ID: &str = "m41l-sign-in-name";
-pub(crate) const SIGN_IN_FROM_ID: &str = "m41l-sign-in-from";
 pub(crate) const SIGN_IN_IMAP_HOST_ID: &str = "m41l-sign-in-imap-host";
 pub(crate) const SIGN_IN_IMAP_PORT_ID: &str = "m41l-sign-in-imap-port";
 pub(crate) const SIGN_IN_IMAP_USER_ID: &str = "m41l-sign-in-imap-user";
@@ -47,6 +48,9 @@ pub(crate) const ONBOARDING_SMTP_USER_ID: &str = "m41l-onboarding-smtp-user";
 pub(crate) const ONBOARDING_IMAP_PASSWORD_ID: &str = "m41l-onboarding-imap-password";
 pub(crate) const ONBOARDING_SMTP_PASSWORD_ID: &str = "m41l-onboarding-smtp-password";
 pub(crate) const MAILBOX_SEARCH_ID: &str = "m41l-mailbox-search";
+pub(crate) const ONBOARDING_SCROLL_ID: &str = "m41l-onboarding-scroll";
+pub(crate) const PREFERENCES_SCROLL_ID: &str = "m41l-preferences-scroll";
+pub(crate) const SIGN_IN_SCROLL_ID: &str = "m41l-sign-in-scroll";
 const SURFACE_BLUR_ID: &str = "m41l-surface-blur";
 
 /// Drops Iced widget focus so the surface focus model owns the next key event.
@@ -90,7 +94,7 @@ pub enum OnboardingFocus {
     HelpDone,
 }
 
-/// One visual-order keyboard stop on the Sign In / Edit Account form.
+/// One visual-order keyboard stop on the Edit Account form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInFocus {
     Back,
@@ -98,7 +102,6 @@ pub enum SignInFocus {
     Email,
     Password,
     DisplayName,
-    FromEmail,
     ServersToggle,
     ImapHost,
     ImapPort,
@@ -169,7 +172,7 @@ pub enum PreferencesFocus {
     IdentityEmail(AccountId),
     AddIdentity(AccountId),
     FolderPicker(StandardFolder),
-    /// Folders account selector shown only with 2+ accounts (inert pick list).
+    /// Folders account selector shown only with 2+ accounts (Enter/Space cycles accounts).
     FoldersAccount,
     SyncInterval(AccountId, SyncInterval),
     GlobalNotifications,
@@ -203,6 +206,13 @@ pub(super) enum SurfaceListenerMode {
     Surface,
 }
 
+/// Scroll adjustment paired with a keyboard focus move on a scrollable surface.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FocusScroll {
+    Absolute { id: Id, y: f32 },
+    Relative { id: Id, y: f32 },
+}
+
 fn stop(target: SurfaceFocus, activate: Message) -> FocusStop {
     FocusStop {
         target,
@@ -219,13 +229,58 @@ fn text(target: SurfaceFocus, id: &'static str) -> FocusStop {
     }
 }
 
-/// A focusable pick list cannot be opened by keyboard in Iced 0.14; it renders a ring only.
-fn inert(target: SurfaceFocus) -> FocusStop {
-    FocusStop {
+fn is_onboarding_body_stop(target: &SurfaceFocus) -> bool {
+    matches!(
         target,
-        activate: None,
-        text_id: None,
+        SurfaceFocus::Onboarding(focus)
+            if !matches!(
+                focus,
+                OnboardingFocus::Back
+                    | OnboardingFocus::Primary
+                    | OnboardingFocus::EditDetails
+                    | OnboardingFocus::SaveHelp
+                    | OnboardingFocus::HelpClose
+                    | OnboardingFocus::HelpCopy
+                    | OnboardingFocus::HelpLink
+                    | OnboardingFocus::HelpDone
+            )
+    )
+}
+
+fn is_message_view_body_stop(target: &SurfaceFocus) -> bool {
+    matches!(
+        target,
+        SurfaceFocus::MessageView(
+            MessageViewFocus::LoadImages(_)
+                | MessageViewFocus::AttachmentSave(_, _)
+                | MessageViewFocus::AttachmentOpen(_, _)
+                | MessageViewFocus::QuickReply
+        )
+    )
+}
+
+fn relative_body_offset(
+    stops: &[FocusStop],
+    target: &SurfaceFocus,
+    in_body: impl Fn(&SurfaceFocus) -> bool,
+) -> Option<f32> {
+    let mut total = 0usize;
+    let mut matched = None;
+    for stop in stops {
+        if !in_body(&stop.target) {
+            continue;
+        }
+        if &stop.target == target {
+            matched = Some(total);
+        }
+        total += 1;
     }
+    let pos = matched?;
+    Some(if total <= 1 {
+        0.0
+    } else {
+        (pos as f32) / ((total - 1) as f32)
+    })
 }
 
 impl AppState {
@@ -305,9 +360,98 @@ impl AppState {
         self.surface_focus = Some(target.clone());
         self.restored_focus = None;
         self.mirror_row_focus(&target);
-        match text_id {
+        let focus_task = match text_id {
             Some(id) => operation::focus(id),
             None => operation::focus(Id::new(SURFACE_BLUR_ID)),
+        };
+        match self.scroll_for_focus_stop(&stops, &target) {
+            Some(FocusScroll::Absolute { id, y }) => Task::batch([
+                focus_task,
+                operation::scroll_to(
+                    id,
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(y),
+                    },
+                ),
+            ]),
+            Some(FocusScroll::Relative { id, y }) => Task::batch([
+                focus_task,
+                operation::snap_to(
+                    id,
+                    RelativeOffset {
+                        x: None,
+                        y: Some(y),
+                    },
+                ),
+            ]),
+            None => focus_task,
+        }
+    }
+
+    /// Computes the scroll-into-view target for `target`, leaving fixed chrome untouched.
+    pub(crate) fn scroll_for_focus_stop(
+        &self,
+        stops: &[FocusStop],
+        target: &SurfaceFocus,
+    ) -> Option<FocusScroll> {
+        match target {
+            SurfaceFocus::Mailbox(MailboxFocus::Row(id) | MailboxFocus::RowTriage(id, _)) => self
+                .mailbox
+                .page
+                .rows
+                .iter()
+                .position(|row| &row.thread_id == id)
+                .map(|idx| FocusScroll::Absolute {
+                    id: self.mailbox.scrollable_id.clone(),
+                    y: (idx as f32) * tokens::THREAD_ROW_STRIDE,
+                }),
+            SurfaceFocus::Mailbox(MailboxFocus::DraftRow(id) | MailboxFocus::DraftDiscard(id)) => {
+                self.mailbox
+                    .draft_page
+                    .rows
+                    .iter()
+                    .position(|row| &row.draft_id == id)
+                    .map(|idx| FocusScroll::Absolute {
+                        id: self.mailbox.scrollable_id.clone(),
+                        y: (idx as f32) * tokens::THREAD_ROW_STRIDE,
+                    })
+            }
+            SurfaceFocus::Mailbox(_) => None,
+            SurfaceFocus::Preferences(_) => {
+                relative_body_offset(stops, target, |_| true).map(|y| FocusScroll::Relative {
+                    id: Id::new(PREFERENCES_SCROLL_ID),
+                    y,
+                })
+            }
+            SurfaceFocus::SignIn(_) => {
+                relative_body_offset(stops, target, |_| true).map(|y| FocusScroll::Relative {
+                    id: Id::new(SIGN_IN_SCROLL_ID),
+                    y,
+                })
+            }
+            SurfaceFocus::Onboarding(_) => {
+                relative_body_offset(stops, target, is_onboarding_body_stop).map(|y| {
+                    FocusScroll::Relative {
+                        id: Id::new(ONBOARDING_SCROLL_ID),
+                        y,
+                    }
+                })
+            }
+            SurfaceFocus::MessageView(MessageViewFocus::QuickReply) => {
+                Some(FocusScroll::Relative {
+                    id: self.message_view.scrollable_id.clone(),
+                    y: 1.0,
+                })
+            }
+            SurfaceFocus::MessageView(_) => {
+                relative_body_offset(stops, target, is_message_view_body_stop).map(|y| {
+                    FocusScroll::Relative {
+                        id: self.message_view.scrollable_id.clone(),
+                        y,
+                    }
+                })
+            }
         }
     }
 

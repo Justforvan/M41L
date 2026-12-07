@@ -12,7 +12,6 @@ use super::{boot_test_core, drive_output, dummy_account};
 use crate::app::modal::{ConfirmationModal, FocusTarget, ModalFocus};
 use crate::app::onboarding::{SessionMode, Step};
 use crate::app::preferences::AccountRowStatus;
-use crate::app::sign_in::SignInMode;
 use crate::app::{ActiveSurface, AppState, Message};
 
 #[tokio::test]
@@ -209,7 +208,7 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
     assert_eq!(preserved.password.expose_secret(), "first-run-pass");
     assert_eq!(preserved.connection_attempt_id, attempt_before.unwrap());
 
-    // CoreEvent::AccountRemoved during SignInMode::Edit (2 -> 1) resets SignInForm and returns to Preferences.
+    // CoreEvent::AccountRemoved during Edit Account (2 -> 1) resets SignInForm and returns to Preferences.
     let acct_x = dummy_account();
     let acct_y = dummy_account();
     let acct_x_id = acct_x.account_id.clone();
@@ -224,12 +223,7 @@ async fn ui_account_removal_transitions_two_to_one_and_one_to_zero_and_handles_m
         acct_x_id.clone(),
     )));
     assert_eq!(state.surface, ActiveSurface::Preferences);
-    assert_eq!(
-        state.sign_in.mode,
-        SignInMode::Add {
-            return_to_preferences: false
-        }
-    );
+    assert_eq!(state.sign_in.account_id, None);
     assert!(state.error_banner.is_none());
     assert_eq!(state.snapshot.accounts.len(), 1);
     assert_eq!(state.snapshot.accounts[0].account_id, acct_y_id);

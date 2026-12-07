@@ -6,6 +6,7 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding,
 use mail_core::domain::TlsMode;
 
 use super::buttons::preset_button_style;
+use super::styles::focus_ring;
 use crate::app::Message;
 use crate::theme::{icons, tokens};
 
@@ -59,11 +60,9 @@ pub(in crate::app) fn tls_mode_row<'a>(
             left: tokens::SPACE_2,
             right: tokens::SPACE_2,
         })
-        .style(move |_theme, status| {
-            preset_button_style(active, focused_mode == Some(mode), status)
-        })
+        .style(move |_theme, status| preset_button_style(active, false, status))
         .on_press_maybe((!disabled).then(|| on_select(mode)));
-        r = r.push(btn);
+        r = r.push(focus_ring(btn, !disabled && focused_mode == Some(mode)));
     }
     column![field_label("TLS"), r]
         .spacing(tokens::SPACE_1)

@@ -1098,6 +1098,7 @@ fn loading_and_sync_state_transitions_stop_cleanly_at_idle() {
     assert!(!state.has_active_loading());
 
     state.surface = ActiveSurface::SignIn;
+    state.sign_in = crate::app::sign_in::SignInForm::for_edit(&state.snapshot.accounts[0]);
     state.sign_in.connecting = true;
     state.sign_in.servers_expanded = false;
     assert!(state.has_active_loading());
@@ -1108,7 +1109,7 @@ fn loading_and_sync_state_transitions_stop_cleanly_at_idle() {
     );
     let _ = state.view();
     let sign_in_seq = state.sign_in_seq;
-    let _ = state.update(Message::AddAccountCompleted(
+    let _ = state.update(Message::UpdateAccountCompleted(
         sign_in_seq,
         Err(String::from("Auth failed")),
     ));

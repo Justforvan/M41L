@@ -1,4 +1,4 @@
-//! Sign In / Edit Account stop builder.
+//! Edit Account stop builder.
 //!
 //! Stops are rebuilt from current state on every key event so a stale list can never strand
 //! focus. Text stops carry a widget `Id` and are focused with `operation::focus`; they are
@@ -8,9 +8,9 @@ use mail_core::domain::TlsMode;
 use mail_core::presets::ALL_PROVIDERS;
 
 use super::{
-    FocusStop, SIGN_IN_EMAIL_ID, SIGN_IN_FROM_ID, SIGN_IN_IMAP_HOST_ID, SIGN_IN_IMAP_PORT_ID,
-    SIGN_IN_IMAP_USER_ID, SIGN_IN_NAME_ID, SIGN_IN_PASSWORD_ID, SIGN_IN_SMTP_HOST_ID,
-    SIGN_IN_SMTP_PORT_ID, SIGN_IN_SMTP_USER_ID, SignInFocus, SurfaceFocus, stop, text,
+    FocusStop, SIGN_IN_EMAIL_ID, SIGN_IN_IMAP_HOST_ID, SIGN_IN_IMAP_PORT_ID, SIGN_IN_IMAP_USER_ID,
+    SIGN_IN_NAME_ID, SIGN_IN_PASSWORD_ID, SIGN_IN_SMTP_HOST_ID, SIGN_IN_SMTP_PORT_ID,
+    SIGN_IN_SMTP_USER_ID, SignInFocus, SurfaceFocus, stop, text,
 };
 use crate::app::{AppState, Message};
 
@@ -19,14 +19,10 @@ impl AppState {
         if self.sign_in.connecting {
             return Vec::new();
         }
-        let has_accounts = !self.snapshot.accounts.is_empty();
-        let mut stops = Vec::new();
-        if has_accounts {
-            stops.push(stop(
-                SurfaceFocus::SignIn(SignInFocus::Back),
-                Message::CancelSignIn,
-            ));
-        }
+        let mut stops = vec![stop(
+            SurfaceFocus::SignIn(SignInFocus::Back),
+            Message::CancelSignIn,
+        )];
         for kind in ALL_PROVIDERS {
             stops.push(stop(
                 SurfaceFocus::SignIn(SignInFocus::Preset(kind)),
@@ -45,12 +41,6 @@ impl AppState {
             SurfaceFocus::SignIn(SignInFocus::DisplayName),
             SIGN_IN_NAME_ID,
         ));
-        if !self.sign_in.is_edit() {
-            stops.push(text(
-                SurfaceFocus::SignIn(SignInFocus::FromEmail),
-                SIGN_IN_FROM_ID,
-            ));
-        }
         stops.push(stop(
             SurfaceFocus::SignIn(SignInFocus::ServersToggle),
             Message::ToggleServers,
@@ -93,12 +83,10 @@ impl AppState {
                 SIGN_IN_SMTP_USER_ID,
             ));
         }
-        if has_accounts {
-            stops.push(stop(
-                SurfaceFocus::SignIn(SignInFocus::Cancel),
-                Message::CancelSignIn,
-            ));
-        }
+        stops.push(stop(
+            SurfaceFocus::SignIn(SignInFocus::Cancel),
+            Message::CancelSignIn,
+        ));
         stops.push(stop(
             SurfaceFocus::SignIn(SignInFocus::Connect),
             Message::ConnectSubmitted,

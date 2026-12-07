@@ -11,7 +11,7 @@ use mail_render::attachments::format_attachment_size;
 
 use super::{ComposerField, ComposerFocus, ComposerSaveStatus, ComposerState};
 use crate::app::widgets::{
-    IconButtonStyle, field_label, hairline_rule, input_style, pick_list_menu_style,
+    IconButtonStyle, field_label, focus_ring, hairline_rule, input_style, pick_list_menu_style,
     pick_list_style, quiet_scrollbar_style, quiet_vertical_scrollbar, send_pill,
     tooltip_icon_button,
 };
@@ -277,17 +277,10 @@ impl AppState {
         })
         .text_size(tokens::BODY_LG.size)
         .font(tokens::BODY_LG.font)
-        .style(move |_theme, status| {
-            let mut style = pick_list_style(status);
-            if focused {
-                style.border.color = tokens::PRIMARY;
-                style.border.width = tokens::FOCUS_RING_WIDTH;
-            }
-            style
-        })
+        .style(|_theme, status| pick_list_style(status))
         .menu_style(|_theme| pick_list_menu_style());
 
-        row![composer_field_label("From"), picker]
+        row![composer_field_label("From"), focus_ring(picker, focused)]
             .spacing(tokens::SPACE_3)
             .align_y(Alignment::Center)
             .width(Fill)
@@ -515,7 +508,7 @@ fn composer_toggle(
     focused: bool,
     window_width: f32,
 ) -> Element<'static, Message> {
-    button(
+    let btn = button(
         text(label)
             .size(tokens::LABEL_MD.size)
             .line_height(tokens::LABEL_MD.line_height)
@@ -528,18 +521,9 @@ fn composer_toggle(
         left: tokens::SPACE_2,
         right: tokens::SPACE_2,
     })
-    .style(move |_theme, status| composer_toggle_style(active, focused, status))
-    .on_press(message)
-    .into()
-}
-
-fn composer_toggle_style(active: bool, focused: bool, status: button::Status) -> button::Style {
-    let mut style = crate::app::widgets::preset_button_style(active, focused, status);
-    if focused && status != button::Status::Disabled {
-        style.border.color = tokens::PRIMARY;
-        style.border.width = tokens::FOCUS_RING_WIDTH;
-    }
-    style
+    .style(move |_theme, status| crate::app::widgets::preset_button_style(active, false, status))
+    .on_press(message);
+    focus_ring(btn, focused)
 }
 
 fn composer_line_input_style(status: text_input::Status) -> text_input::Style {
