@@ -22,11 +22,13 @@ pub struct FolderFallbacks {
     pub junk: &'static str,
 }
 
-/// Static local connection and quirk profile for a provider preset.
+/// Static local connection, display, and quirk profile for a provider preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderPreset {
     pub provider_kind: ProviderKind,
     pub label: &'static str,
+    /// Example address shown in the Sign In `Email` field.
+    pub email_placeholder: &'static str,
     pub imap_host: &'static str,
     pub imap_port: u16,
     pub imap_tls_mode: TlsMode,
@@ -46,6 +48,7 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
         ProviderKind::ICloud => ProviderPreset {
             provider_kind: ProviderKind::ICloud,
             label: "iCloud",
+            email_placeholder: "name@icloud.com",
             imap_host: "imap.mail.me.com",
             imap_port: 993,
             imap_tls_mode: TlsMode::ImplicitTls,
@@ -66,6 +69,7 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
         ProviderKind::Fastmail => ProviderPreset {
             provider_kind: ProviderKind::Fastmail,
             label: "Fastmail",
+            email_placeholder: "name@fastmail.com",
             imap_host: "imap.fastmail.com",
             imap_port: 993,
             imap_tls_mode: TlsMode::ImplicitTls,
@@ -86,6 +90,7 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
         ProviderKind::Gmail => ProviderPreset {
             provider_kind: ProviderKind::Gmail,
             label: "Gmail",
+            email_placeholder: "name@gmail.com",
             imap_host: "imap.gmail.com",
             imap_port: 993,
             imap_tls_mode: TlsMode::ImplicitTls,
@@ -106,6 +111,7 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
         ProviderKind::Custom => ProviderPreset {
             provider_kind: ProviderKind::Custom,
             label: "Custom",
+            email_placeholder: "name@domain.example",
             imap_host: "",
             imap_port: 993,
             imap_tls_mode: TlsMode::ImplicitTls,
@@ -128,6 +134,8 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{ALL_PROVIDERS, FolderFallbacks, ICLOUD_RULE4_HINT, preset_for};
     use crate::domain::{EnvelopeFromMode, ProviderKind, TlsMode};
 
@@ -136,6 +144,7 @@ mod tests {
         assert_eq!(ALL_PROVIDERS.len(), 4);
 
         let icloud = preset_for(ProviderKind::ICloud);
+        assert_eq!(icloud.email_placeholder, "name@icloud.com");
         assert_eq!(icloud.imap_host, "imap.mail.me.com");
         assert_eq!(icloud.imap_port, 993);
         assert_eq!(icloud.imap_tls_mode, TlsMode::ImplicitTls);
@@ -157,6 +166,7 @@ mod tests {
         assert_eq!(icloud.hint, Some(ICLOUD_RULE4_HINT));
 
         let fastmail = preset_for(ProviderKind::Fastmail);
+        assert_eq!(fastmail.email_placeholder, "name@fastmail.com");
         assert_eq!(fastmail.imap_host, "imap.fastmail.com");
         assert_eq!(fastmail.imap_port, 993);
         assert_eq!(fastmail.imap_tls_mode, TlsMode::ImplicitTls);
@@ -178,6 +188,7 @@ mod tests {
         assert_eq!(fastmail.hint, None);
 
         let gmail = preset_for(ProviderKind::Gmail);
+        assert_eq!(gmail.email_placeholder, "name@gmail.com");
         assert_eq!(gmail.imap_host, "imap.gmail.com");
         assert_eq!(gmail.imap_port, 993);
         assert_eq!(gmail.imap_tls_mode, TlsMode::ImplicitTls);
@@ -199,6 +210,7 @@ mod tests {
         assert_eq!(gmail.hint, None);
 
         let custom = preset_for(ProviderKind::Custom);
+        assert_eq!(custom.email_placeholder, "name@domain.example");
         assert_eq!(custom.imap_host, "");
         assert_eq!(custom.imap_port, 993);
         assert_eq!(custom.imap_tls_mode, TlsMode::ImplicitTls);
@@ -218,5 +230,20 @@ mod tests {
             }
         );
         assert_eq!(custom.hint, None);
+    }
+
+    #[test]
+    fn every_provider_has_a_distinct_email_placeholder() {
+        let mut seen = HashSet::new();
+
+        for kind in ALL_PROVIDERS {
+            let placeholder = preset_for(kind).email_placeholder;
+            assert!(!placeholder.is_empty(), "{kind:?} placeholder is empty");
+            assert!(placeholder.contains('@'), "{kind:?} placeholder has no @");
+            assert!(
+                seen.insert(placeholder),
+                "duplicate placeholder for {kind:?}: {placeholder}"
+            );
+        }
     }
 }

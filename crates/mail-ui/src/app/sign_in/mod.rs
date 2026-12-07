@@ -162,6 +162,11 @@ impl SignInForm {
         preset_for(self.provider).hint
     }
 
+    /// Returns the provider-specific `Email` placeholder for the active preset.
+    pub fn email_placeholder(&self) -> &'static str {
+        preset_for(self.provider).email_placeholder
+    }
+
     /// Builds an `AddAccountRequest` from the current form values.
     pub fn build_request(&self) -> Result<AddAccountRequest, &'static str> {
         let imap_port = parse_port(&self.imap_port, "Invalid IMAP port")?;

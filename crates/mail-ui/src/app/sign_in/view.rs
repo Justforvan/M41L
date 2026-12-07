@@ -124,7 +124,7 @@ impl AppState {
             .push(self.labeled_input(
                 "Email",
                 &self.sign_in.email,
-                "name@icloud.com",
+                self.sign_in.email_placeholder(),
                 false,
                 false,
                 SIGN_IN_EMAIL_ID,

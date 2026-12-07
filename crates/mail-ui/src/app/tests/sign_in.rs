@@ -458,6 +458,21 @@ async fn sign_in_presets_servers_disclosure_busy_guard_and_happy_path_transition
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn email_placeholder_follows_preset_without_mutating_entered_email() {
+    use crate::app::sign_in::SignInForm;
+    use mail_core::presets::{ALL_PROVIDERS, preset_for};
+
+    let mut form = SignInForm::new();
+    form.set_email(String::from("alice@example.com"));
+
+    for kind in ALL_PROVIDERS {
+        form.select_preset(kind);
+        assert_eq!(form.email_placeholder(), preset_for(kind).email_placeholder);
+        assert_eq!(form.email, "alice@example.com");
+    }
+}
+
 #[tokio::test]
 async fn selecting_custom_preset_auto_expands_servers_without_affecting_other_presets() {
     let (root, _paths, _creds, core) = boot_test_core("custom-expand", Ok(()), Ok(())).await;
