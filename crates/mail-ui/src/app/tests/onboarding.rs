@@ -1646,6 +1646,19 @@ async fn onboarding_help_modal_modes() {
     assert_eq!(title, "Which provider?");
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| !row.hint.is_empty()));
+    for (row, provider) in rows.iter().zip([
+        ProviderKind::ICloud,
+        ProviderKind::Fastmail,
+        ProviderKind::Gmail,
+        ProviderKind::Custom,
+    ]) {
+        assert_eq!(row.name, copy::provider_label(provider));
+        assert_eq!(
+            row.hint,
+            copy::provider_hint(provider),
+            "the modal and tile hint share one source"
+        );
+    }
     apply(&mut state, Message::OnboardingCloseHelp);
 
     to_email(&mut state);

@@ -111,20 +111,20 @@ pub fn provider_help() -> (&'static str, &'static str, [ProviderHelpRow; 4]) {
         "The address after the @ usually decides. If you use a custom domain, check who hosts the mailbox.",
         [
             ProviderHelpRow {
-                name: "iCloud",
-                hint: "Apple ID and an app-specific password.",
+                name: provider_label(ProviderKind::ICloud),
+                hint: provider_hint(ProviderKind::ICloud),
             },
             ProviderHelpRow {
-                name: "Fastmail",
-                hint: "Fastmail address and password.",
+                name: provider_label(ProviderKind::Fastmail),
+                hint: provider_hint(ProviderKind::Fastmail),
             },
             ProviderHelpRow {
-                name: "Gmail",
-                hint: "Google account and an app password; 2-Step Verification first.",
+                name: provider_label(ProviderKind::Gmail),
+                hint: provider_hint(ProviderKind::Gmail),
             },
             ProviderHelpRow {
-                name: "Custom",
-                hint: "Any IMAP/SMTP server, including a domain your host runs.",
+                name: provider_label(ProviderKind::Custom),
+                hint: provider_hint(ProviderKind::Custom),
             },
         ],
     )
