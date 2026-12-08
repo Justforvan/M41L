@@ -1,10 +1,13 @@
 //! Transactional message ingestion and non-pending folder message cleanup.
 
+use std::collections::HashSet;
+
 use jiff::Timestamp;
 use rusqlite::{Connection as SyncConnection, OptionalExtension};
 
 use super::threading::{
-    encode_json_string_list, find_jwz_candidate_threads_sync, recompute_thread_aggregates_sync,
+    RfcIdAliasMap, encode_json_string_list, find_jwz_candidate_threads_sync, normalize_rfc_id_key,
+    recompute_thread_aggregates_sync,
 };
 use super::{IngestOutcome, ThreadMergeRecord};
 use crate::domain::{AccountId, MessageId, OutboxId, StandardFolder};
@@ -31,6 +34,32 @@ impl SqliteStore {
 
         self.write_immediate_core("ingest_parsed_messages", move |conn| {
             let mut outcome = IngestOutcome::default();
+
+            let mut needed_rfc: HashSet<String> = HashSet::new();
+            let mut needed_irt: HashSet<String> = HashSet::new();
+            for msg in &messages {
+                if let Some(rfc) = msg
+                    .rfc_message_id
+                    .as_deref()
+                    .and_then(normalize_rfc_id_key)
+                {
+                    needed_rfc.insert(rfc.clone());
+                    needed_irt.insert(rfc);
+                }
+                if let Some(irt) = msg.in_reply_to.as_deref().and_then(normalize_rfc_id_key) {
+                    needed_rfc.insert(irt);
+                }
+                for r in &msg.references {
+                    if let Some(key) = normalize_rfc_id_key(r) {
+                        needed_rfc.insert(key);
+                    }
+                }
+            }
+            let mut rfc_aliases =
+                RfcIdAliasMap::load_rfc_message_ids(conn, &acct_id, needed_rfc)
+                    .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+            let mut irt_aliases = RfcIdAliasMap::load_in_reply_to(conn, &acct_id, needed_irt)
+                .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
 
             for msg in messages {
                 let existing: Option<(String, String, String, String, String, String)> = conn
@@ -112,9 +141,14 @@ impl SqliteStore {
                 // Rebind a detached (`uid IS NULL`) local row of the same folder by `rfc_message_id`
                 // so `message_id`, `thread_id`, and blobs survive UIDVALIDITY resets and unresolved moves.
                 if let Some(rfc_id) = msg.rfc_message_id.as_deref()
-                    && let Some(detached) =
-                        find_detached_message_sync(conn, &acct_id, &msg.remote_folder_name, rfc_id)
-                            .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?
+                    && let Some(detached) = find_detached_message_sync(
+                        conn,
+                        &acct_id,
+                        &msg.remote_folder_name,
+                        rfc_id,
+                        &rfc_aliases,
+                    )
+                    .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?
                 {
                     let rebound_ops =
                         rebind_detached_message_sync(conn, &acct_id, &detached, &msg, now_ms)
@@ -145,11 +179,12 @@ impl SqliteStore {
                 if msg.standard_folder == StandardFolder::Sent
                     && let Some(rfc_id) = msg.rfc_message_id.as_deref()
                     && let Some(local) =
-                        find_local_sent_sync(conn, &acct_id, rfc_id)
+                        find_local_sent_sync(conn, &acct_id, rfc_id, &rfc_aliases)
                             .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?
                 {
                     adopt_local_sent_sync(conn, &acct_id, &local, &msg, now_ms)
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                    rfc_aliases.record(rfc_id);
                     if msg.attachments.iter().any(|att| att.blob_uuid.is_some()) {
                         outcome.orphaned_parsed_ids.push(msg.message_id.clone());
                     }
@@ -158,8 +193,14 @@ impl SqliteStore {
                 }
 
                 // Header-only JWZ-lite thread lookup strictly within `acct_id`.
-                let candidate_threads = find_jwz_candidate_threads_sync(conn, &acct_id, &msg)
-                    .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                let candidate_threads = find_jwz_candidate_threads_sync(
+                    conn,
+                    &acct_id,
+                    &msg,
+                    &rfc_aliases,
+                    &irt_aliases,
+                )
+                .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                 let resolution = resolve_thread_candidates(&candidate_threads);
 
                 if resolution.created_new_thread {
@@ -383,6 +424,12 @@ impl SqliteStore {
                     now_ms,
                 )
                 .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                if let Some(rfc) = msg.rfc_message_id.as_deref() {
+                    rfc_aliases.record(rfc);
+                }
+                if let Some(irt) = msg.in_reply_to.as_deref() {
+                    irt_aliases.record(irt);
+                }
                 outcome.inserted += 1;
             }
 
@@ -545,29 +592,46 @@ fn find_local_sent_sync(
     conn: &SyncConnection,
     account_id: &AccountId,
     rfc_message_id: &str,
+    rfc_aliases: &RfcIdAliasMap,
 ) -> rusqlite::Result<Option<LocalSentRow>> {
-    conn.query_row(
+    let aliases = rfc_aliases.aliases_for(rfc_message_id);
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
         "SELECT message_id, thread_id, body_state, from_name, from_address, subject \
          FROM messages \
-         WHERE account_id = ?1 AND standard_folder = 'sent' AND uid IS NULL \
+         WHERE account_id = ?1 AND standard_folder = 'sent' \
+           AND remote_folder_name IS NULL AND uid IS NULL \
            AND rfc_message_id = ?2 \
          ORDER BY message_id ASC LIMIT 1",
-        rusqlite::params![account_id.as_str(), rfc_message_id],
-        |row| {
-            Ok(LocalSentRow {
-                message_id: row.get(0)?,
-                thread_id: row.get(1)?,
-                body_state: row.get(2)?,
-                from_name: row.get(3)?,
-                from_address: row.get(4)?,
-                subject: row.get(5)?,
+    )?;
+    let mut best: Option<LocalSentRow> = None;
+    for alias in aliases {
+        if let Some(candidate) = stmt
+            .query_row(rusqlite::params![account_id.as_str(), alias], |row| {
+                Ok(LocalSentRow {
+                    message_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    body_state: row.get(2)?,
+                    from_name: row.get(3)?,
+                    from_address: row.get(4)?,
+                    subject: row.get(5)?,
+                })
             })
-        },
-    )
-    .optional()
+            .optional()?
+            && best
+                .as_ref()
+                .is_none_or(|cur| candidate.message_id < cur.message_id)
+        {
+            best = Some(candidate);
+        }
+    }
+    Ok(best)
 }
 
-/// Binds a local uid-less Sent row to the synced remote coordinates without inserting a duplicate.
+/// Binds a local uid-less Sent row to the synced remote coordinates without inserting a duplicate,
+/// aligning `rfc_message_id` and `received_at`/`received_at_ms` to the server copy.
 fn adopt_local_sent_sync(
     conn: &SyncConnection,
     acct_id: &AccountId,
@@ -577,12 +641,16 @@ fn adopt_local_sent_sync(
 ) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE messages SET remote_folder_name = ?1, uidvalidity = ?2, uid = ?3, \
-                standard_folder = 'sent', updated_at_ms = ?4 \
-         WHERE message_id = ?5",
+                standard_folder = 'sent', rfc_message_id = ?4, \
+                received_at = ?5, received_at_ms = ?6, updated_at_ms = ?7 \
+         WHERE message_id = ?8",
         rusqlite::params![
             msg.remote_folder_name,
             msg.uidvalidity,
             msg.uid,
+            msg.rfc_message_id,
+            msg.received_at,
+            msg.received_at_ms,
             now_ms,
             &local.message_id,
         ],
@@ -634,12 +702,15 @@ fn reconcile_uncertain_outbox_sync(
     account_id: &AccountId,
     rfc_message_id: &str,
 ) -> rusqlite::Result<Option<OutboxId>> {
+    let Some(norm_rfc) = normalize_rfc_id_key(rfc_message_id) else {
+        return Ok(None);
+    };
     let raw: Option<String> = conn
         .query_row(
             "SELECT outbox_id FROM outbox_items \
-             WHERE account_id = ?1 AND rfc_message_id = ?2 AND state = 'uncertain' \
+             WHERE account_id = ?1 AND LOWER(TRIM(rfc_message_id)) = ?2 AND state = 'uncertain' \
              ORDER BY created_at_ms ASC, outbox_id ASC LIMIT 1",
-            rusqlite::params![account_id.as_str(), rfc_message_id],
+            rusqlite::params![account_id.as_str(), norm_rfc],
             |row| row.get(0),
         )
         .optional()?;
@@ -658,26 +729,44 @@ fn find_detached_message_sync(
     account_id: &AccountId,
     remote_folder_name: &str,
     rfc_message_id: &str,
+    rfc_aliases: &RfcIdAliasMap,
 ) -> rusqlite::Result<Option<DetachedMessageRow>> {
-    conn.query_row(
+    let aliases = rfc_aliases.aliases_for(rfc_message_id);
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
         "SELECT message_id, thread_id, body_state, from_name, from_address, subject \
          FROM messages \
          WHERE account_id = ?1 AND remote_folder_name = ?2 AND uid IS NULL \
            AND rfc_message_id = ?3 \
          ORDER BY message_id ASC LIMIT 1",
-        rusqlite::params![account_id.as_str(), remote_folder_name, rfc_message_id],
-        |row| {
-            Ok(DetachedMessageRow {
-                message_id: row.get(0)?,
-                thread_id: row.get(1)?,
-                body_state: row.get(2)?,
-                from_name: row.get(3)?,
-                from_address: row.get(4)?,
-                subject: row.get(5)?,
-            })
-        },
-    )
-    .optional()
+    )?;
+    let mut best: Option<DetachedMessageRow> = None;
+    for alias in aliases {
+        if let Some(candidate) = stmt
+            .query_row(
+                rusqlite::params![account_id.as_str(), remote_folder_name, alias],
+                |row| {
+                    Ok(DetachedMessageRow {
+                        message_id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        body_state: row.get(2)?,
+                        from_name: row.get(3)?,
+                        from_address: row.get(4)?,
+                        subject: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+            && best
+                .as_ref()
+                .is_none_or(|cur| candidate.message_id < cur.message_id)
+        {
+            best = Some(candidate);
+        }
+    }
+    Ok(best)
 }
 
 /// Binds a detached row to the fetched `(uidvalidity, uid)`, rewrites its queued ops to match,
@@ -771,6 +860,82 @@ pub(crate) fn purge_detached_folder_messages_sync(
 ) -> rusqlite::Result<Vec<MessageId>> {
     let now_ms = Timestamp::now().as_millisecond();
     delete_folder_messages_where_sync(conn, account_id, remote_folder_name, "uid IS NULL", now_ms)
+}
+
+/// Read-only check for non-pending bound rows whose UID disappeared from `live_uids`.
+pub(super) fn has_vanished_folder_messages_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    remote_folder_name: &str,
+    uidvalidity: u32,
+    live_uids: &HashSet<u32>,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT uid FROM messages \
+         WHERE account_id = ?1 AND remote_folder_name = ?2 \
+           AND uidvalidity = ?3 AND uid IS NOT NULL AND {NOT_PENDING}"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params![
+        account_id.as_str(),
+        remote_folder_name,
+        uidvalidity
+    ])?;
+    while let Some(row) = rows.next()? {
+        let uid_raw: i64 = row.get(0)?;
+        if u32::try_from(uid_raw)
+            .ok()
+            .is_none_or(|uid| !live_uids.contains(&uid))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Deletes non-pending bound rows in `(account_id, remote_folder_name, uidvalidity)` whose
+/// `uid` is absent from `live_uids`, recomputing/pruning affected threads.
+pub(super) fn prune_vanished_folder_messages_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    remote_folder_name: &str,
+    uidvalidity: u32,
+    live_uids: &HashSet<u32>,
+) -> rusqlite::Result<Vec<MessageId>> {
+    let rows: Vec<(String, String, i64)> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT message_id, thread_id, uid FROM messages \
+             WHERE account_id = ?1 AND remote_folder_name = ?2 \
+               AND uidvalidity = ?3 AND uid IS NOT NULL AND {NOT_PENDING}"
+        ))?;
+        stmt.query_map(
+            rusqlite::params![account_id.as_str(), remote_folder_name, uidvalidity],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let now_ms = Timestamp::now().as_millisecond();
+    let mut threads = std::collections::BTreeSet::new();
+    let mut deleted = Vec::new();
+    for (message_id, thread_id, uid_raw) in rows {
+        if u32::try_from(uid_raw)
+            .ok()
+            .is_some_and(|uid| live_uids.contains(&uid))
+        {
+            continue;
+        }
+        conn.execute(
+            "DELETE FROM messages WHERE message_id = ?1",
+            rusqlite::params![message_id],
+        )?;
+        threads.insert(thread_id);
+        if let Ok(id) = MessageId::parse(&message_id) {
+            deleted.push(id);
+        }
+    }
+    for thread_id in threads {
+        recompute_thread_aggregates_sync(conn, &thread_id, now_ms)?;
+    }
+    Ok(deleted)
 }
 
 /// Deletes non-pending folder rows matching `extra_predicate` (a static SQL fragment),

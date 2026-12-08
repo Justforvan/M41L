@@ -21,6 +21,7 @@ use crate::sync::notify::NotificationSettings;
 pub(crate) use ingest::{
     clear_non_pending_folder_messages_sync, upgrade_message_headers_only_to_cached_sync,
 };
+use threading::{RfcIdAliasMap, normalize_rfc_id_key};
 pub(crate) use threading::{decode_json_string_list, recompute_thread_aggregates_sync};
 
 /// Per-folder sync cursor loaded from `folder_mappings`.
@@ -333,16 +334,61 @@ impl SqliteStore {
         .await
     }
 
-    /// Looks up existing `(message_id, body_state)` for `(account_id, remote_folder_name, uidvalidity, uid)`
-    /// before Copy-Commit-Sweep blob writes so already-`Cached` UIDs skip duplicate blob writes and
-    /// `HeadersOnly -> Cached` upgrades write inline blobs under the existing `message_id`.
+    /// Prunes non-pending bound local messages in `(account_id, remote_folder_name, uidvalidity)`
+    /// whose `uid` is absent from `live_uids`. Scans `read_pool` first so cycles with no vanished
+    /// UIDs never acquire an exclusive `BEGIN IMMEDIATE` write lock.
+    pub async fn prune_vanished_folder_messages(
+        &self,
+        account_id: &AccountId,
+        remote_folder_name: &str,
+        uidvalidity: u32,
+        live_uids: &HashSet<u32>,
+    ) -> Result<Vec<MessageId>, CoreError> {
+        let acct_id = account_id.clone();
+        let remote = canonical_remote_folder_name(remote_folder_name);
+        let live_for_read = live_uids.clone();
+        let has_vanished = self
+            .read_pool
+            .read("prune_vanished_scan", {
+                let acct_id = acct_id.clone();
+                let remote = remote.clone();
+                move |conn| {
+                    ingest::has_vanished_folder_messages_sync(
+                        conn,
+                        &acct_id,
+                        &remote,
+                        uidvalidity,
+                        &live_for_read,
+                    )
+                }
+            })
+            .await?;
+        if !has_vanished {
+            return Ok(Vec::new());
+        }
+        let live_for_write = live_uids.clone();
+        self.write_immediate("prune_vanished_folder_messages", move |conn| {
+            ingest::prune_vanished_folder_messages_sync(
+                conn,
+                &acct_id,
+                &remote,
+                uidvalidity,
+                &live_for_write,
+            )
+        })
+        .await
+    }
+
+    /// Looks up existing `(message_id, body_state, rfc_message_id)` for
+    /// `(account_id, remote_folder_name, uidvalidity, uid)` before Copy-Commit-Sweep blob writes
+    /// and replay destination resolution.
     pub async fn lookup_existing_messages_by_uid(
         &self,
         account_id: &AccountId,
         remote_folder_name: &str,
         uidvalidity: u32,
         uids: &[u32],
-    ) -> Result<HashMap<u32, (MessageId, BodyState)>, CoreError> {
+    ) -> Result<HashMap<u32, (MessageId, BodyState, Option<String>)>, CoreError> {
         if uids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -352,16 +398,22 @@ impl SqliteStore {
         self.read_pool
             .read("lookup_existing_messages_by_uid", move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT message_id, body_state FROM messages \
+                    "SELECT message_id, body_state, rfc_message_id FROM messages \
                      WHERE account_id = ?1 AND remote_folder_name = ?2 \
                        AND uidvalidity = ?3 AND uid = ?4",
                 )?;
                 let mut map = HashMap::new();
                 for uid in uids_vec {
-                    if let Some((raw_id, state_raw)) = stmt
+                    if let Some((raw_id, state_raw, rfc_id)) = stmt
                         .query_row(
                             rusqlite::params![acct_id.as_str(), remote, uidvalidity, uid],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
+                                ))
+                            },
                         )
                         .optional()?
                         && let Ok(msg_id) = MessageId::parse(&raw_id)
@@ -371,7 +423,7 @@ impl SqliteStore {
                         } else {
                             BodyState::HeadersOnly
                         };
-                        map.insert(uid, (msg_id, state));
+                        map.insert(uid, (msg_id, state, rfc_id));
                     }
                 }
                 Ok(map)
@@ -379,9 +431,10 @@ impl SqliteStore {
             .await
     }
 
-    /// Looks up detached (`uid IS NULL`) `(message_id, body_state)` rows by `rfc_message_id`
-    /// in `remote_folder_name` so `HeadersOnly -> Cached` detached rebinds write blobs under the
-    /// existing `message_id` and already-`Cached` detached rows skip redundant blob writes.
+    /// Looks up detached (`uid IS NULL`) `(message_id, body_state)` rows by case-insensitive
+    /// `rfc_message_id` in `remote_folder_name` using the covering `idx_messages_account_rfc_id`
+    /// alias index so `HeadersOnly -> Cached` detached rebinds write blobs under the existing
+    /// `message_id` and already-`Cached` detached rows skip redundant blob writes.
     pub async fn lookup_detached_messages_by_rfc_id(
         &self,
         account_id: &AccountId,
@@ -396,6 +449,23 @@ impl SqliteStore {
         let ids_vec = rfc_ids.to_vec();
         self.read_pool
             .read("lookup_detached_messages_by_rfc_id", move |conn| {
+                let has_detached: bool = conn.query_row(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM messages \
+                        WHERE account_id = ?1 AND remote_folder_name = ?2 AND uid IS NULL \
+                        LIMIT 1 \
+                     )",
+                    rusqlite::params![acct_id.as_str(), remote],
+                    |row| row.get(0),
+                )?;
+                if !has_detached {
+                    return Ok(HashMap::new());
+                }
+                let needed: HashSet<String> = ids_vec
+                    .iter()
+                    .filter_map(|id| normalize_rfc_id_key(id))
+                    .collect();
+                let rfc_map = RfcIdAliasMap::load_rfc_message_ids(conn, &acct_id, needed)?;
                 let mut stmt = conn.prepare(
                     "SELECT message_id, body_state FROM messages \
                      WHERE account_id = ?1 AND remote_folder_name = ?2 \
@@ -404,12 +474,19 @@ impl SqliteStore {
                 )?;
                 let mut map = HashMap::new();
                 for rfc_id in ids_vec {
-                    if let Some((raw_id, state_raw)) = stmt
-                        .query_row(
-                            rusqlite::params![acct_id.as_str(), remote, &rfc_id],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                        )
-                        .optional()?
+                    let mut best: Option<(String, String)> = None;
+                    for alias in rfc_map.aliases_for(&rfc_id) {
+                        if let Some((raw_id, state_raw)) = stmt
+                            .query_row(rusqlite::params![acct_id.as_str(), remote, alias], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .optional()?
+                            && best.as_ref().is_none_or(|(cur_id, _)| raw_id < *cur_id)
+                        {
+                            best = Some((raw_id, state_raw));
+                        }
+                    }
+                    if let Some((raw_id, state_raw)) = best
                         && let Ok(msg_id) = MessageId::parse(&raw_id)
                     {
                         let state = if state_raw == "Cached" {
@@ -491,7 +568,8 @@ impl SqliteStore {
             .await
     }
 
-    /// Returns which of `rfc_ids` already exist for `account_id` across all folders.
+    /// Returns which of `rfc_ids` already exist for `account_id` across all folders
+    /// (case-insensitively via the covering `idx_messages_account_rfc_id` index).
     pub async fn seen_rfc_message_ids(
         &self,
         account_id: &AccountId,
@@ -504,12 +582,14 @@ impl SqliteStore {
         let ids = rfc_ids.to_vec();
         self.read_pool
             .read("seen_rfc_message_ids", move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT 1 FROM messages WHERE account_id = ?1 AND rfc_message_id = ?2 LIMIT 1",
-                )?;
+                let needed: HashSet<String> = ids
+                    .iter()
+                    .filter_map(|id| normalize_rfc_id_key(id))
+                    .collect();
+                let rfc_map = RfcIdAliasMap::load_rfc_message_ids(conn, &acct_id, needed)?;
                 let mut seen = HashSet::new();
                 for id in ids {
-                    if stmt.exists(rusqlite::params![acct_id.as_str(), &id])? {
+                    if rfc_map.contains(&id) {
                         seen.insert(id);
                     }
                 }

@@ -707,3 +707,266 @@ async fn virtualized_10000_threads_slice_is_accurate_clamped_and_fast() {
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn dedup_counts_and_unconfounded_latest_tiebreaks_match_across_mailbox_and_aggregates() {
+    let (root, paths) = temp_paths("mailbox-dedup-tiebreaks");
+    let store = SqliteStore::open(paths).await.expect("open store");
+    let acct = AccountId::new_v7();
+    let t_count = ThreadId::new_v7();
+    let t_cached_vs_hdr = ThreadId::new_v7();
+    let t_folder_vs_archive = ThreadId::new_v7();
+    let t_disposal = ThreadId::new_v7();
+
+    let acct_s = acct.as_str().to_owned();
+    let t_count_s = t_count.as_str().to_owned();
+    let t_cached_s = t_cached_vs_hdr.as_str().to_owned();
+    let t_folder_s = t_folder_vs_archive.as_str().to_owned();
+    let t_disp_s = t_disposal.as_str().to_owned();
+
+    store
+        .write_immediate("seed_dedup_and_tiebreaks", move |conn| {
+            insert_named_account(conn, &acct_s, "Gmail", 100)?;
+            insert_thread(conn, &t_count_s, &acct_s, 3000)?;
+            insert_thread(conn, &t_cached_s, &acct_s, 2000)?;
+            insert_thread(conn, &t_folder_s, &acct_s, 1000)?;
+            insert_thread(conn, &t_disp_s, &acct_s, 500)?;
+
+            let mut ins = conn.prepare(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder, rfc_message_id,
+                    from_name, from_address, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    'S', 's@example.test', 'Subj', ?6,
+                    '2026-12-01T10:00:00Z', ?7, 64,
+                    0, 0, 0, ?8, ?7, ?7
+                 )",
+            )?;
+
+            // Thread 1: received dup (inbox+archive) + mixed-case sent dup (sent+archive)
+            // + NULL rfc + blank rfc + prefix-isolation collision (rfc_message_id equals null row's message_id).
+            let null_mid = MessageId::new_v7();
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_count_s,
+                "inbox",
+                Some("rcvd@example.com"),
+                "R1",
+                1000_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_count_s,
+                "archive",
+                Some("RCVD@EXAMPLE.COM"),
+                "R1",
+                1000_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_count_s,
+                "sent",
+                Some("sent@Gmail.COM"),
+                "S1",
+                2000_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_count_s,
+                "archive",
+                Some("sent@gmail.com"),
+                "S1",
+                2000_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                null_mid.as_str(),
+                acct_s,
+                t_count_s,
+                "inbox",
+                None::<&str>,
+                "NoId1",
+                2500_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_count_s,
+                "inbox",
+                Some("  "),
+                "NoId2",
+                2600_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_count_s,
+                "inbox",
+                Some(null_mid.as_str()),
+                "PrefixTest",
+                3000_i64,
+                "Cached"
+            ])?;
+
+            // Thread 2 (VG-6 unconfounded Cached > HeadersOnly):
+            // Archive is Cached (smaller message_id), Inbox is HeadersOnly (larger message_id) at same ts.
+            ins.execute(params![
+                "01900000-0000-7000-8000-000000000001",
+                acct_s,
+                t_cached_s,
+                "archive",
+                Some("tie-cached@example.com"),
+                "Archive Cached Snippet",
+                2000_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                "01900000-0000-7000-8000-000000000099",
+                acct_s,
+                t_cached_s,
+                "inbox",
+                Some("tie-cached@example.com"),
+                "Inbox HeadersOnly Snippet",
+                2000_i64,
+                "HeadersOnly"
+            ])?;
+
+            // Thread 3 (VG-6 unconfounded non-archive > archive):
+            // Both Cached at same ts; Inbox has smaller message_id than Archive so only folder tiebreak picks Inbox.
+            ins.execute(params![
+                "01900000-0000-7000-8000-000000000002",
+                acct_s,
+                t_folder_s,
+                "inbox",
+                Some("tie-folder@example.com"),
+                "Inbox Cached Snippet",
+                1000_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                "01900000-0000-7000-8000-000000000098",
+                acct_s,
+                t_folder_s,
+                "archive",
+                Some("tie-folder@example.com"),
+                "Archive Loser Snippet",
+                1000_i64,
+                "Cached"
+            ])?;
+
+            // Thread 4: disposal-only duplicate in Trash -> recompute_thread_aggregates_sync branch 2.
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_disp_s,
+                "trash",
+                Some("trash@Gmail.COM"),
+                "Trash Cached",
+                500_i64,
+                "Cached"
+            ])?;
+            ins.execute(params![
+                MessageId::new_v7().as_str(),
+                acct_s,
+                t_disp_s,
+                "trash",
+                Some("trash@gmail.com"),
+                "Trash HeadersOnly",
+                500_i64,
+                "HeadersOnly"
+            ])?;
+
+            for tid in [&t_count_s, &t_cached_s, &t_folder_s, &t_disp_s] {
+                crate::store::sync::recompute_thread_aggregates_sync(conn, tid, 9999)?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed");
+
+    let page = store
+        .read_pool()
+        .read("query_inbox_dedup", |conn| {
+            query_thread_list_page_sync(
+                conn,
+                &ThreadListQuery {
+                    scope: MailboxScope::AllMailboxes,
+                    folder: StandardFolder::Inbox,
+                    unread_only: false,
+                    starred_only: false,
+                    search_query: None,
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+        })
+        .await
+        .expect("inbox page");
+    assert_eq!(page.rows.len(), 3);
+    assert_eq!(page.rows[0].thread_id, t_count);
+    assert_eq!(
+        page.rows[0].message_count, 5,
+        "1 rcvd + 1 sent + 2 missing-id + 1 prefix-isolated"
+    );
+    assert_eq!(page.rows[1].thread_id, t_cached_vs_hdr);
+    assert_eq!(page.rows[1].message_count, 1);
+    assert_eq!(
+        page.rows[1].snippet, "Archive Cached Snippet",
+        "Cached must beat HeadersOnly even when HeadersOnly is in Inbox with larger message_id"
+    );
+    assert_eq!(page.rows[2].thread_id, t_folder_vs_archive);
+    assert_eq!(page.rows[2].message_count, 1);
+    assert_eq!(
+        page.rows[2].snippet, "Inbox Cached Snippet",
+        "non-archive must beat archive when both are Cached even with smaller message_id"
+    );
+
+    let stored: Vec<(String, i64, String)> = store
+        .read_pool()
+        .read("read_threads", move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id, message_count, snippet FROM threads ORDER BY latest_message_at_ms DESC",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .await
+        .expect("read threads");
+    assert_eq!(
+        stored,
+        vec![
+            (t_count.as_str().to_owned(), 5, String::from("PrefixTest")),
+            (
+                t_cached_vs_hdr.as_str().to_owned(),
+                1,
+                String::from("Archive Cached Snippet")
+            ),
+            (
+                t_folder_vs_archive.as_str().to_owned(),
+                1,
+                String::from("Inbox Cached Snippet")
+            ),
+            (
+                t_disposal.as_str().to_owned(),
+                1,
+                String::from("Trash Cached")
+            ),
+        ]
+    );
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

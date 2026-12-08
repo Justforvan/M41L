@@ -32,8 +32,10 @@ pub(crate) use queries::{
 };
 pub use queries::{CompleteOutboxSend, LocalSentAttachment};
 pub use queries::{
-    ConfirmedMove, NewAccountRecord, PendingOpRecord, UpdateAccountConnectionRecord,
+    ConfirmMoveOutcome, ConfirmedMove, NewAccountRecord, PendingOpRecord,
+    UpdateAccountConnectionRecord,
 };
+pub use sync::ThreadMergeRecord;
 
 /// Current local SQLite schema version.
 pub const LATEST_SCHEMA_VERSION: u32 = 6;

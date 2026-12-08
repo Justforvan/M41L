@@ -17,7 +17,7 @@ pub(crate) use drafts::{
 pub(crate) use outbox::{expected_outbox_attachment_path, expected_outbox_eml_path};
 
 pub use outbox::{CompleteOutboxSend, LocalSentAttachment};
-pub use replay::{ConfirmedMove, PendingOpRecord};
+pub use replay::{ConfirmMoveOutcome, ConfirmedMove, PendingOpRecord};
 
 pub(crate) use mailbox::{
     query_account_unread_counts_sync, query_folder_counts_sync, query_thread_list_page_sync,

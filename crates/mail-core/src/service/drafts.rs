@@ -1,6 +1,7 @@
 //! Authoritative local draft facade: seeding, idempotent save, Drafts listing, discard,
 //! and Copy-Commit-Sweep attachment management.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -10,7 +11,8 @@ use mail_render::attachments::sanitize_attachment_filename;
 use super::CoreHandle;
 use crate::domain::{
     AccountId, AccountSummary, AttachmentId, DraftAttachment, DraftId, DraftKind, DraftListPage,
-    DraftListQuery, DraftPrefill, LocalDraft, MessageId, SaveDraftRequest, ThreadId,
+    DraftListQuery, DraftPrefill, LocalDraft, MessageBodyState, MessageId, SaveDraftRequest,
+    StandardFolder, ThreadId,
 };
 use crate::drafts::{DraftSeed, compose_seed, forward_seed, match_identity, reply_seed};
 use crate::error::CoreError;
@@ -170,14 +172,13 @@ impl CoreHandle {
                 move |conn| load_thread_messages_for_draft_seed_sync(conn, &acct, &tid)
             })
             .await?;
-        let source = messages
-            .iter()
+        let candidates = dedup_draft_seed_candidates(&messages, false);
+        let source = candidates
+            .into_iter()
             .find(|msg| {
                 !matches!(
                     msg.standard_folder,
-                    crate::domain::StandardFolder::Sent
-                        | crate::domain::StandardFolder::Trash
-                        | crate::domain::StandardFolder::Junk
+                    StandardFolder::Sent | StandardFolder::Trash | StandardFolder::Junk
                 )
             })
             .ok_or(CoreError::Validation("No received message"))?;
@@ -802,6 +803,94 @@ fn mime_type_for_filename(filename: &str) -> String {
     }
 }
 
+fn dedup_draft_seed_candidates<'a>(
+    messages: &'a [DraftSeedSource],
+    forward: bool,
+) -> Vec<&'a DraftSeedSource> {
+    let mut slots: Vec<Vec<&'a DraftSeedSource>> = Vec::with_capacity(messages.len());
+    let mut key_to_slot: HashMap<String, usize> = HashMap::new();
+
+    for msg in messages {
+        let key = msg
+            .rfc_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_ascii_lowercase);
+        if let Some(key) = key {
+            if let Some(&idx) = key_to_slot.get(&key) {
+                slots[idx].push(msg);
+            } else {
+                let idx = slots.len();
+                key_to_slot.insert(key, idx);
+                slots.push(vec![msg]);
+            }
+        } else {
+            slots.push(vec![msg]);
+        }
+    }
+
+    slots
+        .into_iter()
+        .filter_map(|group| {
+            let has_sent = group
+                .iter()
+                .any(|m| m.standard_folder == StandardFolder::Sent);
+            group
+                .into_iter()
+                .min_by_key(|m| draft_candidate_rank(m, has_sent, forward))
+        })
+        .collect()
+}
+
+fn draft_candidate_rank(
+    msg: &DraftSeedSource,
+    has_sent: bool,
+    forward: bool,
+) -> (u8, bool, u8, bool, &str) {
+    let primary_tier = if forward {
+        match msg.standard_folder {
+            StandardFolder::Inbox | StandardFolder::Sent | StandardFolder::Archive => 0,
+            StandardFolder::Drafts => 1,
+            StandardFolder::Trash => 2,
+            StandardFolder::Junk => 3,
+        }
+    } else if has_sent {
+        match msg.standard_folder {
+            StandardFolder::Inbox => 0,
+            StandardFolder::Sent => 1,
+            StandardFolder::Archive => 2,
+            StandardFolder::Drafts => 3,
+            StandardFolder::Trash => 4,
+            StandardFolder::Junk => 5,
+        }
+    } else {
+        match msg.standard_folder {
+            StandardFolder::Inbox | StandardFolder::Archive => 0,
+            StandardFolder::Drafts => 1,
+            StandardFolder::Trash => 2,
+            StandardFolder::Junk => 3,
+            StandardFolder::Sent => 0,
+        }
+    };
+    let is_headers_only = msg.body_state != MessageBodyState::Cached;
+    let folder_tiebreak = match msg.standard_folder {
+        StandardFolder::Inbox => 0,
+        StandardFolder::Sent => 1,
+        StandardFolder::Archive => 2,
+        StandardFolder::Drafts => 3,
+        StandardFolder::Trash => 4,
+        StandardFolder::Junk => 5,
+    };
+    (
+        primary_tier,
+        is_headers_only,
+        folder_tiebreak,
+        !msg.has_uid,
+        msg.message_id.as_str(),
+    )
+}
+
 fn select_draft_source<'a>(
     messages: &'a [DraftSeedSource],
     source_message_id: Option<&MessageId>,
@@ -810,11 +899,35 @@ fn select_draft_source<'a>(
     if let Some(id) = source_message_id {
         return messages.iter().find(|msg| &msg.message_id == id);
     }
+    let candidates = dedup_draft_seed_candidates(messages, forward);
     if forward {
-        return messages.first();
+        return candidates
+            .iter()
+            .copied()
+            .find(|msg| {
+                !matches!(
+                    msg.standard_folder,
+                    StandardFolder::Trash | StandardFolder::Junk
+                )
+            })
+            .or_else(|| candidates.first().copied());
     }
-    messages
+    candidates
         .iter()
-        .find(|msg| msg.standard_folder != crate::domain::StandardFolder::Sent)
-        .or_else(|| messages.first())
+        .copied()
+        .find(|msg| {
+            !matches!(
+                msg.standard_folder,
+                StandardFolder::Sent | StandardFolder::Trash | StandardFolder::Junk
+            )
+        })
+        .or_else(|| {
+            candidates.iter().copied().find(|msg| {
+                !matches!(
+                    msg.standard_folder,
+                    StandardFolder::Trash | StandardFolder::Junk
+                )
+            })
+        })
+        .or_else(|| candidates.first().copied())
 }

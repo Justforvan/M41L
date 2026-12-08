@@ -578,7 +578,11 @@ async fn headers_only_upgrade_uidvalidity_reset_and_thread_aggregates_on_remap_w
         .expect("lookup");
     assert_eq!(
         existing.get(&50),
-        Some(&(original_msg_id.clone(), BodyState::HeadersOnly))
+        Some(&(
+            original_msg_id.clone(),
+            BodyState::HeadersOnly,
+            Some(String::from("u50@example.com"))
+        ))
     );
     let inline_uuid = full_msg.attachments[0].blob_uuid.clone().expect("uuid");
     paths
@@ -1084,4 +1088,643 @@ async fn quick_reply_thread_merge_demotes_older_draft_without_unique_index_failu
 
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mixed_case_jwz_detached_rebind_sent_adoption_and_outbox_reconciliation_work() {
+    let (root, paths) = temp_paths("mixed-case-sync-reconcile");
+    let store = crate::store::SqliteStore::open(paths.clone())
+        .await
+        .expect("open store");
+    let acct_id = AccountId::new_v7();
+    let now_ms = Timestamp::now().as_millisecond();
+
+    store
+        .insert_account_with_default_identity(crate::store::NewAccountRecord {
+            account_id: acct_id.clone(),
+            default_identity_id: crate::domain::SenderIdentityId::new_v7(),
+            display_name: String::from("Gmail"),
+            identity_display_name: String::from("Me"),
+            from_email: String::from("me@gmail.com"),
+            provider_kind: ProviderKind::Gmail,
+            imap_host: String::from("imap.gmail.com"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("me@gmail.com"),
+            smtp_host: String::from("smtp.gmail.com"),
+            smtp_port: 465,
+            smtp_tls_mode: TlsMode::ImplicitTls,
+            smtp_username: String::from("me@gmail.com"),
+            auto_saves_sent: true,
+            envelope_from_mode: crate::domain::EnvelopeFromMode::SenderIdentity,
+            sync_interval: SyncInterval::Manual,
+            notifications_enabled: true,
+        })
+        .await
+        .expect("insert account");
+
+    let local_sent_tid = ThreadId::new_v7();
+    let local_sent_mid = MessageId::new_v7();
+    let detached_sent_mid = MessageId::new_v7();
+    let outbox_id = crate::domain::OutboxId::new_v7();
+
+    // Seed:
+    // 1. Local uid-less Sent row with mixed-case rfc_message_id and local timestamp (now_ms - 5000).
+    // 2. Detached Sent row (remote_folder_name = '[Gmail]/Sent Mail', uid = NULL) with mixed-case ID + pending op.
+    // 3. Uncertain outbox row with mixed-case ID.
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        conn.execute(
+            "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'Mixed', 'Local', '2026-12-01T00:00:00Z', ?3, 0, 0, 1, ?3, ?3)",
+            rusqlite::params![local_sent_tid.as_str(), acct_id.as_str(), now_ms - 5000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (
+                message_id, account_id, thread_id, standard_folder,
+                remote_folder_name, uidvalidity, uid, rfc_message_id,
+                from_name, from_address, subject, snippet,
+                received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                has_attachments, body_state, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, 'sent', NULL, NULL, NULL, 'SentRoot@Gmail.COM',
+                'Me', 'me@gmail.com', 'Mixed', 'Local', '2026-12-01T00:00:00Z', ?4, 32,
+                0, 0, 0, 'Cached', ?4, ?4
+             )",
+            rusqlite::params![
+                local_sent_mid.as_str(),
+                acct_id.as_str(),
+                local_sent_tid.as_str(),
+                now_ms - 5000
+            ],
+        )
+        .unwrap();
+        let det_tid = ThreadId::new_v7();
+        conn.execute(
+            "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'Det', '', '2026-12-01T00:00:00Z', ?3, 0, 0, 1, ?3, ?3)",
+            rusqlite::params![det_tid.as_str(), acct_id.as_str(), now_ms - 4000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (
+                message_id, account_id, thread_id, standard_folder,
+                remote_folder_name, uidvalidity, uid, rfc_message_id,
+                from_name, from_address, subject, snippet,
+                received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                has_attachments, body_state, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, 'sent', '[Gmail]/Sent Mail', NULL, NULL, 'DetachedSent@Gmail.COM',
+                'Me', 'me@gmail.com', 'Det', '', '2026-12-01T00:00:00Z', ?4, 32,
+                0, 0, 0, 'Cached', ?4, ?4
+             )",
+            rusqlite::params![
+                detached_sent_mid.as_str(),
+                acct_id.as_str(),
+                det_tid.as_str(),
+                now_ms - 4000
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, expected_uidvalidity, \
+                source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+             VALUES (?1, ?2, '[Gmail]/Sent Mail', NULL, NULL, 'DetachedSent@Gmail.COM', 'set_starred', 'true', ?3)",
+            rusqlite::params![acct_id.as_str(), detached_sent_mid.as_str(), now_ms - 4000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO outbox_items (
+                outbox_id, account_id, from_display_name, from_email, rfc_message_id, state,
+                eml_blob_path, created_at, created_at_ms, updated_at, updated_at_ms
+             ) VALUES (?1, ?2, 'Me', 'Me@Gmail.COM', 'OutboxMixed@Gmail.COM', 'uncertain', \
+                'sent.eml', '2026-12-01T00:00:00Z', ?3, '2026-12-01T00:00:00Z', ?3)",
+            rusqlite::params![outbox_id.as_str(), acct_id.as_str(), now_ms - 3000],
+        )
+        .unwrap();
+    }
+
+    // Verify covering-index case-insensitive lookup_detached_messages_by_rfc_id & seen_rfc_message_ids.
+    let detached_map = store
+        .lookup_detached_messages_by_rfc_id(
+            &acct_id,
+            "[Gmail]/Sent Mail",
+            &[String::from("detachedsent@gmail.com")],
+        )
+        .await
+        .expect("lookup detached");
+    assert_eq!(
+        detached_map.get("detachedsent@gmail.com"),
+        Some(&(detached_sent_mid.clone(), BodyState::Cached))
+    );
+    let seen = store
+        .seen_rfc_message_ids(&acct_id, &[String::from("sentroot@gmail.com")])
+        .await
+        .expect("seen rfc ids");
+    assert!(seen.contains("sentroot@gmail.com"));
+
+    let server_ts = now_ms - 1000;
+    let parse_with = |folder: StandardFolder, remote: &str, uid: u32, ts: i64, raw: &[u8]| {
+        parse_imap_message(
+            &RawImapMessage {
+                standard_folder: folder,
+                remote_folder_name: String::from(remote),
+                uidvalidity: 10,
+                uid,
+                internal_date_ms: Some(ts),
+                size_bytes: raw.len() as u64,
+                is_unread: false,
+                is_starred: false,
+                bodystructure_json: None,
+                raw_bytes: raw.to_vec(),
+                header_only: false,
+            },
+            now_ms,
+        )
+    };
+
+    let synced_sent = parse_with(
+        StandardFolder::Sent,
+        "[Gmail]/Sent Mail",
+        70,
+        server_ts,
+        b"From: me@gmail.com\r\nSubject: Mixed\r\nMessage-ID: <sentroot@gmail.com>\r\n\r\nBody",
+    );
+    let synced_allmail = parse_with(
+        StandardFolder::Archive,
+        "[Gmail]/All Mail",
+        71,
+        server_ts,
+        b"From: me@gmail.com\r\nSubject: Mixed\r\nMessage-ID: <SENTROOT@GMAIL.COM>\r\n\r\nBody",
+    );
+    let synced_reply_irt = parse_with(
+        StandardFolder::Inbox,
+        "INBOX",
+        72,
+        server_ts + 100,
+        b"From: bob@example.com\r\nSubject: Re: Mixed\r\nMessage-ID: <reply1@example.com>\r\nIn-Reply-To: <SentRoot@Gmail.COM>\r\n\r\nHi",
+    );
+    let synced_child_refs = parse_with(
+        StandardFolder::Inbox,
+        "INBOX",
+        73,
+        server_ts + 200,
+        b"From: bob@example.com\r\nSubject: Re: Late\r\nMessage-ID: <child-refs@example.com>\r\nReferences: <LateParent@Gmail.COM>\r\n\r\nChild",
+    );
+    let synced_late_parent = parse_with(
+        StandardFolder::Inbox,
+        "INBOX",
+        74,
+        server_ts - 500,
+        b"From: alice@example.com\r\nSubject: Late\r\nMessage-ID: <lateparent@gmail.com>\r\n\r\nParent",
+    );
+    let synced_detached_sent = parse_with(
+        StandardFolder::Sent,
+        "[Gmail]/Sent Mail",
+        88,
+        server_ts,
+        b"From: me@gmail.com\r\nSubject: Det\r\nMessage-ID: <detachedsent@gmail.com>\r\n\r\nDet",
+    );
+    let synced_outbox_sent = parse_with(
+        StandardFolder::Sent,
+        "[Gmail]/Sent Mail",
+        89,
+        server_ts,
+        b"From: me@gmail.com\r\nSubject: Ob\r\nMessage-ID: <outboxmixed@gmail.com>\r\n\r\nOb",
+    );
+
+    let outcome = store
+        .ingest_parsed_messages(
+            &acct_id,
+            vec![
+                synced_sent,
+                synced_allmail,
+                synced_reply_irt,
+                synced_child_refs,
+                synced_late_parent,
+                synced_detached_sent,
+                synced_outbox_sent,
+            ],
+        )
+        .await
+        .expect("ingest batch");
+    assert!(
+        outcome.rebound_pending_ops,
+        "ECH-6: detached mixed-case Sent row must hit find_detached_message_sync and rebind pending_ops"
+    );
+    assert_eq!(
+        outcome.reconciled_outbox_ids,
+        vec![outbox_id],
+        "VG-2: mixed-case uncertain outbox row reconciled on Sent ingest"
+    );
+
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        // Verify adopt_local_sent_sync aligned rfc_message_id and received_at_ms to server values.
+        let (adopted_rfc, adopted_ts, adopted_uid): (String, i64, Option<u32>) = conn
+            .query_row(
+                "SELECT rfc_message_id, received_at_ms, uid FROM messages WHERE message_id = ?1",
+                rusqlite::params![local_sent_mid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(adopted_rfc, "sentroot@gmail.com");
+        assert_eq!(adopted_ts, server_ts);
+        assert_eq!(adopted_uid, Some(70));
+
+        // Verify Sent + All Mail + mixed-case In-Reply-To all share local_sent_tid.
+        let distinct_threads: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT thread_id) FROM messages \
+                 WHERE LOWER(rfc_message_id) IN ('sentroot@gmail.com', 'reply1@example.com')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            distinct_threads, 1,
+            "mixed-case Sent + All Mail + reply stay in one thread"
+        );
+
+        // Verify mixed-case References late-parent merge.
+        let late_threads: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT thread_id) FROM messages \
+                 WHERE LOWER(rfc_message_id) IN ('child-refs@example.com', 'lateparent@gmail.com')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            late_threads, 1,
+            "mixed-case references_json late parent merges cleanly"
+        );
+
+        // Verify ECH-6 pending_op on detached Sent row got rebound to UID 88.
+        let op_uid: Option<u32> = conn
+            .query_row(
+                "SELECT source_uid FROM pending_ops WHERE message_id = ?1",
+                rusqlite::params![detached_sent_mid.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(op_uid, Some(88));
+    }
+
+    // Gap 4: In-Reply-To-only (NO References header) mixed-case late-parent threading:
+    // (a) pre-existing DB child then parent in later batch; (b) intra-batch child then parent in same batch.
+    let db_child_irt = parse_with(
+        StandardFolder::Inbox,
+        "INBOX",
+        90,
+        server_ts + 300,
+        b"From: bob@example.com\r\nSubject: Re: IrtDb\r\nMessage-ID: <irt-db-child@example.com>\r\nIn-Reply-To: <LateIrtDb@Gmail.COM>\r\n\r\nDbChild",
+    );
+    store
+        .ingest_parsed_messages(&acct_id, vec![db_child_irt])
+        .await
+        .expect("ingest db child");
+    let db_parent_irt = parse_with(
+        StandardFolder::Inbox,
+        "INBOX",
+        91,
+        server_ts + 250,
+        b"From: alice@example.com\r\nSubject: IrtDb\r\nMessage-ID: <lateirtdb@gmail.com>\r\n\r\nDbParent",
+    );
+    let batch_child_irt = parse_with(
+        StandardFolder::Inbox,
+        "INBOX",
+        92,
+        server_ts + 400,
+        b"From: bob@example.com\r\nSubject: Re: IrtBatch\r\nMessage-ID: <irt-batch-child@example.com>\r\nIn-Reply-To: <LateIrtBatch@Gmail.COM>\r\n\r\nBatchChild",
+    );
+    let batch_parent_irt = parse_with(
+        StandardFolder::Inbox,
+        "INBOX",
+        93,
+        server_ts + 350,
+        b"From: alice@example.com\r\nSubject: IrtBatch\r\nMessage-ID: <lateirtbatch@gmail.com>\r\n\r\nBatchParent",
+    );
+
+    // Gap 5: `find_local_sent_sync` must reject a detached Sent row from a different `'LegacySent'` folder.
+    let legacy_sent_mid = MessageId::new_v7();
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        let legacy_tid = ThreadId::new_v7();
+        conn.execute(
+            "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'Legacy', '', '2026-12-01T00:00:00Z', ?3, 0, 0, 1, ?3, ?3)",
+            rusqlite::params![legacy_tid.as_str(), acct_id.as_str(), now_ms - 2000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (
+                message_id, account_id, thread_id, standard_folder,
+                remote_folder_name, uidvalidity, uid, rfc_message_id,
+                from_name, from_address, subject, snippet,
+                received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                has_attachments, body_state, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, 'sent', 'LegacySent', NULL, NULL, 'legacy-sent@example.com',
+                'Me', 'me@gmail.com', 'Legacy', '', '2026-12-01T00:00:00Z', ?4, 32,
+                0, 0, 0, 'Cached', ?4, ?4
+             )",
+            rusqlite::params![
+                legacy_sent_mid.as_str(),
+                acct_id.as_str(),
+                legacy_tid.as_str(),
+                now_ms - 2000
+            ],
+        )
+        .unwrap();
+    }
+    let synced_new_sent = parse_with(
+        StandardFolder::Sent,
+        "[Gmail]/Sent Mail",
+        94,
+        server_ts,
+        b"From: me@gmail.com\r\nSubject: Legacy\r\nMessage-ID: <legacy-sent@example.com>\r\n\r\nNewSent",
+    );
+
+    store
+        .ingest_parsed_messages(
+            &acct_id,
+            vec![
+                db_parent_irt,
+                batch_child_irt,
+                batch_parent_irt,
+                synced_new_sent,
+            ],
+        )
+        .await
+        .expect("ingest late-parent and legacy-sent checks");
+
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open db");
+        let db_irt_threads: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT thread_id) FROM messages \
+                 WHERE LOWER(rfc_message_id) IN ('irt-db-child@example.com', 'lateirtdb@gmail.com')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            db_irt_threads, 1,
+            "In-Reply-To-only mixed-case late parent must merge with pre-existing DB child"
+        );
+        let batch_irt_threads: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT thread_id) FROM messages \
+                 WHERE LOWER(rfc_message_id) IN ('irt-batch-child@example.com', 'lateirtbatch@gmail.com')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            batch_irt_threads, 1,
+            "In-Reply-To-only mixed-case late parent must merge with intra-batch child"
+        );
+        let legacy_row: (Option<String>, Option<u32>) = conn
+            .query_row(
+                "SELECT remote_folder_name, uid FROM messages WHERE message_id = ?1",
+                rusqlite::params![legacy_sent_mid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy_row,
+            (Some(String::from("LegacySent")), None),
+            "find_local_sent_sync must not adopt a detached Sent row from LegacySent"
+        );
+        let new_sent_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages \
+                 WHERE remote_folder_name = '[Gmail]/Sent Mail' AND uid = 94",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_sent_count, 1);
+    }
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn post_loop_vanished_uid_prune_preserves_moved_threads_empties_folders_and_honors_safety_guards()
+ {
+    use super::replay::{Harness, fast_timing, mock_msg, mock_state, rows_for};
+    use crate::domain::DraftId;
+
+    let mut state = mock_state(
+        vec![
+            mock_msg(10, Some("move-me@example.com"), "MoveMe", false),
+            mock_msg(11, Some("keep-pending@example.com"), "KeepPending", true),
+            mock_msg(12, Some("vanish-me@example.com"), "VanishMe", false),
+        ],
+        true,
+    );
+    state.supports_move = true;
+    let mut h = Harness::boot(
+        "post-loop-prune",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
+
+    let conn = h.db();
+    let move_tid: String = conn
+        .query_row(
+            "SELECT thread_id FROM messages WHERE rfc_message_id = 'move-me@example.com'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let move_mid = rows_for(&conn, "move-me@example.com")[0].0.clone();
+    let keep_mid = rows_for(&conn, "keep-pending@example.com")[0].0.clone();
+    let vanish_mid = rows_for(&conn, "vanish-me@example.com")[0].0.clone();
+
+    // Seed a local draft on `move_tid`, a blob file on `vanish_mid`, a detached uid=NULL row in INBOX,
+    // and a deferred pending_op protecting `keep_mid`.
+    let draft_id = DraftId::new_v7();
+    conn.execute(
+        "INSERT INTO local_drafts (draft_id, account_id, thread_id, draft_kind, updated_at, updated_at_ms) \
+         VALUES (?1, ?2, ?3, 'QuickReply', '2026-12-01T00:00:00Z', 1000)",
+        rusqlite::params![draft_id.as_str(), h.acct_id.as_str(), move_tid],
+    )
+    .unwrap();
+    let detached_mid = MessageId::new_v7();
+    conn.execute(
+        "INSERT INTO messages (
+            message_id, account_id, thread_id, standard_folder,
+            remote_folder_name, uidvalidity, uid, rfc_message_id,
+            from_name, from_address, subject, snippet,
+            received_at, received_at_ms, size_bytes, is_unread, is_starred,
+            has_attachments, body_state, created_at_ms, updated_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, 'inbox', 'INBOX', 100, NULL, 'detached-keep@example.com',
+            'A', 'a@example.com', 'Det', '', '2026-12-01T00:00:00Z', 1000, 32,
+            0, 0, 0, 'Cached', 1000, 1000
+         )",
+        rusqlite::params![detached_mid.as_str(), h.acct_id.as_str(), move_tid],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, expected_uidvalidity, \
+            source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, 'INBOX', NULL, NULL, 'keep-pending@example.com', 'set_read', 'true', 1000)",
+        rusqlite::params![h.acct_id.as_str(), keep_mid],
+    )
+    .unwrap();
+    drop(conn);
+
+    h.paths
+        .write_blob_atomic(
+            &h.acct_id,
+            &MessageId::parse(&vanish_mid).unwrap(),
+            "blob-vanish",
+            b"png",
+        )
+        .expect("write vanish blob");
+
+    // Remotely move UID 10 from INBOX -> Archive (UID 50), delete UID 12, and delete UID 11 (protected by pending_op)
+    // while keeping UID 13 live so Guard 2 still sees `selected.exists > 0`.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        let inbox = g.folders.get_mut("INBOX").unwrap();
+        let moved = inbox
+            .messages
+            .iter()
+            .position(|m| m.uid == 10)
+            .map(|idx| inbox.messages.remove(idx))
+            .unwrap();
+        inbox.messages.retain(|m| m.uid != 11 && m.uid != 12);
+        inbox
+            .messages
+            .push(mock_msg(13, Some("still-live@example.com"), "Live", false));
+        let mut arch_copy = moved;
+        arch_copy.uid = 50;
+        g.folders
+            .get_mut("Archive")
+            .unwrap()
+            .messages
+            .push(arch_copy);
+        // Guard 1 (BH-11/ECH-10/ECH-15): Archive select fails -> Step 4e MUST NOT prune INBOX.
+        g.fail_select_folders.insert(String::from("Archive"));
+    }
+    let _ = h.sync_once().await;
+    assert_eq!(
+        rows_for(&h.db(), "move-me@example.com").len(),
+        1,
+        "any_folder_skipped must suppress Step 4e pruning on INBOX"
+    );
+    assert_eq!(rows_for(&h.db(), "vanish-me@example.com").len(), 1);
+
+    // Guard 2a (destination folder Archive hits `all_uids.is_empty() && selected.exists > 0`
+    // BEFORE Archive has ever ingested UID 50): must set `any_folder_skipped = true` so Step 4e
+    // does NOT prune INBOX UID 10 or orphan `local_drafts.thread_id`.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.fail_select_folders.clear();
+        g.empty_search_all_folders.insert(String::from("Archive"));
+    }
+    let _ = h.sync_once().await;
+    assert_eq!(
+        rows_for(&h.db(), "move-me@example.com").len(),
+        1,
+        "Guard 2 on destination folder Archive must suppress Step 4e pruning on INBOX"
+    );
+    assert_eq!(
+        rows_for(&h.db(), "vanish-me@example.com").len(),
+        1,
+        "Guard 2 on Archive suppresses all Step 4e pruning for that cycle"
+    );
+
+    // Guard 2b (`all_uids.is_empty() && selected.exists > 0` on INBOX): empty SEARCH ALL on non-empty INBOX must NOT prune.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.empty_search_all_folders.clear();
+        g.empty_search_all_folders.insert(String::from("INBOX"));
+    }
+    let _ = h.sync_once().await;
+    assert_eq!(
+        rows_for(&h.db(), "vanish-me@example.com").len(),
+        1,
+        "empty uid_search_all with exists > 0 must not prune INBOX"
+    );
+
+    // Clear guard and sync cleanly: Archive UID 50 already ingested, post-loop prunes INBOX UID 10 & UID 12.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.empty_search_all_folders.clear();
+    }
+    let (_, saw_update) = h.sync_once().await;
+    assert!(saw_update, "vanish prune must emit MailboxUpdated");
+
+    let conn = h.db();
+    let move_rows = rows_for(&conn, "move-me@example.com");
+    assert_eq!(move_rows.len(), 1);
+    assert_ne!(move_rows[0].0, move_mid, "old INBOX row pruned");
+    assert_eq!(move_rows[0].1.as_deref(), Some("Archive"));
+    assert_eq!(move_rows[0].3, Some(50));
+    let draft_tid: Option<String> = conn
+        .query_row(
+            "SELECT thread_id FROM local_drafts WHERE draft_id = ?1",
+            rusqlite::params![draft_id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        draft_tid.as_deref(),
+        Some(move_tid.as_str()),
+        "remote INBOX -> Archive move preserves thread_id and local_drafts"
+    );
+    assert!(
+        rows_for(&conn, "vanish-me@example.com").is_empty(),
+        "vanished UID 12 pruned"
+    );
+    assert!(
+        !h.paths
+            .blobs_dir()
+            .join(h.acct_id.as_str())
+            .join(&vanish_mid)
+            .exists(),
+        "vanished message blob dir purged"
+    );
+    assert_eq!(
+        rows_for(&conn, "keep-pending@example.com").len(),
+        1,
+        "row with pending_op protected from pruning"
+    );
+    assert_eq!(
+        rows_for(&conn, "detached-keep@example.com").len(),
+        1,
+        "uid IS NULL row protected from pruning"
+    );
+
+    // VG-5: Truly empty folder (`all_uids.is_empty() && selected.exists == 0`) prunes last row and emits MailboxUpdated.
+    conn.execute("DELETE FROM pending_ops", []).unwrap();
+    drop(conn);
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.folders.get_mut("INBOX").unwrap().messages.clear();
+    }
+    let (_, saw_empty_update) = h.sync_once().await;
+    assert!(
+        saw_empty_update,
+        "vanish-only sync cycle emptying a folder must emit MailboxUpdated"
+    );
+    assert!(
+        rows_for(&h.db(), "keep-pending@example.com").is_empty(),
+        "last remaining bound row pruned when remote folder truly becomes empty (exists == 0)"
+    );
+
+    h.finish().await;
 }

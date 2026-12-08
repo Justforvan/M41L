@@ -392,3 +392,34 @@ async fn seen_rfc_message_ids_errors_when_messages_table_is_unavailable() {
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn same_batch_mixed_case_rfc_message_ids_emit_only_one_toast() {
+    let mut fixture = Fixture::boot("notify-mixed-case-batch", folders_with_inbox_and_junk()).await;
+    assert!(fixture.recorder.take().is_empty());
+
+    fixture.push_named_message(
+        "INBOX",
+        10,
+        "DupToast@Gmail.COM",
+        "Mixed Case Batch",
+        "Alice",
+    );
+    fixture.push_named_message(
+        "INBOX",
+        11,
+        "duptoast@gmail.com",
+        "Mixed Case Batch",
+        "Alice",
+    );
+    fixture.sync().await;
+
+    let toasts = fixture.recorder.take();
+    assert_eq!(
+        toasts.len(),
+        1,
+        "same-batch mixed-case rfc_message_id duplicates must emit only one toast: {toasts:?}"
+    );
+
+    fixture.finish().await;
+}

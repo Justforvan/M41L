@@ -9,8 +9,8 @@ use rusqlite::{Connection as SyncConnection, OptionalExtension, params, params_f
 use super::with_read_txn;
 use crate::domain::{
     AccountId, AttachmentId, DraftAttachment, DraftId, DraftKind, DraftListPage, DraftListQuery,
-    DraftSummary, LocalDraft, MailboxScope, MessageId, SaveDraftRequest, SenderIdentityId,
-    StandardFolder, ThreadId,
+    DraftSummary, LocalDraft, MailboxScope, MessageBodyState, MessageId, SaveDraftRequest,
+    SenderIdentityId, StandardFolder, ThreadId,
 };
 use crate::error::CoreError;
 use crate::store::SqliteStore;
@@ -30,6 +30,8 @@ pub(crate) struct DraftSeedSource {
     pub references: Vec<String>,
     pub subject: String,
     pub received_at: String,
+    pub body_state: MessageBodyState,
+    pub has_uid: bool,
     pub body_plain: String,
 }
 
@@ -255,7 +257,18 @@ fn query_draft_list_page_inner(
                 d.subject, d.to_addrs, d.attachments_json, d.updated_at, d.updated_at_ms, \
                 (SELECT m.standard_folder FROM messages m \
                  WHERE m.thread_id = d.thread_id \
-                 ORDER BY m.received_at_ms DESC, m.message_id DESC LIMIT 1) \
+                 ORDER BY CASE WHEN m.standard_folder NOT IN ('trash', 'junk') THEN 0 ELSE 1 END ASC, \
+                          m.received_at_ms DESC, \
+                          CASE m.standard_folder \
+                              WHEN 'inbox' THEN 0 \
+                              WHEN 'sent' THEN 1 \
+                              WHEN 'archive' THEN 2 \
+                              WHEN 'drafts' THEN 3 \
+                              WHEN 'trash' THEN 4 \
+                              WHEN 'junk' THEN 5 \
+                              ELSE 6 \
+                          END ASC, \
+                          m.message_id DESC LIMIT 1) \
          FROM local_drafts d \
          JOIN accounts a ON a.account_id = d.account_id{scope_clause} \
          ORDER BY d.updated_at_ms DESC, d.draft_id DESC \
@@ -346,7 +359,8 @@ pub(crate) fn load_thread_messages_for_draft_seed_sync(
         let mut stmt = conn.prepare(
             "SELECT m.message_id, m.standard_folder, m.from_name, m.from_address, \
                     m.to_json, m.cc_json, m.delivered_to, m.reply_to, m.rfc_message_id, \
-                    m.references_json, m.subject, m.received_at, mb.raw_plain, mb.raw_html, m.snippet \
+                    m.references_json, m.subject, m.received_at, mb.raw_plain, mb.raw_html, \
+                    m.snippet, m.body_state, (m.uid IS NOT NULL) \
              FROM messages m \
              LEFT JOIN message_bodies mb ON mb.message_id = m.message_id \
              WHERE m.account_id = ?1 AND m.thread_id = ?2 \
@@ -361,6 +375,10 @@ pub(crate) fn load_thread_messages_for_draft_seed_sync(
             let raw_plain: Option<String> = row.get(12)?;
             let raw_html: Option<String> = row.get(13)?;
             let snippet: String = row.get(14)?;
+            let body_state_raw: String = row.get(15)?;
+            let has_uid: bool = row.get::<_, i64>(16)? != 0;
+            let body_state = MessageBodyState::from_db_str(&body_state_raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
             let body_plain =
                 crate::store::resolve_display_body_plain(raw_plain.as_deref(), raw_html.as_deref());
             Ok(DraftSeedSource {
@@ -378,6 +396,8 @@ pub(crate) fn load_thread_messages_for_draft_seed_sync(
                 references: decode_json_string_list(&refs_json),
                 subject: row.get(10)?,
                 received_at: row.get(11)?,
+                body_state,
+                has_uid,
                 body_plain: if body_plain.trim().is_empty() {
                     snippet
                 } else {

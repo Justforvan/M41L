@@ -2,7 +2,9 @@ use super::{
     MAX_REFERENCES, MAX_REFERENCES_BYTES, build_forward_body, build_references, forward_subject,
     match_identity, reply_seed, reply_subject,
 };
-use crate::domain::{AccountId, MessageId, SenderIdentity, SenderIdentityId, StandardFolder};
+use crate::domain::{
+    AccountId, MessageBodyState, MessageId, SenderIdentity, SenderIdentityId, StandardFolder,
+};
 use crate::store::DraftSeedSource;
 
 fn identity(name: &str, email: &str, is_default: bool) -> SenderIdentity {
@@ -38,6 +40,8 @@ fn source() -> DraftSeedSource {
         ],
         subject: String::from("Quarterly review"),
         received_at: String::from("2026-12-01T10:00:00Z"),
+        body_state: MessageBodyState::Cached,
+        has_uid: true,
         body_plain: String::from("Plain source body."),
     }
 }

@@ -86,6 +86,15 @@ struct MockImapState {
     hide_header_search: bool,
     /// Fails `SEARCH HEADER Message-ID` with a connection error.
     fail_header_search: bool,
+    /// Gmail-like `UID MOVE` / `UID COPY`: removes from source without appending a duplicate if
+    /// destination already carries a message with the same Message-ID (case-insensitive).
+    dedup_move_into_dest: bool,
+    /// Simulates RFC 3501 substring matching on `SEARCH HEADER Message-ID`.
+    substring_header_search: bool,
+    /// Folder names for which `UID SEARCH ALL` returns empty even when `EXISTS > 0`.
+    empty_search_all_folders: HashSet<String>,
+    /// Folder names for which `EXAMINE`/`SELECT` fails with `folder_not_found`.
+    fail_select_folders: HashSet<String>,
 }
 
 impl MockImapState {
@@ -198,6 +207,16 @@ impl MockImapSession {
     fn select_inner(&mut self, name: &str, verb: &str) -> Result<SelectedMailbox, CoreError> {
         let mut g = self.state.lock().unwrap();
         g.ops_log.push(format!("{verb} {name}"));
+        if g.fail_select_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(name))
+        {
+            return Err(CoreError::ConnectionFailed {
+                host: String::from("mock.imap"),
+                port: 993,
+                reason: "folder_not_found",
+            });
+        }
         let Some(key) = g.folder_key(name) else {
             return Err(CoreError::ConnectionFailed {
                 host: String::from("mock.imap"),
@@ -323,7 +342,21 @@ impl ImapSyncSession for MockImapSession {
                 }
             }
             if let Some(msg) = self.take_message(&key, uid) {
-                self.state.lock().unwrap().append_copy(dest, msg);
+                let mut g = self.state.lock().unwrap();
+                let already_present = g.dedup_move_into_dest
+                    && mock_header_message_id(&msg.header_bytes).is_some_and(|src_id| {
+                        g.folder_key(dest)
+                            .and_then(|dk| g.folders.get(&dk))
+                            .is_some_and(|f| {
+                                f.messages.iter().any(|m| {
+                                    mock_header_message_id(&m.header_bytes)
+                                        .is_some_and(|dst_id| dst_id.eq_ignore_ascii_case(&src_id))
+                                })
+                            })
+                    });
+                if !already_present {
+                    g.append_copy(dest, msg);
+                }
             }
             let mut g = self.state.lock().unwrap();
             if g.fail_next_moves > 0 {
@@ -394,6 +427,8 @@ impl ImapSyncSession for MockImapSession {
             if g.hide_header_search {
                 return Ok(Vec::new());
             }
+            let substring_mode = g.substring_header_search;
+            let needle_lower = rfc_message_id.to_ascii_lowercase();
             let mut uids: Vec<u32> = g
                 .folders
                 .get(&key)
@@ -401,8 +436,13 @@ impl ImapSyncSession for MockImapSession {
                     f.messages
                         .iter()
                         .filter(|m| {
-                            mock_header_message_id(&m.header_bytes)
-                                .is_some_and(|id| id.eq_ignore_ascii_case(rfc_message_id))
+                            mock_header_message_id(&m.header_bytes).is_some_and(|id| {
+                                if substring_mode {
+                                    id.to_ascii_lowercase().contains(&needle_lower)
+                                } else {
+                                    id.eq_ignore_ascii_case(rfc_message_id)
+                                }
+                            })
                         })
                         .map(|m| m.uid)
                         .collect()
@@ -513,6 +553,12 @@ impl ImapSyncSession for MockImapSession {
             let Some(name) = selected else {
                 return Ok(Vec::new());
             };
+            if g.empty_search_all_folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&name))
+            {
+                return Ok(Vec::new());
+            }
             let Some(folder) = g.folders.get(&name) else {
                 return Ok(Vec::new());
             };

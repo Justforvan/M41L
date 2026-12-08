@@ -854,3 +854,194 @@ async fn core_handle_load_inline_cid_blobs_filters_raster_handles_partial_failur
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn thread_detail_deduplicates_gmail_and_self_sent_copies_preserving_precedence_and_attachments()
+ {
+    let (root, paths) = temp_paths("thread-detail-dedup");
+    let store = SqliteStore::open(paths).await.expect("open store");
+    let acct_id = AccountId::new_v7();
+    let tid = ThreadId::new_v7();
+
+    let r_inbox = MessageId::new_v7();
+    let r_archive = MessageId::new_v7();
+    let r_hdr_inbox = MessageId::new_v7();
+    let r_cached_archive = MessageId::new_v7();
+    let s_sent = MessageId::new_v7();
+    let s_archive = MessageId::new_v7();
+    let self_inbox = MessageId::new_v7();
+    let self_sent = MessageId::new_v7();
+    let self_archive = MessageId::new_v7();
+    let null_rfc_a = MessageId::new_v7();
+    let blank_rfc_b = MessageId::new_v7();
+    let uid_none = MessageId::parse("01900000-0000-7000-8000-000000000001").unwrap();
+    let uid_some = MessageId::parse("01900000-0000-7000-8000-000000000002").unwrap();
+
+    let acct_s = acct_id.as_str().to_owned();
+    let tid_s = tid.as_str().to_owned();
+    let ids = (
+        r_inbox.as_str().to_owned(),
+        r_archive.as_str().to_owned(),
+        r_hdr_inbox.as_str().to_owned(),
+        r_cached_archive.as_str().to_owned(),
+        s_sent.as_str().to_owned(),
+        s_archive.as_str().to_owned(),
+        self_inbox.as_str().to_owned(),
+        self_sent.as_str().to_owned(),
+        self_archive.as_str().to_owned(),
+        null_rfc_a.as_str().to_owned(),
+        blank_rfc_b.as_str().to_owned(),
+        uid_none.as_str().to_owned(),
+        uid_some.as_str().to_owned(),
+    );
+
+    store
+        .write_immediate("seed_dedup_thread", move |conn| {
+            insert_test_account(conn, &acct_s)?;
+            conn.execute(
+                "INSERT INTO threads (
+                    thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                    is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, 'Gmail thread', '', '2026-12-01T10:00:00Z', 7000, 1, 1, 13, 1000, 1000)",
+                params![tid_s, acct_s],
+            )?;
+            let mut ins = conn.prepare(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    remote_folder_name, uidvalidity, uid, rfc_message_id,
+                    from_name, from_address, to_json, cc_json,
+                    subject, snippet, received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    'Sender', 'sender@example.test', '[]', '[]',
+                    'Gmail thread', 'snip', '2026-12-01T10:00:00Z', ?9, 100,
+                    ?10, ?11, ?12, ?13, ?9, ?9
+                 )",
+            )?;
+
+            // 1. Received duplicate (both Cached): inbox wins over archive; OR-merge unread/starred ONLY,
+            //    NOT has_attachments (archive has has_attachments=1 + row, inbox winner has 0).
+            ins.execute(params![
+                ids.0, acct_s, tid_s, "inbox", "INBOX", 1_i64, 10_i64, Some("rcvd@example.com"),
+                1000_i64, 0_i64, 1_i64, 0_i64, "Cached"
+            ])?;
+            ins.execute(params![
+                ids.1, acct_s, tid_s, "archive", "[Gmail]/All Mail", 2_i64, 10_i64,
+                Some("RCVD@EXAMPLE.COM"), 1000_i64, 1_i64, 0_i64, 1_i64, "Cached"
+            ])?;
+            conn.execute(
+                "INSERT INTO attachments (
+                    attachment_id, account_id, message_id, filename, mime_type,
+                    size_bytes, is_inline, blob_state
+                 ) VALUES (?1, ?2, ?3, 'loser.pdf', 'application/pdf', 10, 0, 'RemoteOnly')",
+                params![crate::domain::AttachmentId::new_v7().as_str(), acct_s, ids.1],
+            )?;
+
+            // 2. Received duplicate where Archive is Cached and Inbox is HeadersOnly -> Archive wins.
+            ins.execute(params![
+                ids.2, acct_s, tid_s, "inbox", "INBOX", 1_i64, 11_i64, Some("hdr@example.com"),
+                2000_i64, 0_i64, 0_i64, 0_i64, "HeadersOnly"
+            ])?;
+            ins.execute(params![
+                ids.3, acct_s, tid_s, "archive", "[Gmail]/All Mail", 2_i64, 11_i64,
+                Some("hdr@example.com"), 2000_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+
+            // 3. Sent reply duplicate (mixed-case domain, Sent HeadersOnly vs Archive Cached) -> Sent wins.
+            ins.execute(params![
+                ids.4, acct_s, tid_s, "sent", "[Gmail]/Sent Mail", 3_i64, 20_i64,
+                Some("reply@Gmail.COM"), 3000_i64, 0_i64, 0_i64, 0_i64, "HeadersOnly"
+            ])?;
+            ins.execute(params![
+                ids.5, acct_s, tid_s, "archive", "[Gmail]/All Mail", 2_i64, 20_i64,
+                Some("reply@gmail.com"), 3000_i64, 0_i64, 1_i64, 0_i64, "Cached"
+            ])?;
+
+            // 4. Self-sent (Inbox + Sent + Archive) -> Inbox in Inbox view, Sent in Sent/Archive views.
+            ins.execute(params![
+                ids.6, acct_s, tid_s, "inbox", "INBOX", 1_i64, 30_i64, Some("self@example.com"),
+                4000_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+            ins.execute(params![
+                ids.7, acct_s, tid_s, "sent", "[Gmail]/Sent Mail", 3_i64, 30_i64,
+                Some("self@example.com"), 4000_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+            ins.execute(params![
+                ids.8, acct_s, tid_s, "archive", "[Gmail]/All Mail", 2_i64, 30_i64,
+                Some("self@example.com"), 4000_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+
+            // 5. NULL and blank rfc_message_id rows must stay distinct.
+            ins.execute(params![
+                ids.9, acct_s, tid_s, "inbox", "INBOX", 1_i64, 40_i64, None::<&str>,
+                5000_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+            ins.execute(params![
+                ids.10, acct_s, tid_s, "inbox", "INBOX", 1_i64, 41_i64, Some("   "),
+                5100_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+
+            // 6. uid IS NOT NULL beats uid IS NULL even when NULL row has smaller message_id.
+            ins.execute(params![
+                ids.11, acct_s, tid_s, "inbox", "INBOX", None::<i64>, None::<i64>,
+                Some("uidpref@example.com"), 6000_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+            ins.execute(params![
+                ids.12, acct_s, tid_s, "inbox", "INBOX", 1_i64, 50_i64,
+                Some("uidpref@example.com"), 6000_i64, 0_i64, 0_i64, 0_i64, "Cached"
+            ])?;
+
+            Ok(())
+        })
+        .await
+        .expect("seed dedup");
+
+    for view in [
+        StandardFolder::Inbox,
+        StandardFolder::Sent,
+        StandardFolder::Archive,
+    ] {
+        let tid_q = tid.clone();
+        let detail = store
+            .read_pool()
+            .read("load_dedup_detail", move |conn| {
+                load_thread_detail_sync(conn, &tid_q, view)
+            })
+            .await
+            .expect("query")
+            .expect("thread exists");
+
+        assert_eq!(detail.messages.len(), 7, "view={view:?}");
+        assert_eq!(detail.messages[0].message_id, r_inbox);
+        assert_eq!(detail.messages[0].standard_folder, StandardFolder::Inbox);
+        assert!(
+            detail.messages[0].is_unread,
+            "OR-merged from archive sibling"
+        );
+        assert!(detail.messages[0].is_starred, "preserved from inbox winner");
+        assert!(
+            !detail.messages[0].has_attachments && detail.messages[0].attachments.is_empty(),
+            "has_attachments must not OR-merge from losing sibling without matching attachments"
+        );
+        assert_eq!(detail.messages[1].message_id, r_cached_archive);
+        assert_eq!(detail.messages[1].standard_folder, StandardFolder::Archive);
+        assert_eq!(detail.messages[2].message_id, s_sent);
+        assert_eq!(detail.messages[2].standard_folder, StandardFolder::Sent);
+        assert!(detail.messages[2].is_starred);
+        if view == StandardFolder::Inbox {
+            assert_eq!(detail.messages[3].message_id, self_inbox);
+            assert_eq!(detail.messages[3].standard_folder, StandardFolder::Inbox);
+        } else {
+            assert_eq!(detail.messages[3].message_id, self_sent);
+            assert_eq!(detail.messages[3].standard_folder, StandardFolder::Sent);
+        }
+        assert_eq!(detail.messages[4].message_id, null_rfc_a);
+        assert_eq!(detail.messages[5].message_id, blank_rfc_b);
+        assert_eq!(detail.messages[6].message_id, uid_some);
+    }
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(root);
+}

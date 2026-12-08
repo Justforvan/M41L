@@ -1,13 +1,17 @@
 //! Transactional `pending_ops` replay bookkeeping: FIFO load/count, complete, cancel with
 //! folder revert, stale-epoch cancel + detach, prune, and confirmed-move rebinding.
 
+use std::collections::{HashMap, HashSet};
+
 use jiff::Timestamp;
 use rusqlite::{Connection as SyncConnection, OptionalExtension, params};
 
-use crate::domain::{AccountId, MessageId, OutboxId, PendingOpType};
+use crate::domain::{
+    AccountId, MessageId, OutboxId, PendingOpType, ThreadId, canonical_remote_folder_name,
+};
 use crate::error::CoreError;
 use crate::store::SqliteStore;
-use crate::store::sync::recompute_thread_aggregates_sync;
+use crate::store::sync::{ThreadMergeRecord, recompute_thread_aggregates_sync};
 
 /// One durable `pending_ops` row loaded for replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,12 +28,27 @@ pub struct PendingOpRecord {
     pub payload: String,
 }
 
-/// Confirmed remote destination of a replayed move (`dest_uid = None` when unresolved).
+/// Confirmed remote destination of a replayed move (`dest_uid = None` when unresolved or already bound).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedMove {
     pub dest_remote_folder: String,
     pub dest_uidvalidity: u32,
     pub dest_uid: Option<u32>,
+    pub existing_dest_uid: Option<u32>,
+    pub prune_if_unmatched: bool,
+}
+
+/// Outcome of `SqliteStore::confirm_move`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmMoveOutcome {
+    /// True when the moved message was bound to a concrete destination UID or collapsed into one.
+    pub resolved: bool,
+    /// Deleted message id (either a collapsed duplicate loser or a pruned row) for blob cleanup.
+    pub pruned: Option<MessageId>,
+    /// True when an op with `op_seq < current` was retargeted onto concrete destination coordinates.
+    pub rebound_earlier_ops: bool,
+    /// Populated when a cross-thread collapse emptied and deleted `loser.thread_id`.
+    pub merged_thread: Option<ThreadMergeRecord>,
 }
 
 impl SqliteStore {
@@ -266,42 +285,148 @@ impl SqliteStore {
         .await
     }
 
-    /// Closes a replayed move: deletes the op and rebinds the message row plus every later op
-    /// (`op_seq >` current) of that message to the destination coordinates. An unresolved
-    /// destination UID leaves the row detached in the destination (`uid = NULL`) for ingest
-    /// rebinding, or deletes it (and its remaining ops) when it has no `rfc_message_id`.
-    /// Returns a deleted `message_id` for post-commit blob cleanup.
+    /// Closes a replayed move: deletes the op and rebinds the message row plus its queued ops
+    /// to the destination coordinates, or collapses a moved row into an already-bound same-
+    /// `rfc_message_id` destination row (e.g. Gmail `[Gmail]/All Mail`). An unresolved destination
+    /// UID leaves the row detached (`uid = NULL`) for ingest rebinding, or prunes it when
+    /// `prune_if_unmatched` is set or it has no `rfc_message_id`.
     pub async fn confirm_move(
         &self,
         account_id: &AccountId,
         op_seq: i64,
         dest: ConfirmedMove,
-    ) -> Result<Option<MessageId>, CoreError> {
+    ) -> Result<ConfirmMoveOutcome, CoreError> {
         let acct = account_id.clone();
         let now_ms = Timestamp::now().as_millisecond();
         self.write_immediate("confirm_move", move |conn| {
+            let dest_remote_folder = canonical_remote_folder_name(&dest.dest_remote_folder);
             let Some(taken) = take_op_sync(conn, &acct, op_seq)? else {
-                return Ok(None);
+                return Ok(ConfirmMoveOutcome {
+                    resolved: false,
+                    pruned: None,
+                    rebound_earlier_ops: false,
+                    merged_thread: None,
+                });
             };
             let Some(message_id) = taken.message_id else {
                 // Offline MoveToTrash followed by ExpungeFromTrash deletes the local row (setting
                 // message_id NULL on both ops via ON DELETE SET NULL); rewrite matching later ops
                 // so the chained Expunge targets the destination folder/UID.
-                if let (Some(src), Some(uv), Some(uid)) = (
+                let (Some(src), Some(uv), Some(uid)) = (
                     taken.source_remote_folder,
                     taken.expected_uidvalidity,
                     taken.source_uid,
-                ) {
+                ) else {
+                    return Ok(ConfirmMoveOutcome {
+                        resolved: false,
+                        pruned: None,
+                        rebound_earlier_ops: false,
+                        merged_thread: None,
+                    });
+                };
+
+                let (resolved_uid, resolved, dedup_against_dest) =
+                    if let Some(dest_uid) = dest.dest_uid {
+                        (Some(dest_uid), true, false)
+                    } else if let Some(existing_uid) = dest.existing_dest_uid {
+                        let dest_rfc: Option<Option<String>> = conn
+                            .query_row(
+                                "SELECT rfc_message_id FROM messages \
+                                 WHERE account_id = ?1 AND remote_folder_name = ?2 \
+                                   AND uidvalidity = ?3 AND uid = ?4",
+                                params![
+                                    acct.as_str(),
+                                    dest_remote_folder,
+                                    dest.dest_uidvalidity,
+                                    existing_uid
+                                ],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let matched = dest_rfc
+                            .flatten()
+                            .as_deref()
+                            .zip(taken.rfc_message_id.as_deref())
+                            .is_some_and(|(a, b)| rfc_ids_match(a, b));
+                        if matched {
+                            (Some(existing_uid), true, true)
+                        } else {
+                            (None, false, false)
+                        }
+                    } else {
+                        (None, false, false)
+                    };
+
+                if dedup_against_dest && let Some(target_uid) = resolved_uid {
+                    if (src.as_str(), uv, uid)
+                        != (dest_remote_folder.as_str(), dest.dest_uidvalidity, target_uid)
+                    {
+                        let mut existing_dest_ops: HashSet<(String, String)> = {
+                            let mut stmt = conn.prepare(
+                                "SELECT op_type, payload FROM pending_ops \
+                                 WHERE account_id = ?1 AND message_id IS NULL \
+                                   AND source_remote_folder = ?2 AND expected_uidvalidity = ?3 \
+                                   AND source_uid = ?4 AND op_seq != ?5 AND op_type != 'append_to_sent'",
+                            )?;
+                            stmt.query_map(
+                                params![
+                                    acct.as_str(),
+                                    dest_remote_folder,
+                                    dest.dest_uidvalidity,
+                                    target_uid,
+                                    op_seq
+                                ],
+                                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                            )?
+                            .collect::<rusqlite::Result<_>>()?
+                        };
+                        let chained: Vec<(i64, String, String)> = {
+                            let mut stmt = conn.prepare(
+                                "SELECT op_seq, op_type, payload FROM pending_ops \
+                                 WHERE account_id = ?1 AND message_id IS NULL \
+                                   AND source_remote_folder = ?2 AND expected_uidvalidity = ?3 \
+                                   AND source_uid = ?4 AND op_seq > ?5 AND op_type != 'append_to_sent' \
+                                 ORDER BY op_seq ASC",
+                            )?;
+                            stmt.query_map(
+                                params![acct.as_str(), src, uv, uid, op_seq],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                            )?
+                            .collect::<rusqlite::Result<_>>()?
+                        };
+                        for (chained_seq, op_type, payload) in chained {
+                            if !existing_dest_ops.insert((op_type, payload)) {
+                                conn.execute(
+                                    "DELETE FROM pending_ops WHERE account_id = ?1 AND op_seq = ?2",
+                                    params![acct.as_str(), chained_seq],
+                                )?;
+                            } else {
+                                conn.execute(
+                                    "UPDATE pending_ops SET source_remote_folder = ?1, \
+                                     expected_uidvalidity = ?2, source_uid = ?3 \
+                                     WHERE account_id = ?4 AND op_seq = ?5",
+                                    params![
+                                        dest_remote_folder,
+                                        dest.dest_uidvalidity,
+                                        target_uid,
+                                        acct.as_str(),
+                                        chained_seq,
+                                    ],
+                                )?;
+                            }
+                        }
+                    }
+                } else {
                     conn.execute(
                         "UPDATE pending_ops SET source_remote_folder = ?1, \
                          expected_uidvalidity = ?2, source_uid = ?3 \
                          WHERE account_id = ?4 AND message_id IS NULL \
                            AND source_remote_folder = ?5 AND expected_uidvalidity = ?6 \
-                           AND source_uid = ?7 AND op_seq > ?8",
+                           AND source_uid = ?7 AND op_seq > ?8 AND op_type != 'append_to_sent'",
                         params![
-                            dest.dest_remote_folder,
+                            dest_remote_folder,
                             dest.dest_uidvalidity,
-                            dest.dest_uid,
+                            resolved_uid,
                             acct.as_str(),
                             src,
                             uv,
@@ -310,47 +435,468 @@ impl SqliteStore {
                         ],
                     )?;
                 }
-                return Ok(None);
+
+                return Ok(ConfirmMoveOutcome {
+                    resolved,
+                    pruned: None,
+                    rebound_earlier_ops: false,
+                    merged_thread: None,
+                });
             };
-            let rfc_message_id: Option<Option<String>> = conn
-                .query_row(
-                    "SELECT rfc_message_id FROM messages WHERE message_id = ?1",
-                    params![message_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(rfc_message_id) = rfc_message_id else {
-                return Ok(None);
+
+            let Some(m1) = load_collapse_row_by_id(conn, &acct, &message_id)? else {
+                return Ok(ConfirmMoveOutcome {
+                    resolved: false,
+                    pruned: None,
+                    rebound_earlier_ops: false,
+                    merged_thread: None,
+                });
             };
-            if dest.dest_uid.is_none() && rfc_message_id.is_none() {
-                return delete_message_and_ops_sync(conn, &message_id, now_ms);
-            }
-            conn.execute(
-                "UPDATE messages SET remote_folder_name = ?1, uidvalidity = ?2, uid = ?3, \
-                 updated_at_ms = ?4 WHERE message_id = ?5",
-                params![
-                    dest.dest_remote_folder,
+
+            if let Some(dest_uid) = dest.dest_uid {
+                let rebound_earlier_ops = rebind_message_and_ops_sync(
+                    conn,
+                    &acct,
+                    op_seq,
+                    &m1.message_id,
+                    &dest_remote_folder,
                     dest.dest_uidvalidity,
-                    dest.dest_uid,
+                    Some(dest_uid),
                     now_ms,
-                    message_id
-                ],
-            )?;
-            conn.execute(
-                "UPDATE pending_ops SET source_remote_folder = ?1, expected_uidvalidity = ?2, \
-                 source_uid = ?3 WHERE message_id = ?4 AND op_seq > ?5",
-                params![
-                    dest.dest_remote_folder,
+                )?;
+                return Ok(ConfirmMoveOutcome {
+                    resolved: true,
+                    pruned: None,
+                    rebound_earlier_ops,
+                    merged_thread: None,
+                });
+            }
+
+            if let Some(existing_uid) = dest.existing_dest_uid
+                && let Some(m2) = load_collapse_row_by_uid(
+                    conn,
+                    &acct,
+                    &dest_remote_folder,
                     dest.dest_uidvalidity,
-                    dest.dest_uid,
-                    message_id,
-                    op_seq
-                ],
+                    existing_uid,
+                )?
+            {
+                if m2.message_id == m1.message_id {
+                    let rebound_earlier_ops = rebind_message_and_ops_sync(
+                        conn,
+                        &acct,
+                        op_seq,
+                        &m1.message_id,
+                        &dest_remote_folder,
+                        dest.dest_uidvalidity,
+                        Some(existing_uid),
+                        now_ms,
+                    )?;
+                    return Ok(ConfirmMoveOutcome {
+                        resolved: true,
+                        pruned: None,
+                        rebound_earlier_ops,
+                        merged_thread: None,
+                    });
+                }
+                if m1
+                    .rfc_message_id
+                    .as_deref()
+                    .zip(m2.rfc_message_id.as_deref())
+                    .is_some_and(|(a, b)| rfc_ids_match(a, b))
+                {
+                    return collapse_moved_duplicate_sync(
+                        conn,
+                        &acct,
+                        op_seq,
+                        &m1,
+                        &m2,
+                        &dest_remote_folder,
+                        dest.dest_uidvalidity,
+                        existing_uid,
+                        now_ms,
+                    );
+                }
+            }
+
+            // Unresolved or mismatched destination: prune if requested (`!exists`) or un-rebindable.
+            let has_rfc_id = m1
+                .rfc_message_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if dest.prune_if_unmatched || !has_rfc_id {
+                let pruned = delete_message_and_ops_sync(conn, &m1.message_id, now_ms)?;
+                return Ok(ConfirmMoveOutcome {
+                    resolved: false,
+                    pruned,
+                    rebound_earlier_ops: false,
+                    merged_thread: None,
+                });
+            }
+
+            rebind_message_and_ops_sync(
+                conn,
+                &acct,
+                op_seq,
+                &m1.message_id,
+                &dest_remote_folder,
+                dest.dest_uidvalidity,
+                None,
+                now_ms,
             )?;
-            Ok(None)
+            Ok(ConfirmMoveOutcome {
+                resolved: false,
+                pruned: None,
+                rebound_earlier_ops: false,
+                merged_thread: None,
+            })
         })
         .await
     }
+}
+
+struct CollapseRow {
+    message_id: String,
+    thread_id: String,
+    standard_folder: String,
+    rfc_message_id: Option<String>,
+    body_state: String,
+    is_unread: i64,
+    is_starred: i64,
+}
+
+fn rfc_ids_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+fn decode_collapse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollapseRow> {
+    Ok(CollapseRow {
+        message_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        standard_folder: row.get(2)?,
+        rfc_message_id: row.get(3)?,
+        body_state: row.get(4)?,
+        is_unread: row.get(5)?,
+        is_starred: row.get(6)?,
+    })
+}
+
+fn load_collapse_row_by_id(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    message_id: &str,
+) -> rusqlite::Result<Option<CollapseRow>> {
+    conn.query_row(
+        "SELECT message_id, thread_id, standard_folder, rfc_message_id, body_state, \
+                is_unread, is_starred \
+         FROM messages WHERE account_id = ?1 AND message_id = ?2",
+        params![account_id.as_str(), message_id],
+        decode_collapse_row,
+    )
+    .optional()
+}
+
+fn load_collapse_row_by_uid(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    remote_folder_name: &str,
+    uidvalidity: u32,
+    uid: u32,
+) -> rusqlite::Result<Option<CollapseRow>> {
+    conn.query_row(
+        "SELECT message_id, thread_id, standard_folder, rfc_message_id, body_state, \
+                is_unread, is_starred \
+         FROM messages \
+         WHERE account_id = ?1 AND remote_folder_name = ?2 \
+           AND uidvalidity = ?3 AND uid = ?4",
+        params![account_id.as_str(), remote_folder_name, uidvalidity, uid],
+        decode_collapse_row,
+    )
+    .optional()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebind_message_and_ops_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    current_op_seq: i64,
+    message_id: &str,
+    dest_remote_folder: &str,
+    dest_uidvalidity: u32,
+    dest_uid: Option<u32>,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE messages SET remote_folder_name = ?1, uidvalidity = ?2, uid = ?3, \
+         updated_at_ms = ?4 WHERE message_id = ?5",
+        params![
+            dest_remote_folder,
+            dest_uidvalidity,
+            dest_uid,
+            now_ms,
+            message_id
+        ],
+    )?;
+    // Delete superseded earlier move ops so rewinding never replays an older move out of order.
+    conn.execute(
+        "DELETE FROM pending_ops \
+         WHERE account_id = ?1 AND message_id = ?2 AND op_seq < ?3 \
+           AND op_type IN ('archive', 'move_to_trash', 'mark_not_junk')",
+        params![account_id.as_str(), message_id, current_op_seq],
+    )?;
+    let rebound_earlier = if dest_uid.is_some() {
+        conn.query_row(
+            "SELECT 1 FROM pending_ops \
+             WHERE account_id = ?1 AND message_id = ?2 \
+               AND op_seq < ?3 AND op_type != 'append_to_sent' \
+             LIMIT 1",
+            params![account_id.as_str(), message_id, current_op_seq],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some()
+    } else {
+        false
+    };
+    conn.execute(
+        "UPDATE pending_ops SET source_remote_folder = ?1, expected_uidvalidity = ?2, \
+         source_uid = ?3 \
+         WHERE account_id = ?4 AND message_id = ?5 \
+           AND op_seq != ?6 AND op_type != 'append_to_sent'",
+        params![
+            dest_remote_folder,
+            dest_uidvalidity,
+            dest_uid,
+            account_id.as_str(),
+            message_id,
+            current_op_seq,
+        ],
+    )?;
+    Ok(rebound_earlier)
+}
+
+fn count_cached_non_inline_attachments(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    message_id: &str,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM attachments \
+         WHERE account_id = ?1 AND message_id = ?2 \
+           AND is_inline = 0 AND blob_state = 'Cached'",
+        params![account_id.as_str(), message_id],
+        |row| row.get(0),
+    )
+}
+
+#[derive(Default)]
+struct RetargetSummary {
+    latest_is_unread: Option<i64>,
+    latest_is_starred: Option<i64>,
+    latest_move_folder: Option<&'static str>,
+    rebound_earlier_ops: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collapse_moved_duplicate_sync(
+    conn: &SyncConnection,
+    account_id: &AccountId,
+    current_op_seq: i64,
+    m1: &CollapseRow,
+    m2: &CollapseRow,
+    dest_remote_folder: &str,
+    dest_uidvalidity: u32,
+    existing_uid: u32,
+    now_ms: i64,
+) -> rusqlite::Result<ConfirmMoveOutcome> {
+    let keep_m1 = match (m1.body_state.as_str(), m2.body_state.as_str()) {
+        ("Cached", "HeadersOnly") => true,
+        ("HeadersOnly", "Cached") => false,
+        _ => {
+            let m1_atts = count_cached_non_inline_attachments(conn, account_id, &m1.message_id)?;
+            let m2_atts = count_cached_non_inline_attachments(conn, account_id, &m2.message_id)?;
+            m1_atts > m2_atts
+        }
+    };
+    let (keeper, loser) = if keep_m1 { (m1, m2) } else { (m2, m1) };
+
+    // Delete superseded earlier move ops across both rows so they never invert move order
+    // or overwrite `latest_move_folder`.
+    conn.execute(
+        "DELETE FROM pending_ops \
+         WHERE account_id = ?1 AND message_id IN (?2, ?3) AND op_seq < ?4 \
+           AND op_type IN ('archive', 'move_to_trash', 'mark_not_junk')",
+        params![
+            account_id.as_str(),
+            m1.message_id,
+            m2.message_id,
+            current_op_seq
+        ],
+    )?;
+
+    // Load all remaining non-append_to_sent ops across both rows in FIFO order.
+    let ops: Vec<(i64, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT op_seq, op_type, payload FROM pending_ops \
+             WHERE account_id = ?1 AND message_id IN (?2, ?3) \
+               AND op_seq != ?4 AND op_type != 'append_to_sent' \
+             ORDER BY op_seq ASC",
+        )?;
+        stmt.query_map(
+            params![
+                account_id.as_str(),
+                m1.message_id,
+                m2.message_id,
+                current_op_seq
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?
+    };
+
+    // Keep only the latest op per `op_type` across the collapsed pair.
+    let mut last_index_by_type: HashMap<&str, usize> = HashMap::new();
+    for (idx, (_, op_type, _)) in ops.iter().enumerate() {
+        last_index_by_type.insert(op_type.as_str(), idx);
+    }
+
+    let mut summary = RetargetSummary::default();
+    for (idx, (seq, op_type, payload)) in ops.iter().enumerate() {
+        if last_index_by_type.get(op_type.as_str()) != Some(&idx) {
+            conn.execute(
+                "DELETE FROM pending_ops WHERE account_id = ?1 AND op_seq = ?2",
+                params![account_id.as_str(), seq],
+            )?;
+            continue;
+        }
+        conn.execute(
+            "UPDATE pending_ops \
+             SET message_id = ?1, source_remote_folder = ?2, \
+                 expected_uidvalidity = ?3, source_uid = ?4 \
+             WHERE account_id = ?5 AND op_seq = ?6",
+            params![
+                keeper.message_id,
+                dest_remote_folder,
+                dest_uidvalidity,
+                existing_uid,
+                account_id.as_str(),
+                seq,
+            ],
+        )?;
+        if *seq < current_op_seq {
+            summary.rebound_earlier_ops = true;
+        }
+        match op_type.as_str() {
+            "set_read" => {
+                summary.latest_is_unread = Some(i64::from(payload != "true"));
+            }
+            "set_starred" => {
+                summary.latest_is_starred = Some(i64::from(payload == "true"));
+            }
+            "archive" => {
+                summary.latest_move_folder = Some("archive");
+            }
+            "move_to_trash" => {
+                summary.latest_move_folder = Some("trash");
+            }
+            "mark_not_junk" => {
+                summary.latest_move_folder = Some("inbox");
+            }
+            _ => {}
+        }
+    }
+
+    // Delete `loser` before updating `keeper` so `idx_messages_remote_uid` stays unique when `keeper == m1`.
+    conn.execute(
+        "DELETE FROM messages WHERE message_id = ?1",
+        params![loser.message_id],
+    )?;
+
+    let final_folder = summary
+        .latest_move_folder
+        .unwrap_or(m2.standard_folder.as_str());
+    let final_is_unread = summary.latest_is_unread.unwrap_or(m2.is_unread);
+    let final_is_starred = summary.latest_is_starred.unwrap_or(m2.is_starred);
+    conn.execute(
+        "UPDATE messages \
+         SET remote_folder_name = ?1, uidvalidity = ?2, uid = ?3, \
+             standard_folder = ?4, is_unread = ?5, is_starred = ?6, updated_at_ms = ?7 \
+         WHERE message_id = ?8",
+        params![
+            dest_remote_folder,
+            dest_uidvalidity,
+            existing_uid,
+            final_folder,
+            final_is_unread,
+            final_is_starred,
+            now_ms,
+            keeper.message_id,
+        ],
+    )?;
+
+    let mut merged_thread = None;
+    if loser.thread_id != keeper.thread_id {
+        let loser_remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+            params![loser.thread_id],
+            |row| row.get(0),
+        )?;
+        if loser_remaining == 0 {
+            let quick_replies: Vec<(String, i64)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT draft_id, updated_at_ms FROM local_drafts \
+                     WHERE account_id = ?1 AND thread_id IN (?2, ?3) \
+                       AND draft_kind = 'QuickReply' \
+                     ORDER BY updated_at_ms ASC, draft_id ASC",
+                )?;
+                stmt.query_map(
+                    params![account_id.as_str(), keeper.thread_id, loser.thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            if quick_replies.len() > 1 {
+                for (draft_id, _) in &quick_replies[..quick_replies.len() - 1] {
+                    conn.execute(
+                        "UPDATE local_drafts SET draft_kind = 'Composer' WHERE draft_id = ?1",
+                        params![draft_id],
+                    )?;
+                }
+            }
+            conn.execute(
+                "UPDATE local_drafts SET thread_id = ?1 \
+                 WHERE thread_id = ?2 AND account_id = ?3",
+                params![keeper.thread_id, loser.thread_id, account_id.as_str()],
+            )?;
+            conn.execute(
+                "UPDATE outbox_items SET thread_id = ?1 \
+                 WHERE thread_id = ?2 AND account_id = ?3",
+                params![keeper.thread_id, loser.thread_id, account_id.as_str()],
+            )?;
+            if let (Ok(surviving_thread_id), Ok(loser_tid)) = (
+                ThreadId::parse(&keeper.thread_id),
+                ThreadId::parse(&loser.thread_id),
+            ) {
+                merged_thread = Some(ThreadMergeRecord {
+                    account_id: account_id.clone(),
+                    surviving_thread_id,
+                    merged_thread_ids: vec![loser_tid],
+                });
+            }
+        }
+        recompute_thread_aggregates_sync(conn, &loser.thread_id, now_ms)?;
+    }
+    recompute_thread_aggregates_sync(conn, &keeper.thread_id, now_ms)?;
+
+    Ok(ConfirmMoveOutcome {
+        resolved: true,
+        pruned: MessageId::parse(&loser.message_id).ok(),
+        rebound_earlier_ops: summary.rebound_earlier_ops,
+        merged_thread,
+    })
 }
 
 struct TakenOp {
@@ -358,6 +904,7 @@ struct TakenOp {
     source_remote_folder: Option<String>,
     expected_uidvalidity: Option<u32>,
     source_uid: Option<u32>,
+    rfc_message_id: Option<String>,
     op_type: String,
     payload: String,
 }
@@ -371,7 +918,7 @@ fn take_op_sync(
     let row = conn
         .query_row(
             "SELECT message_id, source_remote_folder, expected_uidvalidity, source_uid, \
-                    op_type, payload FROM pending_ops \
+                    rfc_message_id, op_type, payload FROM pending_ops \
              WHERE account_id = ?1 AND op_seq = ?2",
             params![account_id.as_str(), op_seq],
             |row| {
@@ -380,8 +927,9 @@ fn take_op_sync(
                     source_remote_folder: row.get(1)?,
                     expected_uidvalidity: row.get(2)?,
                     source_uid: row.get(3)?,
-                    op_type: row.get(4)?,
-                    payload: row.get(5)?,
+                    rfc_message_id: row.get(4)?,
+                    op_type: row.get(5)?,
+                    payload: row.get(6)?,
                 })
             },
         )

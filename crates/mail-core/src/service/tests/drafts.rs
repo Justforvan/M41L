@@ -1460,3 +1460,467 @@ async fn quick_reply_requires_a_received_message_and_existing_thread() {
     core.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn gmail_duplicate_reply_forward_and_self_sent_seeding_pick_correct_source() {
+    let (root, paths, core) = boot("gmail-draft-seeding").await;
+    let account = core
+        .add_account(valid_icloud_request())
+        .await
+        .expect("account");
+    let account_id = account.account_id.clone();
+
+    // 1. Thread with received message (Inbox + Archive) and newer Sent reply (Sent + Archive mixed-case).
+    let (tid_gmail, _) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Gmail reply",
+        None,
+        "[\"hello@m41domain.example\"]",
+        "[]",
+        false,
+        true,
+    )
+    .await;
+    append_thread_message(
+        &core,
+        &account_id,
+        &tid_gmail,
+        "archive",
+        "source@example.com",
+        "alice@example.com",
+        "Gmail reply subject",
+        1000,
+        101,
+    )
+    .await;
+    append_thread_message(
+        &core,
+        &account_id,
+        &tid_gmail,
+        "sent",
+        "my-reply@Gmail.COM",
+        "hello@m41domain.example",
+        "Re: Gmail reply subject",
+        2000,
+        102,
+    )
+    .await;
+    // Archive copy of our sent reply is 1ms newer so raw SQL order puts Archive first.
+    append_thread_message(
+        &core,
+        &account_id,
+        &tid_gmail,
+        "archive",
+        "my-reply@gmail.com",
+        "hello@m41domain.example",
+        "Re: Gmail reply subject",
+        2001,
+        103,
+    )
+    .await;
+
+    let qr = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), tid_gmail.clone())
+        .await
+        .expect("quick reply targets latest external sender");
+    assert_eq!(
+        qr.to_addrs,
+        vec!["alice@example.com"],
+        "Quick Reply must skip Gmail Archive copy of our own Sent reply"
+    );
+
+    let reply = core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(account_id.clone()),
+            DraftPrefill::Reply {
+                thread_id: tid_gmail.clone(),
+                source_message_id: None,
+            },
+        )
+        .await
+        .expect("implicit Reply targets external sender");
+    assert_eq!(reply.to_addrs, vec!["alice@example.com"]);
+
+    // 2. Sent-only Gmail thread (Sent + Archive) must reject Quick Reply.
+    let tid_sent_only = ThreadId::new_v7();
+    {
+        let acct = account_id.as_str().to_owned();
+        let tid = tid_sent_only.as_str().to_owned();
+        let guard = core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("seed_sent_archive_thread", move |conn| {
+                conn.execute(
+                    "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                        latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+                     VALUES (?1, ?2, 'Sent only', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+                    rusqlite::params![&tid, &acct],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    append_thread_message(
+        &core,
+        &account_id,
+        &tid_sent_only,
+        "sent",
+        "only-sent@Gmail.COM",
+        "hello@m41domain.example",
+        "Sent only",
+        1000,
+        201,
+    )
+    .await;
+    append_thread_message(
+        &core,
+        &account_id,
+        &tid_sent_only,
+        "archive",
+        "only-sent@gmail.com",
+        "hello@m41domain.example",
+        "Sent only",
+        1001,
+        202,
+    )
+    .await;
+    let err = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), tid_sent_only)
+        .await
+        .expect_err("Sent+Archive thread has no received message");
+    assert_eq!(err, CoreError::Validation("No received message"));
+
+    // 3. Self-sent email (Inbox + Sent + Archive): Quick Reply succeeds via Inbox, and explicit source_message_id works for both.
+    let (tid_self, self_inbox_id) = seed_thread_with_message(
+        &core,
+        &account_id,
+        "Self sent",
+        None,
+        "[\"hello@m41domain.example\"]",
+        "[]",
+        false,
+        false,
+    )
+    .await;
+    let self_sent_id = MessageId::new_v7();
+    {
+        let acct = account_id.as_str().to_owned();
+        let tid = tid_self.as_str().to_owned();
+        let mid_sent = self_sent_id.as_str().to_owned();
+        let guard = core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("seed_self_sent_copies", move |conn| {
+                conn.execute(
+                    "UPDATE messages SET from_address = 'hello@m41domain.example', rfc_message_id = 'self-1@example.com' \
+                     WHERE thread_id = ?1",
+                    rusqlite::params![&tid],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, to_json, cc_json, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'sent', 'Sent', 2, 1, 'self-1@example.com',
+                        'Me', 'hello@m41domain.example', '[\"hello@m41domain.example\"]', '[]',
+                        'Self sent subject', '', '2026-12-01T00:00:00Z', 1005, 64,
+                        0, 0, 0, 'Cached', 1005, 1005
+                     )",
+                    rusqlite::params![&mid_sent, &acct, &tid],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let self_qr = core
+        .get_or_create_quick_reply_draft(DraftId::new_v7(), tid_self.clone())
+        .await
+        .expect("self-sent Inbox copy allows Quick Reply");
+    assert_eq!(self_qr.in_reply_to.as_deref(), Some("self-1@example.com"));
+    for explicit_id in [&self_inbox_id, &self_sent_id] {
+        let explicit = core
+            .create_draft(
+                DraftId::new_v7(),
+                Some(account_id.clone()),
+                DraftPrefill::Forward {
+                    thread_id: tid_self.clone(),
+                    source_message_id: Some(explicit_id.clone()),
+                },
+            )
+            .await
+            .expect("explicit source_message_id works on raw rows");
+        assert!(explicit.subject.contains("Self sent subject"));
+    }
+
+    // 4. BH-9 / ECH-9: Forward prefers Cached Archive over HeadersOnly Inbox (carrying body + cached attachment),
+    //    and implicit Reply skips newer Trash rows before fallback.
+    let tid_fwd = ThreadId::new_v7();
+    let mid_inbox_hdr = MessageId::new_v7();
+    let mid_arch_cached = MessageId::new_v7();
+    let blob_uuid = uuid::Uuid::now_v7().to_string();
+    paths
+        .write_blob_atomic(&account_id, &mid_arch_cached, &blob_uuid, b"PDF-CONTENT")
+        .expect("write cached attachment blob");
+    {
+        let acct = account_id.as_str().to_owned();
+        let tid = tid_fwd.as_str().to_owned();
+        let mid_hdr = mid_inbox_hdr.as_str().to_owned();
+        let mid_cached = mid_arch_cached.as_str().to_owned();
+        let att_id = AttachmentId::new_v7().as_str().to_owned();
+        let buuid = blob_uuid.clone();
+        let guard = core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("seed_forward_cached_over_hdr", move |conn| {
+                conn.execute(
+                    "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                        latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+                     VALUES (?1, ?2, 'Fwd Subject', '', '2026-12-01T00:00:00Z', 3000, 0, 0, 1, 3000, 3000)",
+                    rusqlite::params![&tid, &acct],
+                )?;
+                // Inbox HeadersOnly copy (no body/attachments)
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, to_json, cc_json, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'inbox', 'INBOX', 1, 1, 'fwd-dup@example.com',
+                        'Bob', 'bob@example.com', '[\"hello@m41domain.example\"]', '[]',
+                        'Fwd Subject', 'HeadersOnly snippet', '2026-12-01T00:00:00Z', 2000, 64,
+                        0, 0, 0, 'HeadersOnly', 2000, 2000
+                     )",
+                    rusqlite::params![&mid_hdr, &acct, &tid],
+                )?;
+                // Archive Cached copy with full body + cached PDF attachment
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, to_json, cc_json, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'archive', '[Gmail]/All Mail', 2, 1, 'fwd-dup@example.com',
+                        'Bob', 'bob@example.com', '[\"hello@m41domain.example\"]', '[]',
+                        'Fwd Subject', 'Full snippet', '2026-12-01T00:00:00Z', 2000, 256,
+                        0, 0, 1, 'Cached', 2000, 2000
+                     )",
+                    rusqlite::params![&mid_cached, &acct, &tid],
+                )?;
+                conn.execute(
+                    "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms) \
+                     VALUES (?1, NULL, 'Full cached body text for forwarding.', 2000)",
+                    rusqlite::params![&mid_cached],
+                )?;
+                conn.execute(
+                    "INSERT INTO attachments (attachment_id, account_id, message_id, filename, mime_type, \
+                        size_bytes, is_inline, blob_uuid, blob_state) \
+                     VALUES (?1, ?2, ?3, 'report.pdf', 'application/pdf', 11, 0, ?4, 'Cached')",
+                    rusqlite::params![&att_id, &acct, &mid_cached, &buuid],
+                )?;
+                // Newer Trash message with different rfc_message_id (must be skipped by implicit Reply & Forward)
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, to_json, cc_json, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'trash', 'Trash', 3, 1, 'trashed@example.com',
+                        'Spam', 'spam@example.com', '[\"hello@m41domain.example\"]', '[]',
+                        'Fwd Subject', 'Trashed', '2026-12-01T00:01:00Z', 3000, 32,
+                        0, 0, 0, 'Cached', 3000, 3000
+                     )",
+                    rusqlite::params![MessageId::new_v7().as_str(), &acct, &tid],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    let fwd = core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(account_id.clone()),
+            DraftPrefill::Forward {
+                thread_id: tid_fwd.clone(),
+                source_message_id: None,
+            },
+        )
+        .await
+        .expect("implicit Forward picks Cached Archive copy");
+    assert!(
+        fwd.body_text
+            .contains("Full cached body text for forwarding."),
+        "Forward must carry body from Cached Archive copy, got: {}",
+        fwd.body_text
+    );
+    assert_eq!(fwd.attachments.len(), 1);
+    assert_eq!(fwd.attachments[0].filename, "report.pdf");
+
+    let reply_skip_trash = core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(account_id.clone()),
+            DraftPrefill::Reply {
+                thread_id: tid_fwd,
+                source_message_id: None,
+            },
+        )
+        .await
+        .expect("implicit Reply skips Trash");
+    assert_eq!(reply_skip_trash.to_addrs, vec!["bob@example.com"]);
+
+    // 5. Implicit Forward prefers Cached Archive over HeadersOnly Sent (same rfc_message_id),
+    //    and implicit Reply on a Sent + newer Trash thread falls back to Sent instead of Trash.
+    let tid_sent_fwd = ThreadId::new_v7();
+    let mid_sent_hdr = MessageId::new_v7();
+    let mid_arch_sent_cached = MessageId::new_v7();
+    let blob_sent_uuid = uuid::Uuid::now_v7().to_string();
+    paths
+        .write_blob_atomic(
+            &account_id,
+            &mid_arch_sent_cached,
+            &blob_sent_uuid,
+            b"SENT-PDF",
+        )
+        .expect("write sent archive attachment blob");
+    {
+        let acct = account_id.as_str().to_owned();
+        let tid = tid_sent_fwd.as_str().to_owned();
+        let mid_sh = mid_sent_hdr.as_str().to_owned();
+        let mid_ac = mid_arch_sent_cached.as_str().to_owned();
+        let att_id = AttachmentId::new_v7().as_str().to_owned();
+        let buuid = blob_sent_uuid.clone();
+        let guard = core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("seed_sent_hdr_vs_archive_cached_and_trash", move |conn| {
+                conn.execute(
+                    "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                        latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+                     VALUES (?1, ?2, 'Sent Fwd', '', '2026-12-01T00:00:00Z', 5000, 0, 0, 2, 5000, 5000)",
+                    rusqlite::params![&tid, &acct],
+                )?;
+                // Sent copy is HeadersOnly
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, to_json, cc_json, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'sent', '[Gmail]/Sent Mail', 4, 1, 'sent-fwd@example.com',
+                        'Me', 'hello@m41domain.example', '[\"partner@example.com\"]', '[]',
+                        'Sent Fwd', 'Sent hdr snippet', '2026-12-01T00:00:00Z', 4000, 64,
+                        0, 0, 0, 'HeadersOnly', 4000, 4000
+                     )",
+                    rusqlite::params![&mid_sh, &acct, &tid],
+                )?;
+                // Archive copy of the same sent email is Cached with body + attachment
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, to_json, cc_json, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'archive', '[Gmail]/All Mail', 5, 1, 'sent-fwd@example.com',
+                        'Me', 'hello@m41domain.example', '[\"partner@example.com\"]', '[]',
+                        'Sent Fwd', 'Cached archive snippet', '2026-12-01T00:00:00Z', 4000, 256,
+                        0, 0, 1, 'Cached', 4000, 4000
+                     )",
+                    rusqlite::params![&mid_ac, &acct, &tid],
+                )?;
+                conn.execute(
+                    "INSERT INTO message_bodies (message_id, raw_html, raw_plain, updated_at_ms) \
+                     VALUES (?1, NULL, 'Full cached sent body for forwarding.', 4000)",
+                    rusqlite::params![&mid_ac],
+                )?;
+                conn.execute(
+                    "INSERT INTO attachments (attachment_id, account_id, message_id, filename, mime_type, \
+                        size_bytes, is_inline, blob_uuid, blob_state) \
+                     VALUES (?1, ?2, ?3, 'sent-doc.pdf', 'application/pdf', 8, 0, ?4, 'Cached')",
+                    rusqlite::params![&att_id, &acct, &mid_ac, &buuid],
+                )?;
+                // Newer Trash message with different rfc_message_id
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, to_json, cc_json, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'trash', 'Trash', 6, 1, 'newer-trash@example.com',
+                        'Spammer', 'spammer@example.com', '[\"hello@m41domain.example\"]', '[]',
+                        'Sent Fwd', 'Trashed', '2026-12-01T00:01:00Z', 5000, 32,
+                        0, 0, 0, 'Cached', 5000, 5000
+                     )",
+                    rusqlite::params![MessageId::new_v7().as_str(), &acct, &tid],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    let fwd_sent = core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(account_id.clone()),
+            DraftPrefill::Forward {
+                thread_id: tid_sent_fwd.clone(),
+                source_message_id: None,
+            },
+        )
+        .await
+        .expect("implicit Forward picks Cached Archive over HeadersOnly Sent");
+    assert!(
+        fwd_sent
+            .body_text
+            .contains("Full cached sent body for forwarding."),
+        "Forward must prefer Cached Archive over HeadersOnly Sent, got: {}",
+        fwd_sent.body_text
+    );
+    assert_eq!(fwd_sent.attachments.len(), 1);
+    assert_eq!(fwd_sent.attachments[0].filename, "sent-doc.pdf");
+
+    let reply_sent_over_trash = core
+        .create_draft(
+            DraftId::new_v7(),
+            Some(account_id),
+            DraftPrefill::Reply {
+                thread_id: tid_sent_fwd,
+                source_message_id: None,
+            },
+        )
+        .await
+        .expect("implicit Reply on Sent + newer Trash falls back to Sent");
+    assert_eq!(
+        reply_sent_over_trash.in_reply_to.as_deref(),
+        Some("sent-fwd@example.com"),
+        "Reply fallback must prefer Sent over newer Trash"
+    );
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

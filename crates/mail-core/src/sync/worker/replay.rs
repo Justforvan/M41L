@@ -1,15 +1,17 @@
 //! Offline triage replay: drains `pending_ops` in strict `op_seq` order over a read-write
 //! `SELECT` before each sync cycle's fetch, with per-op `UIDVALIDITY` and UID-existence checks.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use super::WorkerContext;
 use crate::domain::{MessageId, OutboxId, PendingOpType, StandardFolder};
 use crate::error::CoreError;
 use crate::net::{ImapSyncSession, RemoteFlag};
-use crate::service::RefreshSignal;
+use crate::service::{CoreEvent, RefreshSignal};
 use crate::store::sync::FolderSyncCursor;
 use crate::store::{ConfirmedMove, PendingOpRecord};
+use crate::sync::threading::normalize_message_id;
 
 /// Summary of one replay drain.
 #[derive(Debug, Default)]
@@ -36,6 +38,10 @@ struct Drain {
     pruned: Vec<MessageId>,
     /// Remote folder currently `SELECT`ed read-write and its server `UIDVALIDITY`.
     selected: Option<(String, u32)>,
+    /// Set by `confirm` when an earlier deferred op (`op_seq < current`) got concrete coords.
+    rebound_earlier_ops: bool,
+    /// `AppendToSent` ops already attempted during this drain (skipped if `drain_queue` rewinds).
+    attempted_append_seqs: HashSet<i64>,
 }
 
 /// Drains `ctx.account_id`'s queue. Transport/timeout errors abort with `Err` and leave the
@@ -50,6 +56,8 @@ pub(super) async fn replay_pending_ops(
         outcome: ReplayOutcome::default(),
         pruned: Vec::new(),
         selected: None,
+        rebound_earlier_ops: false,
+        attempted_append_seqs: HashSet::new(),
     };
     let res = drain_queue(ctx, session, cursors, &mut drain).await;
 
@@ -85,6 +93,7 @@ async fn drain_queue(
             return Ok(());
         };
         after_op_seq = op.op_seq;
+        drain.rebound_earlier_ops = false;
         if let Err(err) = replay_one(ctx, session, cursors, &op, drain).await {
             tracing::warn!(
                 target: "mail_core::replay",
@@ -95,6 +104,9 @@ async fn drain_queue(
                 "replay_aborted"
             );
             return Err(err);
+        }
+        if drain.rebound_earlier_ops {
+            after_op_seq = 0;
         }
     }
 }
@@ -171,20 +183,28 @@ async fn confirm(
     dest: ConfirmedMove,
     drain: &mut Drain,
 ) -> Result<(), CoreError> {
-    let resolved = dest.dest_uid.is_some();
-    let pruned = with_store!(ctx, "replay_confirm_move", |store| store.confirm_move(
+    let outcome = with_store!(ctx, "replay_confirm_move", |store| store.confirm_move(
         &ctx.account_id,
         op.op_seq,
         dest
     ))?;
-    if let Some(id) = pruned {
+    if let Some(id) = outcome.pruned {
         drain.pruned.push(id);
     }
+    if let Some(merge) = outcome.merged_thread {
+        let _ = ctx.control_tx.send(CoreEvent::ThreadMerged {
+            account_id: merge.account_id,
+            surviving_thread_id: merge.surviving_thread_id,
+            merged_thread_ids: merge.merged_thread_ids,
+        });
+        let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
+    }
+    drain.rebound_earlier_ops |= outcome.rebound_earlier_ops;
     drain.outcome.local_changed = true;
     log_op(
         ctx,
         op,
-        if resolved {
+        if outcome.resolved {
             "move_confirmed"
         } else {
             "move_dest_unresolved"
@@ -201,6 +221,9 @@ async fn replay_one(
     drain: &mut Drain,
 ) -> Result<(), CoreError> {
     if op.op_type == PendingOpType::AppendToSent {
+        if !drain.attempted_append_seqs.insert(op.op_seq) {
+            return Ok(());
+        }
         return replay_append_to_sent(ctx, session, cursors, op, drain).await;
     }
 
@@ -307,11 +330,23 @@ async fn replay_one(
             if !exists {
                 // Crash-safe idempotency: a previous run may have moved it before closing the op.
                 return match resolve_dest_uid(ctx, session, dest, op, drain).await? {
-                    Some((dest_uidvalidity, Some(dest_uid))) => {
+                    Some((dest_uidvalidity, ResolvedDestUid::Unbound(dest_uid))) => {
                         let confirmed = ConfirmedMove {
                             dest_remote_folder: dest.to_owned(),
                             dest_uidvalidity,
                             dest_uid: Some(dest_uid),
+                            existing_dest_uid: None,
+                            prune_if_unmatched: true,
+                        };
+                        confirm(ctx, op, confirmed, drain).await
+                    }
+                    Some((dest_uidvalidity, ResolvedDestUid::AlreadyBound(existing_dest_uid))) => {
+                        let confirmed = ConfirmedMove {
+                            dest_remote_folder: dest.to_owned(),
+                            dest_uidvalidity,
+                            dest_uid: None,
+                            existing_dest_uid: Some(existing_dest_uid),
+                            prune_if_unmatched: true,
                         };
                         confirm(ctx, op, confirmed, drain).await
                     }
@@ -350,13 +385,20 @@ async fn replay_one(
                 .find(|c| c.standard_folder == dest_folder)
                 .and_then(|c| c.uidvalidity)
                 .unwrap_or(0);
-            let (dest_uidvalidity, dest_uid) = resolve_dest_uid(ctx, session, dest, op, drain)
+            let (dest_uidvalidity, resolved) = resolve_dest_uid(ctx, session, dest, op, drain)
                 .await?
-                .unwrap_or((fallback_uidvalidity, None));
+                .unwrap_or((fallback_uidvalidity, ResolvedDestUid::Unresolved));
+            let (dest_uid, existing_dest_uid) = match resolved {
+                ResolvedDestUid::Unbound(uid) => (Some(uid), None),
+                ResolvedDestUid::AlreadyBound(uid) => (None, Some(uid)),
+                ResolvedDestUid::Unresolved => (None, None),
+            };
             let confirmed = ConfirmedMove {
                 dest_remote_folder: dest.to_owned(),
                 dest_uidvalidity,
                 dest_uid,
+                existing_dest_uid,
+                prune_if_unmatched: false,
             };
             confirm(ctx, op, confirmed, drain).await
         }
@@ -608,15 +650,22 @@ async fn finish_append(
     Ok(())
 }
 
-/// `EXAMINE dest` + `UID SEARCH HEADER Message-ID`, returning `(dest_uidvalidity, highest UID not
-/// already bound locally in that folder/epoch)`. `None` when `dest` is not selectable.
+enum ResolvedDestUid {
+    Unbound(u32),
+    AlreadyBound(u32),
+    Unresolved,
+}
+
+/// `EXAMINE dest` + `UID SEARCH HEADER Message-ID`, returning `(dest_uidvalidity, resolved)` where
+/// an unbound UID takes precedence over an already-bound same-`rfc_message_id` UID. `None` when
+/// `dest` is not selectable.
 async fn resolve_dest_uid(
     ctx: &WorkerContext,
     session: &mut dyn ImapSyncSession,
     dest: &str,
     op: &PendingOpRecord,
     drain: &mut Drain,
-) -> Result<Option<(u32, Option<u32>)>, CoreError> {
+) -> Result<Option<(u32, ResolvedDestUid)>, CoreError> {
     // EXAMINE replaces the read-write selection; the next op must re-SELECT.
     drain.selected = None;
     let selected = match session.select_mailbox(dest).await {
@@ -624,12 +673,17 @@ async fn resolve_dest_uid(
         Err(err) if is_unselectable(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let Some(rfc_message_id) = op.rfc_message_id.as_deref() else {
-        return Ok(Some((selected.uidvalidity, None)));
+    let Some(rfc_message_id) = op
+        .rfc_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(Some((selected.uidvalidity, ResolvedDestUid::Unresolved)));
     };
     let candidates = session.uid_search_message_id(rfc_message_id).await?;
     if candidates.is_empty() {
-        return Ok(Some((selected.uidvalidity, None)));
+        return Ok(Some((selected.uidvalidity, ResolvedDestUid::Unresolved)));
     }
     let bound = with_store!(ctx, "replay_lookup_bound_uids", |store| store
         .lookup_existing_messages_by_uid(
@@ -638,10 +692,49 @@ async fn resolve_dest_uid(
             selected.uidvalidity,
             &candidates
         ))?;
-    let pick = candidates
+    let unbound_uids: Vec<u32> = candidates
         .iter()
-        .rev()
         .copied()
-        .find(|uid| !bound.contains_key(uid));
-    Ok(Some((selected.uidvalidity, pick)))
+        .filter(|uid| !bound.contains_key(uid))
+        .collect();
+    if !unbound_uids.is_empty() {
+        let headers = session.uid_fetch_headers(&unbound_uids).await?;
+        let parser = mail_parser::MessageParser::default();
+        if let Some(unbound_uid) = headers
+            .iter()
+            .filter(|hdr| {
+                parser
+                    .parse(&hdr.header_bytes)
+                    .and_then(|msg| msg.message_id().and_then(normalize_message_id))
+                    .is_some_and(|id| id.eq_ignore_ascii_case(rfc_message_id))
+            })
+            .map(|hdr| hdr.uid)
+            .max()
+        {
+            return Ok(Some((
+                selected.uidvalidity,
+                ResolvedDestUid::Unbound(unbound_uid),
+            )));
+        }
+    }
+    if let Some(bound_uid) = candidates
+        .iter()
+        .copied()
+        .filter(|uid| {
+            bound
+                .get(uid)
+                .and_then(|(_, _, stored_rfc)| stored_rfc.as_deref())
+                .map(str::trim)
+                .is_some_and(|stored| {
+                    !stored.is_empty() && stored.eq_ignore_ascii_case(rfc_message_id)
+                })
+        })
+        .max()
+    {
+        return Ok(Some((
+            selected.uidvalidity,
+            ResolvedDestUid::AlreadyBound(bound_uid),
+        )));
+    }
+    Ok(Some((selected.uidvalidity, ResolvedDestUid::Unresolved)))
 }

@@ -2712,3 +2712,167 @@ async fn smtp_auth_user_envelope_mode_uses_the_login_not_the_identity() {
 
     ctx.finish().await;
 }
+
+#[tokio::test]
+async fn send_draft_lowercases_message_id_domain_and_outbox_reconciliation_is_case_insensitive() {
+    let smtp = Arc::new(RecordingSmtp::ok());
+    let ctx = boot(
+        "lowercase-msgid-domain",
+        ProviderKind::Gmail,
+        Arc::clone(&smtp),
+    )
+    .await;
+    {
+        let acct = ctx.account_id.as_str().to_owned();
+        let guard = ctx.core.store.lock().await;
+        guard
+            .as_ref()
+            .expect("store")
+            .write_immediate("uppercase_identity_domain", move |conn| {
+                conn.execute(
+                    "UPDATE sender_identities SET email_address = 'Me@Gmail.COM' \
+                     WHERE account_id = ?1 AND is_default = 1",
+                    rusqlite::params![acct],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("update identity");
+    }
+
+    let draft_id = ctx.seed_draft(&["to@example.test"], &[], &[]).await;
+    let item = ctx
+        .core
+        .send_draft(ctx.send_request(draft_id))
+        .await
+        .expect("send draft");
+    ctx.wait_terminal(&item.outbox_id).await;
+
+    assert!(
+        item.rfc_message_id.ends_with("@gmail.com"),
+        "outbound rfc_message_id domain must be lowercased, got: {}",
+        item.rfc_message_id
+    );
+
+    // VG-2: verify case-insensitive reconciliation across recover_outbox_states,
+    // recover_stranded_sending_outbox, reconcile_outbox_if_sent, and complete_outbox_send.
+    let guard = ctx.core.store.lock().await;
+    let store = guard.as_ref().expect("store");
+    let acct_id = ctx.account_id.clone();
+
+    // Seed a synced Sent row with lowercase domain `mixed-case@gmail.com`.
+    {
+        let acct = acct_id.as_str().to_owned();
+        let tid = ThreadId::new_v7().as_str().to_owned();
+        let mid = MessageId::new_v7().as_str().to_owned();
+        store
+            .write_immediate("seed_lowercase_sent", move |conn| {
+                conn.execute(
+                    "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                        latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+                     VALUES (?1, ?2, 'S', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+                    rusqlite::params![&tid, &acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages (
+                        message_id, account_id, thread_id, standard_folder,
+                        remote_folder_name, uidvalidity, uid, rfc_message_id,
+                        from_name, from_address, subject, snippet,
+                        received_at, received_at_ms, size_bytes, is_unread, is_starred,
+                        has_attachments, body_state, created_at_ms, updated_at_ms
+                     ) VALUES (
+                        ?1, ?2, ?3, 'sent', '[Gmail]/Sent Mail', 1, 42, 'mixed-case@gmail.com',
+                        'Me', 'me@gmail.com', 'S', '', '2026-12-01T00:00:00Z', 1000, 32,
+                        0, 0, 0, 'Cached', 1000, 1000
+                     )",
+                    rusqlite::params![&mid, &acct, &tid],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    let seed_outbox = |oid: OutboxId, state: &'static str, rfc: &'static str| {
+        let acct = acct_id.as_str().to_owned();
+        let oid_s = oid.as_str().to_owned();
+        async move {
+            store
+                .write_immediate("seed_mixed_outbox", move |conn| {
+                    conn.execute(
+                        "INSERT INTO outbox_items (
+                            outbox_id, account_id, from_display_name, from_email, rfc_message_id,
+                            state, eml_blob_path, created_at, created_at_ms, updated_at, updated_at_ms
+                         ) VALUES (?1, ?2, 'Me', 'Me@Gmail.COM', ?3, ?4, 'sent.eml', \
+                            '2026-12-01T00:00:00Z', 1000, '2026-12-01T00:00:00Z', 1000)",
+                        rusqlite::params![oid_s, acct, rfc, state],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    };
+
+    // 1. reconcile_outbox_if_sent matches mixed-case rfc_message_id.
+    let ob1 = OutboxId::new_v7();
+    seed_outbox(ob1.clone(), "uncertain", "MIXED-CASE@Gmail.COM").await;
+    assert!(
+        store
+            .reconcile_outbox_if_sent(&acct_id, &ob1)
+            .await
+            .unwrap()
+    );
+    assert!(store.load_outbox_item(&ob1).await.unwrap().is_none());
+
+    // 2. recover_outbox_states deletes uncertain mixed-case row proven delivered in Sent.
+    let ob2 = OutboxId::new_v7();
+    seed_outbox(ob2.clone(), "sending", "Mixed-Case@Gmail.COM").await;
+    store.recover_outbox_states().await.unwrap();
+    assert!(store.load_outbox_item(&ob2).await.unwrap().is_none());
+
+    // 3. recover_stranded_sending_outbox deletes and returns mixed-case outbox id.
+    let ob3 = OutboxId::new_v7();
+    seed_outbox(ob3.clone(), "sending", "MIXED-CASE@GMAIL.COM").await;
+    let reconciled = store
+        .recover_stranded_sending_outbox(&acct_id)
+        .await
+        .unwrap();
+    assert_eq!(reconciled, vec![ob3.clone()]);
+
+    // 4. complete_outbox_send returns Ok(false) (no duplicate local Sent row) on mixed-case match.
+    let ob4 = OutboxId::new_v7();
+    seed_outbox(ob4.clone(), "sending", "Mixed-Case@Gmail.COM").await;
+    let inserted = store
+        .complete_outbox_send(crate::store::CompleteOutboxSend {
+            account_id: acct_id.clone(),
+            outbox_id: ob4.clone(),
+            thread_id: None,
+            message_id: MessageId::new_v7(),
+            rfc_message_id: String::from("Mixed-Case@Gmail.COM"),
+            from_name: String::from("Me"),
+            from_address: String::from("Me@Gmail.COM"),
+            to_addrs: vec![String::from("to@example.test")],
+            cc_addrs: Vec::new(),
+            subject: String::from("S"),
+            body_plain: String::from("Body"),
+            snippet: String::from("Body"),
+            in_reply_to: None,
+            references: Vec::new(),
+            size_bytes: 32,
+            received_at: String::from("2026-12-01T00:00:00Z"),
+            received_at_ms: 1000,
+            attachments: Vec::new(),
+            append_to_sent: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !inserted,
+        "already-synced mixed-case Sent copy suppresses duplicate"
+    );
+    assert!(store.load_outbox_item(&ob4).await.unwrap().is_none());
+    drop(guard);
+
+    ctx.finish().await;
+}

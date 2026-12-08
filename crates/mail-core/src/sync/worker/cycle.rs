@@ -128,6 +128,8 @@ pub(super) async fn execute_sync_cycle(
     let mut any_changes = replay.local_changed;
     let mut inbox_synced = false;
     let mut rebound_pending_ops = false;
+    let mut any_folder_skipped = false;
+    let mut prune_targets: Vec<(String, u32, HashSet<u32>)> = Vec::new();
 
     // Read mute flags once per cycle so a preference change takes effect without a restart.
     let notification_gate = {
@@ -180,6 +182,7 @@ pub(super) async fn execute_sync_cycle(
                     error = %err,
                     "sync_select_folder_failed"
                 );
+                any_folder_skipped = true;
                 continue;
             }
         };
@@ -230,7 +233,8 @@ pub(super) async fn execute_sync_cycle(
             };
 
         let new_uids: Vec<u32> = all_uids
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&uid| uid > last_uid_cutoff)
             .collect();
 
@@ -395,6 +399,49 @@ pub(super) async fn execute_sync_cycle(
         if cursor.standard_folder == crate::domain::StandardFolder::Inbox {
             inbox_synced = true;
         }
+        if all_uids.is_empty() && selected.exists > 0 {
+            any_folder_skipped = true;
+        } else if !uidvalidity_changed {
+            prune_targets.push((
+                cursor.remote_folder_name.clone(),
+                selected.uidvalidity,
+                all_uids.into_iter().collect(),
+            ));
+        }
+    }
+
+    // 4e. Post-loop vanished-UID pruning: runs only after every mapped folder fetched without
+    //     skipping so remote moves (e.g. INBOX -> Archive) preserve `thread_id` and `local_drafts`.
+    if !any_folder_skipped {
+        for (remote_folder_name, uidvalidity, live_uids) in prune_targets {
+            if ctx.cancelled.load(Ordering::SeqCst) {
+                let _ = session.logout().await;
+                return Err(CoreError::Runtime {
+                    op: "sync_cycle",
+                    reason: "cancelled",
+                });
+            }
+            let pruned = {
+                let guard = ctx.store.lock().await;
+                match guard.as_ref() {
+                    Some(store) => {
+                        store
+                            .prune_vanished_folder_messages(
+                                &ctx.account_id,
+                                &remote_folder_name,
+                                uidvalidity,
+                                &live_uids,
+                            )
+                            .await?
+                    }
+                    None => Vec::new(),
+                }
+            };
+            if !pruned.is_empty() {
+                purge_blob_dirs(ctx, pruned).await;
+                any_changes = true;
+            }
+        }
     }
 
     // 5. Mark initial_sync_completed only when Inbox succeeded, and emit lossless InitialSyncCompleted once.
@@ -502,8 +549,9 @@ async fn ingest_batch_with_blobs(
                                 .iter()
                                 .filter_map(|msg| {
                                     let rfc_id = msg.rfc_message_id.as_deref()?;
+                                    let norm_key = rfc_id.trim().to_ascii_lowercase();
                                     if !gate.eligible(Some(rfc_id), seen.contains(rfc_id))
-                                        || !batch_seen.insert(rfc_id.to_owned())
+                                        || !batch_seen.insert(norm_key)
                                     {
                                         return None;
                                     }
@@ -547,8 +595,8 @@ async fn ingest_batch_with_blobs(
         .iter()
         .flat_map(|msg| {
             let target_msg_id = match existing_by_uid.get(&msg.uid) {
-                Some((_, BodyState::Cached)) => return Vec::new(),
-                Some((existing_id, BodyState::HeadersOnly)) => existing_id.clone(),
+                Some((_, BodyState::Cached, _)) => return Vec::new(),
+                Some((existing_id, BodyState::HeadersOnly, _)) => existing_id.clone(),
                 None => match msg
                     .rfc_message_id
                     .as_deref()

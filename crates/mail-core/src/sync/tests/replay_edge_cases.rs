@@ -774,3 +774,425 @@ async fn replay_resolve_dest_uid_skips_already_bound_duplicate_message_id() {
     );
     h.finish().await;
 }
+
+#[tokio::test]
+async fn gmail_archive_replay_normal_lost_response_and_earlier_rebound_ops_collapse_cleanly() {
+    let mut state = MockImapState {
+        supports_move: true,
+        dedup_move_into_dest: true,
+        ..Default::default()
+    };
+    state.folders.insert(
+        String::from("INBOX"),
+        mock_folder(
+            INBOX_UV,
+            None,
+            vec![
+                mock_inline_msg(10, "Normal@Gmail.COM", "GmailNormal"),
+                mock_msg(11, Some("lost@example.com"), "GmailLost", true),
+            ],
+        ),
+    );
+    state.folders.insert(
+        String::from("[Gmail]/All Mail"),
+        mock_folder(
+            200,
+            Some(SpecialUse::Archive),
+            vec![
+                mock_inline_msg(50, "normal@gmail.com", "GmailNormal"),
+                mock_msg(51, Some("lost@example.com"), "GmailLost", true),
+            ],
+        ),
+    );
+    let mut h = Harness::boot(
+        "replay-gmail-collapse",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
+
+    let conn = h.db();
+    let inbox_normal_id: String = conn
+        .query_row(
+            "SELECT message_id FROM messages WHERE remote_folder_name = 'INBOX' AND uid = 10",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let allmail_normal_id: String = conn
+        .query_row(
+            "SELECT message_id FROM messages WHERE remote_folder_name = '[Gmail]/All Mail' AND uid = 50",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Seed an earlier deferred op (`op_seq < archive_op`, `source_uid = NULL`) on the INBOX row
+    // so `drain_queue` skips it first, collapses via Archive, and restarts to replay it in the same cycle.
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, expected_uidvalidity, \
+            source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, 'INBOX', NULL, NULL, 'Normal@Gmail.COM', 'set_read', 'true', 1)",
+        rusqlite::params![h.acct_id.as_str(), inbox_normal_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Queue Archive + chained SetStarred on Message 1, and Archive on Message 2.
+    h.triage(
+        "Normal@Gmail.COM",
+        StandardFolder::Inbox,
+        ThreadTriageAction::ArchiveThreadInboxOnly,
+    )
+    .await;
+    h.triage(
+        "normal@gmail.com",
+        StandardFolder::Archive,
+        ThreadTriageAction::SetStarred(true),
+    )
+    .await;
+    h.triage(
+        "lost@example.com",
+        StandardFolder::Inbox,
+        ThreadTriageAction::ArchiveThreadInboxOnly,
+    )
+    .await;
+
+    // Simulate lost MOVE response (!exists): remove UID 11 from INBOX remotely before replay runs.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.folders
+            .get_mut("INBOX")
+            .unwrap()
+            .messages
+            .retain(|m| m.uid != 11);
+    }
+
+    let (status, _) = h.sync_once().await;
+    assert_eq!(
+        status.pending_ops_count, 0,
+        "all ops including earlier rebound op must drain in one cycle"
+    );
+
+    let conn = h.db();
+    let normal_rows: Vec<(String, Option<String>, Option<u32>, String)> = conn
+        .prepare(
+            "SELECT message_id, remote_folder_name, uid, standard_folder FROM messages \
+             WHERE LOWER(rfc_message_id) = 'normal@gmail.com'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        normal_rows,
+        vec![(
+            allmail_normal_id.clone(),
+            Some(String::from("[Gmail]/All Mail")),
+            Some(50),
+            String::from("archive")
+        )],
+        "normal Gmail Archive collapses into existing All Mail UID 50 with no detached zombie"
+    );
+
+    let lost_rows: Vec<(Option<String>, Option<u32>)> = conn
+        .prepare(
+            "SELECT remote_folder_name, uid FROM messages WHERE rfc_message_id = 'lost@example.com'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        lost_rows,
+        vec![(Some(String::from("[Gmail]/All Mail")), Some(51))],
+        "!exists lost-response Gmail Archive collapses into existing All Mail UID 51"
+    );
+
+    let acct_blobs_dir = h.paths.blobs_dir().join(h.acct_id.as_str());
+    assert!(
+        !acct_blobs_dir.join(&inbox_normal_id).exists(),
+        "collapsed loser blob directory must be purged"
+    );
+    assert!(
+        acct_blobs_dir.join(&allmail_normal_id).is_dir(),
+        "keeper blob directory must remain intact"
+    );
+
+    // Verify both the earlier rebound SetRead and chained SetStarred applied remotely to All Mail UID 50.
+    {
+        let g = h.imap.state.lock().unwrap();
+        let remote_msg = g.folders["[Gmail]/All Mail"]
+            .messages
+            .iter()
+            .find(|m| m.uid == 50)
+            .expect("All Mail UID 50");
+        assert!(
+            !remote_msg.is_unread,
+            "earlier rebound SetRead replayed in same cycle"
+        );
+        assert!(
+            remote_msg.is_starred,
+            "chained SetStarred replayed on All Mail UID 50"
+        );
+    }
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resolve_dest_uid_skips_higher_bound_substring_collision_and_picks_matching_uid() {
+    let mut state = MockImapState {
+        supports_move: true,
+        dedup_move_into_dest: true,
+        substring_header_search: true,
+        ..Default::default()
+    };
+    state.folders.insert(
+        String::from("INBOX"),
+        mock_folder(
+            INBOX_UV,
+            None,
+            vec![mock_msg(10, Some("foo@example.com"), "Exact", false)],
+        ),
+    );
+    state.folders.insert(
+        String::from("[Gmail]/All Mail"),
+        mock_folder(
+            200,
+            Some(SpecialUse::Archive),
+            vec![
+                mock_msg(50, Some("FOO@example.com"), "Exact", false),
+                mock_msg(
+                    99,
+                    Some("other-foo@example.com"),
+                    "SubstringCollision",
+                    false,
+                ),
+            ],
+        ),
+    );
+    let mut h = Harness::boot(
+        "replay-substring-collision",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
+
+    h.triage(
+        "foo@example.com",
+        StandardFolder::Inbox,
+        ThreadTriageAction::ArchiveThreadInboxOnly,
+    )
+    .await;
+    let (status, _) = h.sync_once().await;
+    assert_eq!(status.pending_ops_count, 0);
+
+    let conn = h.db();
+    let exact_rows: Vec<(Option<String>, Option<u32>)> = conn
+        .prepare(
+            "SELECT remote_folder_name, uid FROM messages \
+             WHERE LOWER(rfc_message_id) = 'foo@example.com'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        exact_rows,
+        vec![(Some(String::from("[Gmail]/All Mail")), Some(50))],
+        "must skip mismatched bound UID 99 and collapse into matching UID 50"
+    );
+    let unrelated_rows = rows_for(&conn, "other-foo@example.com");
+    assert_eq!(unrelated_rows.len(), 1);
+    assert_eq!(unrelated_rows[0].3, Some(99), "unrelated UID 99 untouched");
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resolve_dest_uid_rejects_unsynced_unbound_substring_collision_and_emits_thread_merged_without_retrying_append()
+ {
+    let mut state = MockImapState {
+        supports_move: true,
+        dedup_move_into_dest: true,
+        substring_header_search: true,
+        reject_next_appends: 1,
+        ..Default::default()
+    };
+    state.folders.insert(
+        String::from("INBOX"),
+        mock_folder(
+            INBOX_UV,
+            None,
+            vec![mock_msg(10, Some("sub@example.com"), "Exact", true)],
+        ),
+    );
+    state.folders.insert(
+        String::from("[Gmail]/All Mail"),
+        mock_folder(
+            200,
+            Some(SpecialUse::Archive),
+            vec![mock_msg(50, Some("SUB@example.com"), "Exact", true)],
+        ),
+    );
+    state.folders.insert(
+        String::from("[Gmail]/Sent Mail"),
+        mock_folder(300, Some(SpecialUse::Sent), Vec::new()),
+    );
+    let mut h = Harness::boot(
+        "replay-unbound-collision-merge-append",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
+
+    let mut ctrl_rx = h.core.take_control_receiver().await.expect("control rx");
+
+    // 1. Add an UNSYNCED (unbound locally) substring-collision UID 99 in `[Gmail]/All Mail` right before replay.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.folders
+            .get_mut("[Gmail]/All Mail")
+            .unwrap()
+            .messages
+            .push(mock_msg(
+                99,
+                Some("unrelated-sub@example.com"),
+                "UnsyncedCollision",
+                false,
+            ));
+    }
+
+    // 2. Move `m1` (INBOX UID 10) into its own distinct thread `t_loser` so collapsing into
+    //    `m2` (All Mail UID 50, `t_keeper`) triggers `CoreEvent::ThreadMerged`.
+    let t_loser = ThreadId::new_v7();
+    let outbox_id = crate::domain::OutboxId::new_v7();
+    let eml_path = h.paths.outbox_eml_path(&h.acct_id, &outbox_id);
+    std::fs::create_dir_all(eml_path.parent().unwrap()).expect("outbox dir");
+    std::fs::write(
+        &eml_path,
+        b"From: a@example.com\r\nTo: b@example.com\r\nSubject: Append\r\nMessage-ID: <app-1@example.com>\r\n\r\nBody\r\n",
+    )
+    .expect("write eml");
+
+    let t_keeper: String = {
+        let conn = h.db();
+        let keeper_tid: String = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE remote_folder_name = '[Gmail]/All Mail' AND uid = 50",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let inbox_id: String = conn
+            .query_row(
+                "SELECT message_id FROM messages WHERE remote_folder_name = 'INBOX' AND uid = 10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'Exact', 'Body', '2026-12-01T00:00:00Z', 1000, 1, 0, 1, 1000, 1000)",
+            rusqlite::params![t_loser.as_str(), h.acct_id.as_str()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messages SET thread_id = ?1 WHERE message_id = ?2",
+            rusqlite::params![t_loser.as_str(), inbox_id],
+        )
+        .unwrap();
+        // Queue op 1: deferred `append_to_sent` (rejected on first attempt); must NOT be retried when rewind happens.
+        conn.execute(
+            "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, expected_uidvalidity, \
+                source_uid, rfc_message_id, outbox_id, op_type, payload, created_at_ms) \
+             VALUES (?1, NULL, NULL, NULL, NULL, 'app-1@example.com', ?2, 'append_to_sent', '', 1)",
+            rusqlite::params![h.acct_id.as_str(), outbox_id.as_str()],
+        )
+        .unwrap();
+        // Queue op 2: earlier deferred `set_read` (`source_uid = NULL`) on `inbox_mid` so collapse triggers rewind.
+        conn.execute(
+            "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, expected_uidvalidity, \
+                source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+             VALUES (?1, ?2, 'INBOX', NULL, NULL, 'sub@example.com', 'set_read', 'true', 2)",
+            rusqlite::params![h.acct_id.as_str(), inbox_id],
+        )
+        .unwrap();
+        keeper_tid
+    };
+
+    // Queue op 3: Archive `t_loser` (`inbox_mid`).
+    h.core
+        .triage_thread(
+            &h.acct_id,
+            &t_loser,
+            StandardFolder::Inbox,
+            ThreadTriageAction::ArchiveThreadInboxOnly,
+        )
+        .await
+        .expect("archive loser thread");
+    h.clear_ops_log();
+
+    let (status, _) = h.sync_once().await;
+    assert_eq!(
+        status.pending_ops_count, 1,
+        "only the rejected append_to_sent stays queued; archive and rewound set_read completed"
+    );
+
+    let append_attempts = h
+        .ops_log()
+        .iter()
+        .filter(|entry| entry.as_str() == "APPEND [Gmail]/Sent Mail")
+        .count();
+    assert_eq!(
+        append_attempts, 1,
+        "drain_queue rewind must not retry an already-attempted deferred append_to_sent op"
+    );
+
+    // Unsynced unbound collision UID 99 was rejected by header verification; collapsed cleanly into UID 50.
+    let conn = h.db();
+    let sub_rows: Vec<(Option<String>, Option<u32>)> = conn
+        .prepare(
+            "SELECT remote_folder_name, uid FROM messages \
+             WHERE LOWER(rfc_message_id) = 'sub@example.com'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        sub_rows,
+        vec![(Some(String::from("[Gmail]/All Mail")), Some(50))],
+        "unbound substring collision UID 99 must be rejected in favor of matching bound UID 50"
+    );
+
+    // Verify `CoreEvent::ThreadMerged` was emitted for the cross-thread collapse.
+    let mut saw_merged = false;
+    while let Ok(evt) = ctrl_rx.try_recv() {
+        if let CoreEvent::ThreadMerged {
+            account_id,
+            surviving_thread_id,
+            merged_thread_ids,
+        } = evt
+            && account_id == h.acct_id
+            && surviving_thread_id.as_str() == t_keeper
+            && merged_thread_ids == vec![t_loser.clone()]
+        {
+            saw_merged = true;
+        }
+    }
+    assert!(
+        saw_merged,
+        "cross-thread collapse in confirm() must emit CoreEvent::ThreadMerged"
+    );
+
+    h.finish().await;
+}

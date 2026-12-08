@@ -1,5 +1,7 @@
 //! Read-only thread detail loading (`ReadPool`) and atomic on-demand body persistence.
 
+use std::collections::HashMap;
+
 use jiff::Timestamp;
 use mail_render::plain::strip_html_to_plain;
 use rusqlite::{Connection as SyncConnection, OptionalExtension, params};
@@ -135,7 +137,9 @@ pub(crate) fn load_thread_detail_sync(
                  m.has_attachments, \
                  m.body_state, \
                  mb.raw_plain, \
-                 mb.raw_html \
+                 mb.raw_html, \
+                 m.rfc_message_id, \
+                 m.uid \
              FROM messages m \
              LEFT JOIN message_bodies mb ON mb.message_id = m.message_id \
              WHERE m.thread_id = ?1 AND {vis_m} \
@@ -143,9 +147,10 @@ pub(crate) fn load_thread_detail_sync(
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let mut messages = stmt
-            .query_map(params![thread_id.as_str()], decode_thread_message_detail)?
+        let candidates = stmt
+            .query_map(params![thread_id.as_str()], decode_thread_message_candidate)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut messages = dedup_thread_messages(candidates, folder);
 
         if !messages.is_empty() {
             let mut att_stmt = conn.prepare(
@@ -188,7 +193,15 @@ pub(crate) fn load_thread_detail_sync(
     })
 }
 
-fn decode_thread_message_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMessageDetail> {
+struct ThreadMessageCandidate {
+    detail: ThreadMessageDetail,
+    rfc_message_id: Option<String>,
+    uid: Option<u32>,
+}
+
+fn decode_thread_message_candidate(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ThreadMessageCandidate> {
     let mid_raw: String = row.get(0)?;
     let aid_raw: String = row.get(1)?;
     let folder_raw: String = row.get(2)?;
@@ -197,6 +210,8 @@ fn decode_thread_message_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Thr
     let body_state_raw: String = row.get(14)?;
     let raw_plain: Option<String> = row.get(15)?;
     let raw_html: Option<String> = row.get(16)?;
+    let rfc_message_id: Option<String> = row.get(17)?;
+    let uid_raw: Option<i64> = row.get(18)?;
 
     let body_state = MessageBodyState::from_db_str(&body_state_raw)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -206,28 +221,135 @@ fn decode_thread_message_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Thr
         String::new()
     };
 
-    Ok(ThreadMessageDetail {
-        message_id: MessageId::parse(&mid_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
-        account_id: AccountId::parse(&aid_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
-        standard_folder: StandardFolder::from_db_str(&folder_raw)
-            .map_err(|_| rusqlite::Error::InvalidQuery)?,
-        from_name: row.get(3)?,
-        from_address: row.get(4)?,
-        to_addresses: decode_json_string_list(&to_json),
-        cc_addresses: decode_json_string_list(&cc_json),
-        subject: row.get(7)?,
-        snippet: row.get(8)?,
-        received_at: row.get(9)?,
-        received_at_ms: row.get(10)?,
-        is_unread: row.get::<_, i64>(11)? != 0,
-        is_starred: row.get::<_, i64>(12)? != 0,
-        has_attachments: row.get::<_, i64>(13)? != 0,
-        body_state,
-        body_plain,
-        raw_plain,
-        raw_html,
-        attachments: Vec::new(),
+    Ok(ThreadMessageCandidate {
+        detail: ThreadMessageDetail {
+            message_id: MessageId::parse(&mid_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+            account_id: AccountId::parse(&aid_raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+            standard_folder: StandardFolder::from_db_str(&folder_raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            from_name: row.get(3)?,
+            from_address: row.get(4)?,
+            to_addresses: decode_json_string_list(&to_json),
+            cc_addresses: decode_json_string_list(&cc_json),
+            subject: row.get(7)?,
+            snippet: row.get(8)?,
+            received_at: row.get(9)?,
+            received_at_ms: row.get(10)?,
+            is_unread: row.get::<_, i64>(11)? != 0,
+            is_starred: row.get::<_, i64>(12)? != 0,
+            has_attachments: row.get::<_, i64>(13)? != 0,
+            body_state,
+            body_plain,
+            raw_plain,
+            raw_html,
+            attachments: Vec::new(),
+        },
+        rfc_message_id,
+        uid: uid_raw.and_then(|v| u32::try_from(v).ok()),
     })
+}
+
+fn dedup_thread_messages(
+    candidates: Vec<ThreadMessageCandidate>,
+    active_folder: StandardFolder,
+) -> Vec<ThreadMessageDetail> {
+    let mut grouped: Vec<Vec<ThreadMessageCandidate>> = Vec::new();
+    let mut key_to_group: HashMap<String, usize> = HashMap::new();
+    let mut winners: Vec<ThreadMessageDetail> = Vec::with_capacity(candidates.len());
+
+    for candidate in candidates {
+        let key = candidate
+            .rfc_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_ascii_lowercase);
+        if let Some(key) = key {
+            if let Some(&idx) = key_to_group.get(&key) {
+                grouped[idx].push(candidate);
+            } else {
+                let idx = grouped.len();
+                key_to_group.insert(key, idx);
+                grouped.push(vec![candidate]);
+            }
+        } else {
+            winners.push(candidate.detail);
+        }
+    }
+
+    for mut group in grouped {
+        let has_sent = group
+            .iter()
+            .any(|c| c.detail.standard_folder == StandardFolder::Sent);
+        let merged_unread = group.iter().any(|c| c.detail.is_unread);
+        let merged_starred = group.iter().any(|c| c.detail.is_starred);
+        let best_idx = group
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                candidate_rank(a, active_folder, has_sent).cmp(&candidate_rank(
+                    b,
+                    active_folder,
+                    has_sent,
+                ))
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        let mut winner = group.swap_remove(best_idx).detail;
+        winner.is_unread = merged_unread;
+        winner.is_starred = merged_starred;
+        winners.push(winner);
+    }
+
+    winners.sort_by(|a, b| {
+        a.received_at_ms
+            .cmp(&b.received_at_ms)
+            .then_with(|| a.message_id.as_str().cmp(b.message_id.as_str()))
+    });
+    winners
+}
+
+fn candidate_rank(
+    candidate: &ThreadMessageCandidate,
+    active_folder: StandardFolder,
+    has_sent: bool,
+) -> (u8, bool, u8, bool, &str) {
+    let primary_tier = if has_sent {
+        match (active_folder, candidate.detail.standard_folder) {
+            (StandardFolder::Inbox, StandardFolder::Inbox) => 0,
+            (StandardFolder::Inbox, StandardFolder::Sent) => 1,
+            (_, StandardFolder::Sent) => 0,
+            (_, StandardFolder::Inbox) => 1,
+            (_, StandardFolder::Archive) => 2,
+            (_, StandardFolder::Drafts) => 3,
+            (_, StandardFolder::Trash) => 4,
+            (_, StandardFolder::Junk) => 5,
+        }
+    } else {
+        match candidate.detail.standard_folder {
+            StandardFolder::Inbox | StandardFolder::Archive => 0,
+            StandardFolder::Drafts => 1,
+            StandardFolder::Trash => 2,
+            StandardFolder::Junk => 3,
+            StandardFolder::Sent => 0,
+        }
+    };
+    let is_headers_only = candidate.detail.body_state != MessageBodyState::Cached;
+    let folder_tiebreak = match candidate.detail.standard_folder {
+        StandardFolder::Inbox => 0,
+        StandardFolder::Sent => 1,
+        StandardFolder::Archive => 2,
+        StandardFolder::Drafts => 3,
+        StandardFolder::Trash => 4,
+        StandardFolder::Junk => 5,
+    };
+    (
+        primary_tier,
+        is_headers_only,
+        folder_tiebreak,
+        candidate.uid.is_none(),
+        candidate.detail.message_id.as_str(),
+    )
 }
 
 fn decode_attachment_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentSummary> {

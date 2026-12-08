@@ -354,8 +354,9 @@ impl CoreHandle {
         let domain = identity
             .email_address
             .rsplit_once('@')
-            .map(|(_, domain)| domain)
-            .unwrap_or("localhost");
+            .map(|(_, domain)| domain.trim().to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+            .unwrap_or_else(|| String::from("localhost"));
         let rfc_message_id = format!("{}@{}", Uuid::new_v4(), domain);
         let eml = {
             let from_display_name = identity.display_name.clone();

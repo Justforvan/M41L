@@ -502,3 +502,124 @@ async fn quick_reply_find_or_insert_and_promote_are_idempotent() {
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn draft_list_thread_folder_prioritizes_non_disposal_and_inbox_over_sent_over_archive() {
+    let (root, paths) = temp_paths("drafts-thread-folder-tiebreak");
+    let store = SqliteStore::open(paths).await.expect("open store");
+    let acct = AccountId::new_v7();
+    let t_inbox_vs_sent = ThreadId::new_v7();
+    let t_sent_vs_archive = ThreadId::new_v7();
+    let t_inbox_vs_newer_trash = ThreadId::new_v7();
+    let t_trash_only = ThreadId::new_v7();
+
+    let acct_s = acct.as_str().to_owned();
+    let tids = (
+        t_inbox_vs_sent.as_str().to_owned(),
+        t_sent_vs_archive.as_str().to_owned(),
+        t_inbox_vs_newer_trash.as_str().to_owned(),
+        t_trash_only.as_str().to_owned(),
+    );
+
+    store
+        .write_immediate("seed_draft_folder_tiebreaks", move |conn| {
+            insert_test_account(conn, &acct_s)?;
+            for tid in [&tids.0, &tids.1, &tids.2, &tids.3] {
+                conn.execute(
+                    "INSERT INTO threads (
+                        thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+                        is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, 'T', '', '2026-12-01T00:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+                    rusqlite::params![tid, acct_s],
+                )?;
+            }
+            let mut ins = conn.prepare(
+                "INSERT INTO messages (
+                    message_id, account_id, thread_id, standard_folder,
+                    from_name, from_address, subject, snippet,
+                    received_at, received_at_ms, size_bytes,
+                    is_unread, is_starred, has_attachments, body_state,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, 'A', 'a@example.test', 'T', '',
+                    '2026-12-01T00:00:00Z', ?5, 32, 0, 0, 0, 'Cached', ?5, ?5
+                 )",
+            )?;
+
+            // VG-7: inbox vs sent at tied ts; give sent a larger message_id so only folder rank picks inbox.
+            ins.execute(rusqlite::params![
+                "01900000-0000-7000-8000-000000000001", acct_s, tids.0, "inbox", 2000_i64
+            ])?;
+            ins.execute(rusqlite::params![
+                "01900000-0000-7000-8000-000000000099", acct_s, tids.0, "sent", 2000_i64
+            ])?;
+
+            // sent vs archive at tied ts; archive has larger message_id -> sent wins.
+            ins.execute(rusqlite::params![
+                "01900000-0000-7000-8000-000000000002", acct_s, tids.1, "sent", 2000_i64
+            ])?;
+            ins.execute(rusqlite::params![
+                "01900000-0000-7000-8000-000000000098", acct_s, tids.1, "archive", 2000_i64
+            ])?;
+
+            // BH-10: older inbox beats newer trash (non-disposal ahead of trash/junk).
+            ins.execute(rusqlite::params![
+                "01900000-0000-7000-8000-000000000003", acct_s, tids.2, "inbox", 1000_i64
+            ])?;
+            ins.execute(rusqlite::params![
+                "01900000-0000-7000-8000-000000000097", acct_s, tids.2, "trash", 9000_i64
+            ])?;
+
+            // Disposal-only thread still resolves to Trash.
+            ins.execute(rusqlite::params![
+                "01900000-0000-7000-8000-000000000004", acct_s, tids.3, "trash", 3000_i64
+            ])?;
+            Ok(())
+        })
+        .await
+        .expect("seed");
+
+    for (tid, updated_ms) in [
+        (t_inbox_vs_sent.clone(), 4000),
+        (t_sent_vs_archive.clone(), 3000),
+        (t_inbox_vs_newer_trash.clone(), 2000),
+        (t_trash_only.clone(), 1000),
+    ] {
+        let mut d = new_draft(&acct, Some(tid));
+        d.updated_at_ms = updated_ms;
+        store.insert_local_draft(d).await.expect("insert draft");
+    }
+
+    let page = store
+        .list_drafts(DraftListQuery {
+            scope: MailboxScope::Account(acct),
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .expect("list drafts");
+    assert_eq!(page.rows.len(), 4);
+    assert_eq!(
+        page.rows[0].thread_folder,
+        Some(crate::domain::StandardFolder::Inbox),
+        "inbox beats sent at tied timestamp"
+    );
+    assert_eq!(
+        page.rows[1].thread_folder,
+        Some(crate::domain::StandardFolder::Sent),
+        "sent beats archive at tied timestamp"
+    );
+    assert_eq!(
+        page.rows[2].thread_folder,
+        Some(crate::domain::StandardFolder::Inbox),
+        "non-disposal inbox beats newer trash"
+    );
+    assert_eq!(
+        page.rows[3].thread_folder,
+        Some(crate::domain::StandardFolder::Trash),
+        "trash-only thread resolves to trash"
+    );
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}

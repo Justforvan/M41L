@@ -253,11 +253,13 @@ impl SqliteStore {
             // A provider Sent copy may already prove delivery for a recovered row.
             conn.execute(
                 "DELETE FROM outbox_items \
-                 WHERE state = 'uncertain' AND EXISTS ( \
+                 WHERE state = 'uncertain' AND TRIM(rfc_message_id) != '' AND EXISTS ( \
                     SELECT 1 FROM messages m \
                     WHERE m.account_id = outbox_items.account_id \
                       AND m.standard_folder = 'sent' \
-                      AND m.rfc_message_id = outbox_items.rfc_message_id \
+                      AND m.rfc_message_id IS NOT NULL \
+                      AND TRIM(m.rfc_message_id) != '' \
+                      AND LOWER(TRIM(m.rfc_message_id)) = LOWER(TRIM(outbox_items.rfc_message_id)) \
                  )",
                 [],
             )?;
@@ -285,10 +287,13 @@ impl SqliteStore {
             )?;
             let mut stmt = conn.prepare(
                 "SELECT o.outbox_id FROM outbox_items o \
-                 WHERE o.account_id = ?1 AND o.state = 'uncertain' AND EXISTS ( \
+                 WHERE o.account_id = ?1 AND o.state = 'uncertain' \
+                   AND TRIM(o.rfc_message_id) != '' AND EXISTS ( \
                     SELECT 1 FROM messages m \
                     WHERE m.account_id = o.account_id AND m.standard_folder = 'sent' \
-                      AND m.rfc_message_id = o.rfc_message_id \
+                      AND m.rfc_message_id IS NOT NULL \
+                      AND TRIM(m.rfc_message_id) != '' \
+                      AND LOWER(TRIM(m.rfc_message_id)) = LOWER(TRIM(o.rfc_message_id)) \
                  )",
             )?;
             let raw_ids: Vec<String> = stmt
@@ -332,7 +337,11 @@ impl SqliteStore {
             let Some(rfc_message_id) = rfc_message_id else {
                 return Ok(false);
             };
-            let delivered: bool = conn.query_row(
+            let trimmed = rfc_message_id.trim();
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            let exact_delivered: bool = conn.query_row(
                 "SELECT EXISTS( \
                     SELECT 1 FROM messages \
                     WHERE account_id = ?1 AND standard_folder = 'sent' \
@@ -341,6 +350,21 @@ impl SqliteStore {
                 params![acct.as_str(), rfc_message_id],
                 |row| row.get(0),
             )?;
+            let delivered = if exact_delivered {
+                true
+            } else {
+                let norm_rfc = trimmed.to_ascii_lowercase();
+                conn.query_row(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM messages \
+                        WHERE account_id = ?1 AND standard_folder = 'sent' \
+                          AND rfc_message_id IS NOT NULL \
+                          AND LOWER(TRIM(rfc_message_id)) = ?2 \
+                     )",
+                    params![acct.as_str(), norm_rfc],
+                    |row| row.get(0),
+                )?
+            };
             if !delivered {
                 return Ok(false);
             }
@@ -610,17 +634,39 @@ impl SqliteStore {
             }
 
             // Sync can ingest the provider-saved Sent copy before this completion commits.
-            let existing_remote_sent: Option<String> = conn
-                .query_row(
-                    "SELECT message_id FROM messages \
-                     WHERE account_id = ?1 AND standard_folder = 'sent' \
-                        AND rfc_message_id = ?2 \
-                     ORDER BY message_id ASC LIMIT 1",
-                    params![done.account_id.as_str(), done.rfc_message_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+            let trimmed_rfc = done.rfc_message_id.trim();
+            let existing_remote_sent: Option<String> = if trimmed_rfc.is_empty() {
+                None
+            } else {
+                let exact: Option<String> = conn
+                    .query_row(
+                        "SELECT message_id FROM messages \
+                         WHERE account_id = ?1 AND standard_folder = 'sent' \
+                           AND rfc_message_id = ?2 \
+                         ORDER BY message_id ASC LIMIT 1",
+                        params![done.account_id.as_str(), done.rfc_message_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?;
+                match exact {
+                    Some(id) => Some(id),
+                    None => {
+                        let norm_rfc = trimmed_rfc.to_ascii_lowercase();
+                        conn.query_row(
+                            "SELECT message_id FROM messages \
+                             WHERE account_id = ?1 AND standard_folder = 'sent' \
+                               AND rfc_message_id IS NOT NULL \
+                               AND LOWER(TRIM(rfc_message_id)) = ?2 \
+                             ORDER BY message_id ASC LIMIT 1",
+                            params![done.account_id.as_str(), norm_rfc],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| CoreError::from_rusqlite("complete_outbox_send", &err))?
+                    }
+                }
+            };
             if existing_remote_sent.is_some() {
                 conn.execute(
                     "DELETE FROM outbox_items WHERE outbox_id = ?1",

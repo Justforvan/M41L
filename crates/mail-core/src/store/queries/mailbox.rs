@@ -87,7 +87,11 @@ fn build_thread_agg_cte(query: &ThreadListQuery, fts_match: Option<&str>) -> (St
                  MAX(m.is_unread) AS is_unread, \
                  MAX(m.is_starred) AS is_starred, \
                  MAX(m.has_attachments) AS has_attachments, \
-                 COUNT(*) AS message_count \
+                 COUNT(DISTINCT CASE \
+                     WHEN m.rfc_message_id IS NOT NULL AND TRIM(m.rfc_message_id) != '' \
+                         THEN 'r:' || LOWER(TRIM(m.rfc_message_id)) \
+                     ELSE 'm:' || m.message_id \
+                 END) AS message_count \
              FROM messages m \
              JOIN matching_threads mt ON mt.thread_id = m.thread_id \
              WHERE {vis_m} \
@@ -189,7 +193,10 @@ fn query_thread_list_page_inner(
              SELECT m2.message_id \
              FROM messages m2 \
              WHERE m2.thread_id = p.thread_id AND {vis_m2} \
-             ORDER BY m2.received_at_ms DESC, m2.message_id DESC \
+             ORDER BY m2.received_at_ms DESC, \
+                      CASE WHEN m2.body_state = 'Cached' THEN 0 ELSE 1 END ASC, \
+                      CASE WHEN m2.standard_folder != 'archive' THEN 0 ELSE 1 END ASC, \
+                      m2.message_id DESC \
              LIMIT 1 \
          ) \
          ORDER BY p.latest_message_at_ms DESC, p.thread_id DESC"
