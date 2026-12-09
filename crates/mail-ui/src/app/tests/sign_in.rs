@@ -345,6 +345,58 @@ fn email_placeholder_follows_preset_without_mutating_entered_email() {
 }
 
 #[tokio::test]
+async fn active_hint_matches_provider_presets_including_custom_guidance() {
+    use crate::app::sign_in::SignInForm;
+    use mail_core::presets::{CUSTOM_SERVER_HINT, ICLOUD_RULE4_HINT};
+
+    let mut form = SignInForm::new();
+    assert_eq!(form.active_hint(), Some(ICLOUD_RULE4_HINT));
+
+    form.select_preset(ProviderKind::Fastmail);
+    assert_eq!(form.active_hint(), None);
+
+    form.select_preset(ProviderKind::Gmail);
+    assert_eq!(form.active_hint(), None);
+
+    form.select_preset(ProviderKind::Custom);
+    assert_eq!(form.active_hint(), Some(CUSTOM_SERVER_HINT));
+    assert!(!CUSTOM_SERVER_HINT.contains('\u{2014}'));
+
+    // Also verify the production Edit Account path (`SignInForm::for_edit` + `view_sign_in`).
+    let (root, _paths, _creds, core) = boot_test_core("custom-hint-edit", Ok(()), Ok(())).await;
+    let custom = core
+        .add_account(AddAccountRequest {
+            provider_kind: ProviderKind::Custom,
+            display_name: String::from("Self-Hosted"),
+            from_email: String::from("ops@mail.example"),
+            imap_host: String::from("imap.mail.example"),
+            imap_port: 993,
+            imap_tls_mode: TlsMode::ImplicitTls,
+            imap_username: String::from("ops@mail.example"),
+            imap_password: SecretString::new("secret"),
+            smtp_host: String::from("smtp.mail.example"),
+            smtp_port: 587,
+            smtp_tls_mode: TlsMode::RequiredStartTls,
+            smtp_username: String::from("ops@mail.example"),
+            smtp_password: SecretString::new("secret"),
+        })
+        .await
+        .expect("seed custom account");
+    let edit_form = SignInForm::for_edit(&custom);
+    assert_eq!(edit_form.active_hint(), Some(CUSTOM_SERVER_HINT));
+
+    let snapshot = core.snapshot().await.expect("snapshot");
+    let (mut state, _) = AppState::new(Arc::clone(&core), snapshot);
+    let _ = state.update(Message::OpenEditAccount(custom.account_id));
+    assert_eq!(state.surface, ActiveSurface::SignIn);
+    assert_eq!(state.sign_in.active_hint(), Some(CUSTOM_SERVER_HINT));
+    drop(state.view());
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn selecting_custom_preset_auto_expands_servers_without_affecting_other_presets() {
     let (root, _paths, _creds, core) = boot_test_core("custom-expand", Ok(()), Ok(())).await;
     let snapshot = core.snapshot().await.expect("snapshot");

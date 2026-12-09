@@ -165,6 +165,35 @@ fn references_keep_latest_twenty_unique_ids_and_cap_bytes() {
     let refs = build_references(&huge, None).expect("refs");
     assert!(refs.len() <= MAX_REFERENCES_BYTES);
     assert!(refs.contains("@example.com"));
+
+    // Mixed-case duplicates keep the newest occurrence and preserve its original casing.
+    assert_eq!(
+        build_references(
+            &[String::from("<A@EX>"), String::from("<b@ex>")],
+            Some("a@ex")
+        )
+        .as_deref(),
+        Some("b@ex a@ex")
+    );
+    assert_eq!(
+        build_references(
+            &[
+                String::from("<A@EX>"),
+                String::from("<a@ex>"),
+                String::from("<B@EX>"),
+            ],
+            None
+        )
+        .as_deref(),
+        Some("a@ex B@EX")
+    );
+    assert_eq!(
+        build_references(
+            &[String::from("   "), String::from("bad\x07id@ex")],
+            Some("<>")
+        ),
+        None
+    );
 }
 
 #[test]

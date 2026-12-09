@@ -130,6 +130,8 @@ pub(super) async fn execute_sync_cycle(
     let mut rebound_pending_ops = false;
     let mut any_folder_skipped = false;
     let mut prune_targets: Vec<(String, u32, HashSet<u32>)> = Vec::new();
+    let mut reset_targets: Vec<(crate::domain::StandardFolder, String, u32, Option<u32>)> =
+        Vec::new();
 
     // Read mute flags once per cycle so a preference change takes effect without a restart.
     let notification_gate = {
@@ -192,7 +194,9 @@ pub(super) async fn execute_sync_cycle(
         let notify = notification_gate
             .allows(cursor.standard_folder, uidvalidity_changed)
             .then_some(notification_gate);
-        if uidvalidity_changed {
+        let all_uids = session.uid_search_all().await?;
+        let guard2_triggered = all_uids.is_empty() && selected.exists > 0;
+        if uidvalidity_changed && !guard2_triggered {
             let deleted = {
                 let guard = ctx.store.lock().await;
                 match guard.as_ref() {
@@ -205,9 +209,10 @@ pub(super) async fn execute_sync_cycle(
                             )
                             .await?;
                         store
-                            .clear_folder_messages_for_uidvalidity_reset(
+                            .detach_stale_epoch_messages_for_uidvalidity_reset(
                                 &ctx.account_id,
                                 &cursor.remote_folder_name,
+                                selected.uidvalidity,
                             )
                             .await?
                     }
@@ -218,7 +223,6 @@ pub(super) async fn execute_sync_cycle(
             any_changes = true;
         }
 
-        let all_uids = session.uid_search_all().await?;
         let recent_set: HashSet<u32> = session
             .uid_search_since(&since_imap)
             .await?
@@ -364,55 +368,82 @@ pub(super) async fn execute_sync_cycle(
             }
         }
 
-        // 4c. After a reset folder's fetch, drop rows still detached (not rebound by rfc_message_id).
+        // 4c. Defer UIDVALIDITY-reset detached purge and cursor update to Step 4e so later
+        //     folders ingest remote moves into the detached thread before cleanup.
+        if guard2_triggered {
+            any_folder_skipped = true;
+        }
+
         if uidvalidity_changed {
+            if !guard2_triggered {
+                reset_targets.push((
+                    cursor.standard_folder,
+                    cursor.remote_folder_name.clone(),
+                    selected.uidvalidity,
+                    max_seen_uid,
+                ));
+            }
+        } else {
+            // 4d. Persist non-reset folder cursor.
+            let guard = ctx.store.lock().await;
+            if let Some(store) = guard.as_ref() {
+                store
+                    .update_folder_sync_cursor(
+                        &ctx.account_id,
+                        cursor.standard_folder,
+                        selected.uidvalidity,
+                        max_seen_uid,
+                        false,
+                    )
+                    .await?;
+            }
+            if !guard2_triggered {
+                prune_targets.push((
+                    cursor.remote_folder_name.clone(),
+                    selected.uidvalidity,
+                    all_uids.into_iter().collect(),
+                ));
+            }
+        }
+        if cursor.standard_folder == crate::domain::StandardFolder::Inbox {
+            inbox_synced = true;
+        }
+    }
+
+    // 4e. Post-loop reset-detached purge, reset-folder cursor updates, and vanished-UID pruning:
+    //     runs only after every mapped folder fetched without skipping so remote moves
+    //     (e.g. INBOX -> Archive) preserve `thread_id` and `local_drafts`.
+    if !any_folder_skipped {
+        for (standard_folder, remote_folder_name, uidvalidity, max_seen_uid) in reset_targets {
+            if ctx.cancelled.load(Ordering::SeqCst) {
+                let _ = session.logout().await;
+                return Err(CoreError::Runtime {
+                    op: "sync_cycle",
+                    reason: "cancelled",
+                });
+            }
             let purged = {
                 let guard = ctx.store.lock().await;
                 match guard.as_ref() {
                     Some(store) => {
                         store
-                            .purge_detached_folder_messages(
+                            .finalize_uidvalidity_reset(
                                 &ctx.account_id,
-                                &cursor.remote_folder_name,
+                                standard_folder,
+                                &remote_folder_name,
+                                uidvalidity,
+                                max_seen_uid,
                             )
                             .await?
                     }
                     None => Vec::new(),
                 }
             };
-            purge_blob_dirs(ctx, purged).await;
+            if !purged.is_empty() {
+                purge_blob_dirs(ctx, purged).await;
+                any_changes = true;
+            }
         }
-
-        // 4d. Persist folder cursor.
-        let guard = ctx.store.lock().await;
-        if let Some(store) = guard.as_ref() {
-            store
-                .update_folder_sync_cursor(
-                    &ctx.account_id,
-                    cursor.standard_folder,
-                    selected.uidvalidity,
-                    max_seen_uid,
-                    uidvalidity_changed,
-                )
-                .await?;
-        }
-        if cursor.standard_folder == crate::domain::StandardFolder::Inbox {
-            inbox_synced = true;
-        }
-        if all_uids.is_empty() && selected.exists > 0 {
-            any_folder_skipped = true;
-        } else if !uidvalidity_changed {
-            prune_targets.push((
-                cursor.remote_folder_name.clone(),
-                selected.uidvalidity,
-                all_uids.into_iter().collect(),
-            ));
-        }
-    }
-
-    // 4e. Post-loop vanished-UID pruning: runs only after every mapped folder fetched without
-    //     skipping so remote moves (e.g. INBOX -> Archive) preserve `thread_id` and `local_drafts`.
-    if !any_folder_skipped {
         for (remote_folder_name, uidvalidity, live_uids) in prune_targets {
             if ctx.cancelled.load(Ordering::SeqCst) {
                 let _ = session.logout().await;

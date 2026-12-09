@@ -26,7 +26,7 @@ pub fn parse_reference_ids(raw_values: &[&str], self_id: Option<&str>) -> Vec<St
     const MAX_REFERENCES: usize = 128;
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(sid) = self_id.and_then(normalize_message_id) {
-        seen.insert(sid);
+        seen.insert(sid.to_ascii_lowercase());
     }
 
     let mut out = Vec::new();
@@ -42,7 +42,7 @@ pub fn parse_reference_ids(raw_values: &[&str], self_id: Option<&str>) -> Vec<St
             found_bracketed = true;
             let token = &after_open[..close];
             if let Some(norm) = normalize_message_id(token)
-                && seen.insert(norm.clone())
+                && seen.insert(norm.to_ascii_lowercase())
             {
                 out.push(norm);
                 if out.len() >= MAX_REFERENCES {
@@ -55,7 +55,7 @@ pub fn parse_reference_ids(raw_values: &[&str], self_id: Option<&str>) -> Vec<St
         if !found_bracketed {
             for part in raw.split_ascii_whitespace() {
                 if let Some(norm) = normalize_message_id(part)
-                    && seen.insert(norm.clone())
+                    && seen.insert(norm.to_ascii_lowercase())
                 {
                     out.push(norm);
                     if out.len() >= MAX_REFERENCES {

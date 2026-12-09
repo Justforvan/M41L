@@ -5,6 +5,10 @@ use crate::domain::{EnvelopeFromMode, ProviderKind, TlsMode};
 /// Approved Rule 4 helper hint shown only when the `iCloud` preset is selected.
 pub const ICLOUD_RULE4_HINT: &str = "Apple ID + App-Specific Password; set custom domain in From.";
 
+/// Starting guidance shown when the `Custom` preset is selected in Edit Account.
+pub const CUSTOM_SERVER_HINT: &str =
+    "Find IMAP and SMTP hosts, ports, and TLS settings in your provider's mail help.";
+
 /// All supported v1 provider kinds in UI display order.
 pub const ALL_PROVIDERS: [ProviderKind; 4] = [
     ProviderKind::ICloud,
@@ -122,7 +126,7 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
                 trash: "Trash",
                 junk: "Junk",
             },
-            hint: None,
+            hint: Some(CUSTOM_SERVER_HINT),
         },
     }
 }
@@ -131,7 +135,9 @@ pub const fn preset_for(kind: ProviderKind) -> ProviderPreset {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{ALL_PROVIDERS, FolderFallbacks, ICLOUD_RULE4_HINT, preset_for};
+    use super::{
+        ALL_PROVIDERS, CUSTOM_SERVER_HINT, FolderFallbacks, ICLOUD_RULE4_HINT, preset_for,
+    };
     use crate::domain::{EnvelopeFromMode, ProviderKind, TlsMode};
 
     #[test]
@@ -223,7 +229,7 @@ mod tests {
                 junk: "Junk",
             }
         );
-        assert_eq!(custom.hint, None);
+        assert_eq!(custom.hint, Some(CUSTOM_SERVER_HINT));
     }
 
     #[test]

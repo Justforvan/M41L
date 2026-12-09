@@ -38,7 +38,7 @@ pub struct ConfirmedMove {
     pub prune_if_unmatched: bool,
 }
 
-/// Outcome of `SqliteStore::confirm_move`.
+/// Outcome of `SqliteStore::confirm_move` and `SqliteStore::complete_append_to_sent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmMoveOutcome {
     /// True when the moved message was bound to a concrete destination UID or collapsed into one.
@@ -515,6 +515,7 @@ impl SqliteStore {
                         dest.dest_uidvalidity,
                         existing_uid,
                         now_ms,
+                        true,
                     );
                 }
             }
@@ -556,17 +557,17 @@ impl SqliteStore {
     }
 }
 
-struct CollapseRow {
-    message_id: String,
-    thread_id: String,
-    standard_folder: String,
-    rfc_message_id: Option<String>,
-    body_state: String,
-    is_unread: i64,
-    is_starred: i64,
+pub(super) struct CollapseRow {
+    pub(super) message_id: String,
+    pub(super) thread_id: String,
+    pub(super) standard_folder: String,
+    pub(super) rfc_message_id: Option<String>,
+    pub(super) body_state: String,
+    pub(super) is_unread: i64,
+    pub(super) is_starred: i64,
 }
 
-fn rfc_ids_match(a: &str, b: &str) -> bool {
+pub(super) fn rfc_ids_match(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
     !a.is_empty() && a.eq_ignore_ascii_case(b)
@@ -584,7 +585,7 @@ fn decode_collapse_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CollapseRow>
     })
 }
 
-fn load_collapse_row_by_id(
+pub(super) fn load_collapse_row_by_id(
     conn: &SyncConnection,
     account_id: &AccountId,
     message_id: &str,
@@ -599,7 +600,7 @@ fn load_collapse_row_by_id(
     .optional()
 }
 
-fn load_collapse_row_by_uid(
+pub(super) fn load_collapse_row_by_uid(
     conn: &SyncConnection,
     account_id: &AccountId,
     remote_folder_name: &str,
@@ -701,7 +702,7 @@ struct RetargetSummary {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collapse_moved_duplicate_sync(
+pub(super) fn collapse_moved_duplicate_sync(
     conn: &SyncConnection,
     account_id: &AccountId,
     current_op_seq: i64,
@@ -711,6 +712,7 @@ fn collapse_moved_duplicate_sync(
     dest_uidvalidity: u32,
     existing_uid: u32,
     now_ms: i64,
+    supersede_earlier_moves: bool,
 ) -> rusqlite::Result<ConfirmMoveOutcome> {
     let keep_m1 = match (m1.body_state.as_str(), m2.body_state.as_str()) {
         ("Cached", "HeadersOnly") => true,
@@ -723,19 +725,21 @@ fn collapse_moved_duplicate_sync(
     };
     let (keeper, loser) = if keep_m1 { (m1, m2) } else { (m2, m1) };
 
-    // Delete superseded earlier move ops across both rows so they never invert move order
-    // or overwrite `latest_move_folder`.
-    conn.execute(
-        "DELETE FROM pending_ops \
-         WHERE account_id = ?1 AND message_id IN (?2, ?3) AND op_seq < ?4 \
-           AND op_type IN ('archive', 'move_to_trash', 'mark_not_junk')",
-        params![
-            account_id.as_str(),
-            m1.message_id,
-            m2.message_id,
-            current_op_seq
-        ],
-    )?;
+    if supersede_earlier_moves {
+        // Delete superseded earlier move ops across both rows so they never invert move order
+        // or overwrite `latest_move_folder`.
+        conn.execute(
+            "DELETE FROM pending_ops \
+             WHERE account_id = ?1 AND message_id IN (?2, ?3) AND op_seq < ?4 \
+               AND op_type IN ('archive', 'move_to_trash', 'mark_not_junk')",
+            params![
+                account_id.as_str(),
+                m1.message_id,
+                m2.message_id,
+                current_op_seq
+            ],
+        )?;
+    }
 
     // Load all remaining non-append_to_sent ops across both rows in FIFO order.
     let ops: Vec<(i64, String, String)> = {

@@ -1728,3 +1728,235 @@ async fn post_loop_vanished_uid_prune_preserves_moved_threads_empties_folders_an
 
     h.finish().await;
 }
+
+#[tokio::test]
+async fn uidvalidity_reset_with_remote_move_preserves_thread_and_drafts_and_honors_step_4e_guards()
+{
+    use super::replay::{Harness, INBOX_UV, fast_timing, mock_msg, mock_state, rows_for};
+    use crate::domain::DraftId;
+
+    let state = mock_state(
+        vec![
+            mock_msg(10, Some("reset-move@example.com"), "ResetMove", false),
+            mock_msg(11, Some("reset-stay@example.com"), "ResetStay", false),
+        ],
+        true,
+    );
+    let mut h = Harness::boot(
+        "uidvalidity-reset-move",
+        state,
+        fast_timing(Duration::from_millis(30)),
+        true,
+    )
+    .await;
+
+    let conn = h.db();
+    let move_tid: String = conn
+        .query_row(
+            "SELECT thread_id FROM messages WHERE rfc_message_id = 'reset-move@example.com'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stay_mid = rows_for(&conn, "reset-stay@example.com")[0].0.clone();
+    let draft_id = DraftId::new_v7();
+    conn.execute(
+        "INSERT INTO local_drafts (draft_id, account_id, thread_id, draft_kind, updated_at, updated_at_ms) \
+         VALUES (?1, ?2, ?3, 'QuickReply', '2026-12-01T00:00:00Z', 1000)",
+        rusqlite::params![draft_id.as_str(), h.acct_id.as_str(), move_tid],
+    )
+    .unwrap();
+    drop(conn);
+
+    let new_inbox_uv = INBOX_UV + 1;
+    let acct_id_str = h.acct_id.as_str().to_owned();
+    let inbox_cursor = |conn: &SyncConnection| -> (Option<u32>, Option<u32>) {
+        conn.query_row(
+            "SELECT uidvalidity, last_synced_uid FROM folder_mappings \
+             WHERE account_id = ?1 AND standard_folder = 'inbox'",
+            rusqlite::params![acct_id_str.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+
+    // Rotate INBOX UIDVALIDITY, keep reset-stay under UID 21, add an rfc_message_id-NULL
+    // new-epoch row at UID 22, and move reset-move to Archive UID 50.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        let inbox = g.folders.get_mut("INBOX").unwrap();
+        inbox.uidvalidity = new_inbox_uv;
+        inbox.messages = vec![
+            mock_msg(21, Some("reset-stay@example.com"), "ResetStay", false),
+            mock_msg(22, None, "NoMsgIdNewEpoch", false),
+        ];
+        g.folders
+            .get_mut("Archive")
+            .unwrap()
+            .messages
+            .push(mock_msg(
+                50,
+                Some("reset-move@example.com"),
+                "ResetMove",
+                false,
+            ));
+        // Guard 1: Archive skipped -> defer detached purge AND reset cursor update.
+        g.fail_select_folders.insert(String::from("Archive"));
+    }
+    let count_no_msg_id = |conn: &SyncConnection| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE subject = 'NoMsgIdNewEpoch'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let _ = h.sync_once().await;
+    {
+        let conn = h.db();
+        let rows = rows_for(&conn, "reset-move@example.com");
+        assert_eq!(rows.len(), 1, "detached INBOX row survives skipped Archive");
+        assert_eq!(rows[0].1.as_deref(), Some("INBOX"));
+        assert_eq!(rows[0].3, None);
+        assert_eq!(
+            inbox_cursor(&conn).0,
+            Some(INBOX_UV),
+            "reset-folder cursor update must defer when Archive is skipped"
+        );
+        let stay_rows = rows_for(&conn, "reset-stay@example.com");
+        assert_eq!(stay_rows[0].2, Some(new_inbox_uv));
+        assert_eq!(stay_rows[0].3, Some(21));
+        assert_eq!(count_no_msg_id(&conn), 1);
+    }
+
+    // Guard 2a: Archive hits `all_uids.is_empty() && selected.exists > 0` -> defer purge & reset cursor,
+    // without deleting already-ingested new-epoch `rfc_message_id IS NULL` rows or re-detaching UID 21.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.fail_select_folders.clear();
+        g.empty_search_all_folders.insert(String::from("Archive"));
+    }
+    let _ = h.sync_once().await;
+    {
+        let conn = h.db();
+        assert_eq!(
+            rows_for(&conn, "reset-move@example.com").len(),
+            1,
+            "detached INBOX row survives Guard 2 on Archive"
+        );
+        assert_eq!(
+            inbox_cursor(&conn).0,
+            Some(INBOX_UV),
+            "reset-folder cursor update must defer under Guard 2 on Archive"
+        );
+        let stay_rows = rows_for(&conn, "reset-stay@example.com");
+        assert_eq!(stay_rows[0].2, Some(new_inbox_uv));
+        assert_eq!(stay_rows[0].3, Some(21));
+        assert_eq!(
+            count_no_msg_id(&conn),
+            1,
+            "retry cycle must preserve already-ingested new-epoch rfc_message_id IS NULL rows"
+        );
+    }
+
+    // Guard 2b: INBOX itself hits `all_uids.is_empty() && selected.exists > 0` -> defer purge & reset cursor,
+    // without detaching bound INBOX rows or deleting `NoMsgIdNewEpoch`.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.empty_search_all_folders.clear();
+        g.empty_search_all_folders.insert(String::from("INBOX"));
+    }
+    let _ = h.sync_once().await;
+    {
+        let conn = h.db();
+        assert_eq!(
+            inbox_cursor(&conn).0,
+            Some(INBOX_UV),
+            "reset-folder cursor update must defer under Guard 2 on INBOX"
+        );
+        let stay_rows = rows_for(&conn, "reset-stay@example.com");
+        assert_eq!(stay_rows.len(), 1);
+        assert_eq!(
+            stay_rows[0].3,
+            Some(21),
+            "Guard 2 on INBOX must not detach already-bound rows"
+        );
+        assert_eq!(
+            count_no_msg_id(&conn),
+            1,
+            "Guard 2 on INBOX must not delete rfc_message_id IS NULL rows"
+        );
+    }
+
+    // Clean cycle: Archive joins `move_tid`, Step 4e purges detached INBOX row and updates cursor.
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        g.empty_search_all_folders.clear();
+    }
+    let _ = h.sync_once().await;
+    {
+        let conn = h.db();
+        let move_rows = rows_for(&conn, "reset-move@example.com");
+        assert_eq!(move_rows.len(), 1, "detached INBOX copy purged post-loop");
+        assert_eq!(move_rows[0].1.as_deref(), Some("Archive"));
+        assert_eq!(move_rows[0].3, Some(50));
+        let final_move_tid: String = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE rfc_message_id = 'reset-move@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            final_move_tid, move_tid,
+            "moved message must join original thread_id before Step 4e purges detached INBOX row"
+        );
+        let draft_tid: Option<String> = conn
+            .query_row(
+                "SELECT thread_id FROM local_drafts WHERE draft_id = ?1",
+                rusqlite::params![draft_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            draft_tid.as_deref(),
+            Some(move_tid.as_str()),
+            "local_drafts.thread_id preserved across UIDVALIDITY reset + remote move"
+        );
+
+        let stay_rows = rows_for(&conn, "reset-stay@example.com");
+        assert_eq!(stay_rows.len(), 1);
+        assert_eq!(stay_rows[0].0, stay_mid, "rebound row keeps message_id");
+        assert_eq!(stay_rows[0].2, Some(new_inbox_uv));
+        assert_eq!(stay_rows[0].3, Some(21));
+        assert_eq!(count_no_msg_id(&conn), 1);
+
+        assert_eq!(
+            inbox_cursor(&conn),
+            (Some(new_inbox_uv), Some(22)),
+            "Step 4e updates reset-folder cursor once all folders succeed"
+        );
+    }
+
+    // Empty-folder UIDVALIDITY rotation (`exists == 0`): Step 4e clears `last_synced_uid` to None.
+    let empty_inbox_uv = new_inbox_uv + 1;
+    {
+        let mut g = h.imap.state.lock().unwrap();
+        let inbox = g.folders.get_mut("INBOX").unwrap();
+        inbox.uidvalidity = empty_inbox_uv;
+        inbox.messages.clear();
+    }
+    let _ = h.sync_once().await;
+    {
+        let conn = h.db();
+        assert_eq!(
+            inbox_cursor(&conn),
+            (Some(empty_inbox_uv), None),
+            "Step 4e must clear last_synced_uid on an emptied UIDVALIDITY-reset folder"
+        );
+        assert!(rows_for(&conn, "reset-stay@example.com").is_empty());
+        assert_eq!(count_no_msg_id(&conn), 0);
+    }
+
+    h.finish().await;
+}

@@ -95,6 +95,14 @@ fn jwz_lite_normalization_cycle_breaking_and_earliest_uuidv7_merge() {
     let refs = parse_reference_ids(&["<self@x> <a@x> <b@x> <a@x> <self@x>"], Some("<self@x>"));
     assert_eq!(refs, vec!["a@x", "b@x"]);
 
+    // Case-insensitive dedup keeps first token casing, breaks mixed-case self cycles, and rejects control/blank IDs.
+    let mixed = parse_reference_ids(&["<A@EX>", "<a@ex>", "<S@EX>"], Some("s@ex"));
+    assert_eq!(mixed, vec!["A@EX"]);
+    let unbracketed = parse_reference_ids(&["A@EX a@ex S@EX bad\x07id@ex   "], Some("<s@ex>"));
+    assert_eq!(unbracketed, vec!["A@EX"]);
+    let control_and_blank = parse_reference_ids(&["< >", "<bad\x00id@ex>", "<OK@EX>"], None);
+    assert_eq!(control_and_blank, vec!["OK@EX"]);
+
     let t1 = ThreadId::parse("01900000-0000-7000-8000-000000000001").unwrap();
     let t2 = ThreadId::parse("01900000-0000-7000-8000-000000000002").unwrap();
     let t3 = ThreadId::parse("01900000-0000-7000-8000-000000000003").unwrap();

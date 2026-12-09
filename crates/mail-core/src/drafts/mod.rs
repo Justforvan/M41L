@@ -105,13 +105,13 @@ pub(crate) fn build_references(prior: &[String], source_id: Option<&str>) -> Opt
     let mut seen = HashSet::new();
 
     if let Some(norm) = source_id.and_then(normalize_reference)
-        && seen.insert(norm.clone())
+        && seen.insert(norm.to_ascii_lowercase())
     {
         newest_first.push(norm);
     }
     for raw in prior.iter().rev() {
         if let Some(norm) = normalize_reference(raw)
-            && seen.insert(norm.clone())
+            && seen.insert(norm.to_ascii_lowercase())
         {
             newest_first.push(norm);
         }

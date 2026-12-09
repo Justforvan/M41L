@@ -134,7 +134,7 @@ impl SignInForm {
         self.smtp_username = value;
     }
 
-    /// Returns the conditional Rule 4 hint when `iCloud` is selected.
+    /// Returns the provider hint for the active preset, when configured.
     pub fn active_hint(&self) -> Option<&'static str> {
         preset_for(self.provider).hint
     }

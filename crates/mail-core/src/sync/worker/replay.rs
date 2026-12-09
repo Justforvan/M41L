@@ -232,10 +232,14 @@ async fn replay_one(
         op.expected_uidvalidity,
         op.source_uid,
     ) else {
-        if op.source_remote_folder.is_some()
+        if op.message_id.is_some()
+            && op
+                .rfc_message_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
             && op.source_uid.is_none()
-            && op.rfc_message_id.is_some()
-            && op.message_id.is_some()
+            && (op.source_remote_folder.is_some() || op.expected_uidvalidity.is_none())
         {
             log_op(ctx, op, "deferred_awaiting_rebind");
             return Ok(());
@@ -435,13 +439,17 @@ async fn replay_append_to_sent(
     // A previous APPEND may have landed before its completion transaction failed.
     if op.rfc_message_id.is_some() {
         match lookup_sent_coordinates(ctx, session, op, &sent_folder, drain).await {
-            SentCoordinates::Found { uidvalidity, uid } => {
+            SentCoordinates::Found {
+                uidvalidity,
+                dest_uid,
+                existing_dest_uid,
+            } => {
                 return finish_append(
                     ctx,
                     op,
                     &sent_folder,
                     &outbox_id,
-                    (uidvalidity, uid),
+                    (uidvalidity, dest_uid, existing_dest_uid),
                     drain,
                     "append_completed_existing",
                 )
@@ -508,11 +516,13 @@ async fn replay_append_to_sent(
     // The APPEND was confirmed; coordinate lookup is best-effort so a transient failure here
     // never leaves the op queued for a duplicate second append.
     let dest = match lookup_sent_coordinates(ctx, session, op, &sent_folder, drain).await {
-        SentCoordinates::Found { uidvalidity, uid }
-        | SentCoordinates::Missing {
-            uidvalidity, uid, ..
-        } => (uidvalidity, uid),
-        SentCoordinates::Unavailable => (None, None),
+        SentCoordinates::Found {
+            uidvalidity,
+            dest_uid,
+            existing_dest_uid,
+        } => (uidvalidity, dest_uid, existing_dest_uid),
+        SentCoordinates::Missing { uidvalidity } => (uidvalidity, None, None),
+        SentCoordinates::Unavailable => (None, None, None),
     };
     finish_append(
         ctx,
@@ -529,11 +539,11 @@ async fn replay_append_to_sent(
 enum SentCoordinates {
     Found {
         uidvalidity: Option<u32>,
-        uid: Option<u32>,
+        dest_uid: Option<u32>,
+        existing_dest_uid: Option<u32>,
     },
     Missing {
         uidvalidity: Option<u32>,
-        uid: Option<u32>,
     },
     Unavailable,
 }
@@ -545,67 +555,36 @@ async fn lookup_sent_coordinates(
     sent_folder: &str,
     drain: &mut Drain,
 ) -> SentCoordinates {
-    drain.selected = None;
-    let selected = match session.select_mailbox(sent_folder).await {
-        Ok(selected) => selected,
-        Err(err) => {
+    match resolve_dest_uid(ctx, session, sent_folder, op, drain).await {
+        Ok(Some((uidvalidity, ResolvedDestUid::Unbound(uid)))) => SentCoordinates::Found {
+            uidvalidity: Some(uidvalidity),
+            dest_uid: Some(uid),
+            existing_dest_uid: None,
+        },
+        Ok(Some((uidvalidity, ResolvedDestUid::AlreadyBound(uid)))) => SentCoordinates::Found {
+            uidvalidity: Some(uidvalidity),
+            dest_uid: None,
+            existing_dest_uid: Some(uid),
+        },
+        Ok(Some((uidvalidity, ResolvedDestUid::Unresolved))) => SentCoordinates::Missing {
+            uidvalidity: Some(uidvalidity),
+        },
+        Ok(None) => {
             tracing::warn!(
                 target: "mail_core::replay",
                 account_id = %ctx.account_id,
                 op_seq = op.op_seq,
-                error = %err,
                 "append_sent_examine_failed"
             );
-            return SentCoordinates::Unavailable;
+            SentCoordinates::Unavailable
         }
-    };
-    let Some(rfc_id) = op.rfc_message_id.as_deref() else {
-        return SentCoordinates::Missing {
-            uidvalidity: Some(selected.uidvalidity),
-            uid: None,
-        };
-    };
-    match session.uid_search_message_id(rfc_id).await {
-        Ok(candidates) if !candidates.is_empty() => {
-            let uid = match with_store!(ctx, "replay_append_bound_uids", |store| store
-                .lookup_existing_messages_by_uid(
-                    &ctx.account_id,
-                    sent_folder,
-                    selected.uidvalidity,
-                    &candidates,
-                )) {
-                Ok(bound) => candidates
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|uid| !bound.contains_key(uid)),
-                Err(err) => {
-                    tracing::warn!(
-                        target: "mail_core::replay",
-                        account_id = %ctx.account_id,
-                        op_seq = op.op_seq,
-                        error = %err,
-                        "append_coordinate_lookup_failed"
-                    );
-                    None
-                }
-            };
-            SentCoordinates::Found {
-                uidvalidity: Some(selected.uidvalidity),
-                uid,
-            }
-        }
-        Ok(_) => SentCoordinates::Missing {
-            uidvalidity: Some(selected.uidvalidity),
-            uid: None,
-        },
         Err(err) => {
             tracing::warn!(
                 target: "mail_core::replay",
                 account_id = %ctx.account_id,
                 op_seq = op.op_seq,
                 error = %err,
-                "append_uid_search_failed"
+                "append_coordinate_lookup_failed"
             );
             SentCoordinates::Unavailable
         }
@@ -617,18 +596,31 @@ async fn finish_append(
     op: &PendingOpRecord,
     sent_folder: &str,
     outbox_id: &OutboxId,
-    dest: (Option<u32>, Option<u32>),
+    dest: (Option<u32>, Option<u32>, Option<u32>),
     drain: &mut Drain,
-    outcome: &'static str,
+    outcome_label: &'static str,
 ) -> Result<(), CoreError> {
-    with_store!(ctx, "replay_append_complete", |store| store
+    let outcome = with_store!(ctx, "replay_append_complete", |store| store
         .complete_append_to_sent(
             &ctx.account_id,
             op.op_seq,
             sent_folder.to_owned(),
             dest.0,
             dest.1,
+            dest.2,
         ))?;
+    if let Some(id) = outcome.pruned {
+        drain.pruned.push(id);
+    }
+    if let Some(merge) = outcome.merged_thread {
+        let _ = ctx.control_tx.send(CoreEvent::ThreadMerged {
+            account_id: merge.account_id,
+            surviving_thread_id: merge.surviving_thread_id,
+            merged_thread_ids: merge.merged_thread_ids,
+        });
+        let _ = ctx.refresh_tx.send(RefreshSignal::SnapshotChanged);
+    }
+    drain.rebound_earlier_ops |= outcome.rebound_earlier_ops;
     drain.outcome.local_changed = true;
 
     let paths = ctx.paths.clone();
@@ -646,7 +638,7 @@ async fn finish_append(
         }
     })
     .await;
-    log_op(ctx, op, outcome);
+    log_op(ctx, op, outcome_label);
     Ok(())
 }
 

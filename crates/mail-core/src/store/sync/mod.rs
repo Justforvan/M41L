@@ -314,7 +314,61 @@ impl SqliteStore {
         let acct_id = account_id.clone();
         let remote = canonical_remote_folder_name(remote_folder_name);
         self.write_immediate("clear_folder_messages_uidvalidity", move |conn| {
-            ingest::detach_folder_messages_for_reset_sync(conn, &acct_id, &remote)
+            ingest::detach_folder_messages_for_reset_sync(conn, &acct_id, &remote, None)
+        })
+        .await
+    }
+
+    /// `UIDVALIDITY` reset variant that preserves rows already bound to `new_uidvalidity` when
+    /// a deferred Step 4e cursor update retries on a subsequent sync cycle.
+    pub(crate) async fn detach_stale_epoch_messages_for_uidvalidity_reset(
+        &self,
+        account_id: &AccountId,
+        remote_folder_name: &str,
+        new_uidvalidity: u32,
+    ) -> Result<Vec<MessageId>, CoreError> {
+        let acct_id = account_id.clone();
+        let remote = canonical_remote_folder_name(remote_folder_name);
+        self.write_immediate("detach_stale_epoch_uidvalidity", move |conn| {
+            ingest::detach_folder_messages_for_reset_sync(
+                conn,
+                &acct_id,
+                &remote,
+                Some(new_uidvalidity),
+            )
+        })
+        .await
+    }
+
+    /// Atomically purges remaining detached rows of a reset folder and advances its
+    /// `folder_mappings` cursor only if it still maps to `remote_folder_name`.
+    pub(crate) async fn finalize_uidvalidity_reset(
+        &self,
+        account_id: &AccountId,
+        standard_folder: StandardFolder,
+        remote_folder_name: &str,
+        uidvalidity: u32,
+        last_synced_uid: Option<u32>,
+    ) -> Result<Vec<MessageId>, CoreError> {
+        let acct_id = account_id.clone();
+        let remote = canonical_remote_folder_name(remote_folder_name);
+        let now_ms = Timestamp::now().as_millisecond();
+        self.write_immediate("finalize_uidvalidity_reset", move |conn| {
+            let purged = ingest::purge_detached_folder_messages_sync(conn, &acct_id, &remote)?;
+            conn.execute(
+                "UPDATE folder_mappings \
+                 SET uidvalidity = ?1, last_synced_uid = ?2, updated_at_ms = ?3 \
+                 WHERE account_id = ?4 AND standard_folder = ?5 AND remote_folder_name = ?6",
+                rusqlite::params![
+                    uidvalidity,
+                    last_synced_uid,
+                    now_ms,
+                    acct_id.as_str(),
+                    standard_folder.as_db_str(),
+                    remote,
+                ],
+            )?;
+            Ok(purged)
         })
         .await
     }

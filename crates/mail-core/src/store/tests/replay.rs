@@ -1501,3 +1501,657 @@ async fn confirm_move_collapse_handles_unconfounded_flags_chained_moves_attachme
     store.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn complete_append_to_sent_canonicalizes_collapses_guards_unique_and_rebinds_null_ops() {
+    let (root, store, acct, conn) = open_with_account("append-complete-store").await;
+
+    let insert_append_op = |conn: &SyncConnection, msg_id: &MessageId, rfc: &str| -> i64 {
+        conn.execute(
+            "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+                expected_uidvalidity, source_uid, rfc_message_id, outbox_id, op_type, payload, created_at_ms) \
+             VALUES (?1, ?2, NULL, NULL, NULL, ?3, '01900000-0000-7000-8000-000000000777', 'append_to_sent', '', 1000)",
+            params![acct.as_str(), msg_id.as_str(), rfc],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    // Case 1: canonicalizes "inbox" -> "INBOX", preserves pending `trash` folder, rebinds earlier
+    // and later non-`append_to_sent` NULL-coord ops, leaves sibling `append_to_sent` untouched.
+    let t1 = ThreadId::new_v7();
+    let m1 = MessageId::new_v7();
+    conn.execute(
+        "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+            latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, 'S', 'P', '2026-12-01T10:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+        params![t1.as_str(), acct.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (message_id, account_id, thread_id, standard_folder, \
+            remote_folder_name, uidvalidity, uid, rfc_message_id, from_name, from_address, \
+            subject, snippet, received_at, received_at_ms, size_bytes, is_unread, is_starred, \
+            has_attachments, body_state, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, ?3, 'trash', NULL, NULL, NULL, 'c1@example.com', 'Me', 'me@example.test', \
+            'S', 'P', '2026-12-01T10:00:00Z', 1000, 10, 0, 1, 0, 'Cached', 1000, 1000)",
+        params![m1.as_str(), acct.as_str(), t1.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, NULL, NULL, NULL, 'c1@example.com', 'set_starred', 'true', 1000)",
+        params![acct.as_str(), m1.as_str()],
+    )
+    .unwrap();
+    let early_star = conn.last_insert_rowid();
+    let append1 = insert_append_op(&conn, &m1, "c1@example.com");
+    let sibling_append = insert_append_op(&conn, &m1, "c1@example.com");
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, NULL, NULL, NULL, 'c1@example.com', 'move_to_trash', '', 1000)",
+        params![acct.as_str(), m1.as_str()],
+    )
+    .unwrap();
+    let late_trash = conn.last_insert_rowid();
+
+    let out1 = store
+        .complete_append_to_sent(
+            &acct,
+            append1,
+            String::from("inbox"),
+            Some(7),
+            Some(42),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out1,
+        ConfirmMoveOutcome {
+            resolved: true,
+            pruned: None,
+            rebound_earlier_ops: true,
+            merged_thread: None,
+        }
+    );
+    assert_eq!(
+        msg_coords(&conn, &m1),
+        (Some(String::from("INBOX")), Some(7), Some(42))
+    );
+    let m1_folder: String = conn
+        .query_row(
+            "SELECT standard_folder FROM messages WHERE message_id = ?1",
+            params![m1.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(m1_folder, "trash", "pending folder preserved");
+    assert_eq!(
+        op_coords(&conn, early_star),
+        (Some(String::from("INBOX")), Some(7), Some(42))
+    );
+    assert_eq!(
+        op_coords(&conn, late_trash),
+        (Some(String::from("INBOX")), Some(7), Some(42))
+    );
+    assert_eq!(
+        op_coords(&conn, sibling_append),
+        (None, None, None),
+        "sibling append_to_sent untouched"
+    );
+
+    // Case 2: `m2 == m1` via `existing_dest_uid` keeps `m1` bound and returns resolved=true.
+    let out2 = store
+        .complete_append_to_sent(
+            &acct,
+            sibling_append,
+            String::from("INBOX"),
+            Some(7),
+            None,
+            Some(42),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out2,
+        ConfirmMoveOutcome {
+            resolved: true,
+            pruned: None,
+            rebound_earlier_ops: false,
+            merged_thread: None,
+        }
+    );
+    assert_eq!(
+        msg_coords(&conn, &m1),
+        (Some(String::from("INBOX")), Some(7), Some(42))
+    );
+
+    // Case 3: cross-thread collapse with earlier move op on `m2` keeps `m2`'s move op
+    // (`supersede_earlier_moves: false`), reparents drafts, and returns `ThreadMergeRecord`.
+    let t_local = ThreadId::new_v7();
+    let t_bound = ThreadId::new_v7();
+    let m_local = MessageId::new_v7();
+    let m_bound = Seed {
+        id: MessageId::new_v7(),
+        folder: "trash",
+        remote: "Sent",
+        uidvalidity: 9,
+        uid: 88,
+        rfc: Some("dup-sent@example.com"),
+    };
+    seed(&conn, &acct, &t_bound, &[&m_bound]);
+    conn.execute(
+        "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+            latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, 'S', 'P', '2026-12-01T10:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+        params![t_local.as_str(), acct.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (message_id, account_id, thread_id, standard_folder, \
+            remote_folder_name, uidvalidity, uid, rfc_message_id, from_name, from_address, \
+            subject, snippet, received_at, received_at_ms, size_bytes, is_unread, is_starred, \
+            has_attachments, body_state, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, ?3, 'sent', NULL, NULL, NULL, 'DUP-SENT@example.com', 'Me', 'me@example.test', \
+            'S', 'P', '2026-12-01T10:00:00Z', 1000, 10, 0, 0, 0, 'Cached', 1000, 1000)",
+        params![m_local.as_str(), acct.as_str(), t_local.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO local_drafts (draft_id, account_id, thread_id, draft_kind, updated_at, updated_at_ms) \
+         VALUES ('draft-append-loser', ?1, ?2, 'QuickReply', '2026-12-01T00:00:00Z', 1000)",
+        params![acct.as_str(), t_local.as_str()],
+    )
+    .unwrap();
+    let m2_move_op = insert_op(
+        &conn,
+        &acct,
+        &m_bound,
+        "move_to_trash",
+        (Some("Sent"), Some(9), None),
+    );
+    let append_dup = insert_append_op(&conn, &m_local, "DUP-SENT@example.com");
+
+    let out3 = store
+        .complete_append_to_sent(
+            &acct,
+            append_dup,
+            String::from("Sent"),
+            Some(9),
+            None,
+            Some(88),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out3,
+        ConfirmMoveOutcome {
+            resolved: true,
+            pruned: Some(m_local.clone()),
+            rebound_earlier_ops: true,
+            merged_thread: Some(ThreadMergeRecord {
+                account_id: acct.clone(),
+                surviving_thread_id: t_bound.clone(),
+                merged_thread_ids: vec![t_local.clone()],
+            }),
+        }
+    );
+    assert!(
+        exists(&conn, "pending_ops", "op_seq", &m2_move_op.to_string()),
+        "append completion must not supersede m2's earlier move op"
+    );
+    assert_eq!(
+        op_coords(&conn, m2_move_op),
+        (Some(String::from("Sent")), Some(9), Some(88))
+    );
+    let reparented_tid: Option<String> = conn
+        .query_row(
+            "SELECT thread_id FROM local_drafts WHERE draft_id = 'draft-append-loser'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reparented_tid.as_deref(), Some(t_bound.as_str()));
+
+    // Case 4: `dest_uid` UNIQUE guard and `existing_dest_uid` mismatched `rfc_id` both detach `m1`
+    // without touching the unrelated occupant `m_bound` at UID 88.
+    let t_other = ThreadId::new_v7();
+    let m_other = MessageId::new_v7();
+    conn.execute(
+        "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+            latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, 'S', 'P', '2026-12-01T10:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+        params![t_other.as_str(), acct.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (message_id, account_id, thread_id, standard_folder, \
+            remote_folder_name, uidvalidity, uid, rfc_message_id, from_name, from_address, \
+            subject, snippet, received_at, received_at_ms, size_bytes, is_unread, is_starred, \
+            has_attachments, body_state, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, ?3, 'sent', NULL, NULL, NULL, 'different@example.com', 'Me', 'me@example.test', \
+            'S', 'P', '2026-12-01T10:00:00Z', 1000, 10, 0, 0, 0, 'Cached', 1000, 1000)",
+        params![m_other.as_str(), acct.as_str(), t_other.as_str()],
+    )
+    .unwrap();
+    let append_unique_guard = insert_append_op(&conn, &m_other, "different@example.com");
+    let out4a = store
+        .complete_append_to_sent(
+            &acct,
+            append_unique_guard,
+            String::from("Sent"),
+            Some(9),
+            Some(88),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out4a,
+        ConfirmMoveOutcome {
+            resolved: false,
+            pruned: None,
+            rebound_earlier_ops: false,
+            merged_thread: None,
+        }
+    );
+    assert_eq!(
+        msg_coords(&conn, &m_other),
+        (Some(String::from("Sent")), Some(9), None),
+        "UNIQUE collision on different rfc_id detaches m1 cleanly"
+    );
+    assert_eq!(
+        msg_coords(&conn, &m_bound.id),
+        (Some(String::from("Sent")), Some(9), Some(88)),
+        "unrelated occupant stays intact"
+    );
+
+    let append_mismatched_existing = insert_append_op(&conn, &m_other, "different@example.com");
+    let out4b = store
+        .complete_append_to_sent(
+            &acct,
+            append_mismatched_existing,
+            String::from("Sent"),
+            Some(9),
+            None,
+            Some(88),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out4b,
+        ConfirmMoveOutcome {
+            resolved: false,
+            pruned: None,
+            rebound_earlier_ops: false,
+            merged_thread: None,
+        }
+    );
+    assert_eq!(
+        msg_coords(&conn, &m_other),
+        (Some(String::from("Sent")), Some(9), None)
+    );
+
+    // Case 4c: missing `existing_dest_uid` row (e.g. concurrently deleted) detaches cleanly.
+    let append_missing_existing = insert_append_op(&conn, &m_other, "different@example.com");
+    let out4c = store
+        .complete_append_to_sent(
+            &acct,
+            append_missing_existing,
+            String::from("Sent"),
+            Some(9),
+            None,
+            Some(999),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out4c,
+        ConfirmMoveOutcome {
+            resolved: false,
+            pruned: None,
+            rebound_earlier_ops: false,
+            merged_thread: None,
+        }
+    );
+    assert_eq!(
+        msg_coords(&conn, &m_other),
+        (Some(String::from("Sent")), Some(9), None)
+    );
+
+    // Case 5: Fallback never overwrites or detaches an already-bound `m1` (same-folder missing,
+    // different-folder same-uidvalidity missing, or collision), and `rebind_local_sent_null_ops_sync`
+    // leaves ops detached in another folder untouched.
+    let t_bound_fb = ThreadId::new_v7();
+    let m_bound_fb = Seed {
+        id: MessageId::new_v7(),
+        folder: "trash",
+        remote: "Trash",
+        uidvalidity: 9,
+        uid: 77,
+        rfc: Some("already-bound-fb@example.com"),
+    };
+    seed(&conn, &acct, &t_bound_fb, &[&m_bound_fb]);
+    let append_fb_diff = insert_append_op(&conn, &m_bound_fb.id, "already-bound-fb@example.com");
+    let out5a = store
+        .complete_append_to_sent(
+            &acct,
+            append_fb_diff,
+            String::from("Sent"),
+            Some(9),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out5a.resolved);
+    assert_eq!(
+        msg_coords(&conn, &m_bound_fb.id),
+        (Some(String::from("Trash")), Some(9), Some(77)),
+        "different-folder bound row must stay intact under missing fallback"
+    );
+    let append_fb_coll = insert_append_op(&conn, &m_bound_fb.id, "already-bound-fb@example.com");
+    let out5b = store
+        .complete_append_to_sent(
+            &acct,
+            append_fb_coll,
+            String::from("Sent"),
+            Some(9),
+            Some(88),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out5b.resolved);
+    assert_eq!(
+        msg_coords(&conn, &m_bound_fb.id),
+        (Some(String::from("Trash")), Some(9), Some(77)),
+        "collision fallback must not detach an already-bound row"
+    );
+    let fb_folder: String = conn
+        .query_row(
+            "SELECT standard_folder FROM messages WHERE message_id = ?1",
+            params![m_bound_fb.id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fb_folder, "trash", "pending folder preserved on fallback");
+
+    // Rebind folder guard: another-folder detached op stays untouched while NULL-folder op rebinds.
+    let t_scope = ThreadId::new_v7();
+    let m_scope = MessageId::new_v7();
+    conn.execute(
+        "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+            latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, 'S', 'P', '2026-12-01T10:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+        params![t_scope.as_str(), acct.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (message_id, account_id, thread_id, standard_folder, \
+            remote_folder_name, uidvalidity, uid, rfc_message_id, from_name, from_address, \
+            subject, snippet, received_at, received_at_ms, size_bytes, is_unread, is_starred, \
+            has_attachments, body_state, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, ?3, 'sent', NULL, NULL, NULL, 'scope@example.com', 'Me', 'me@example.test', \
+            'S', 'P', '2026-12-01T10:00:00Z', 1000, 10, 0, 0, 0, 'Cached', 1000, 1000)",
+        params![m_scope.as_str(), acct.as_str(), t_scope.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, 'Trash', 400, NULL, 'scope@example.com', 'set_starred', 'true', 1000)",
+        params![acct.as_str(), m_scope.as_str()],
+    )
+    .unwrap();
+    let other_folder_op = conn.last_insert_rowid();
+    let append_scope = insert_append_op(&conn, &m_scope, "scope@example.com");
+    let out5c = store
+        .complete_append_to_sent(
+            &acct,
+            append_scope,
+            String::from("Sent"),
+            Some(9),
+            Some(91),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out5c.resolved);
+    assert!(!out5c.rebound_earlier_ops);
+    assert_eq!(
+        op_coords(&conn, other_folder_op),
+        (Some(String::from("Trash")), Some(400), None),
+        "op detached in another folder must not be rewritten back to Sent"
+    );
+
+    // Case 6: `keep_m1 == true` collapse when local Sent `m1` has a cached non-inline attachment.
+    let t_att_local = ThreadId::new_v7();
+    let t_att_remote = ThreadId::new_v7();
+    let m_att_local = MessageId::new_v7();
+    let m_att_remote = Seed {
+        id: MessageId::new_v7(),
+        folder: "sent",
+        remote: "Sent",
+        uidvalidity: 9,
+        uid: 92,
+        rfc: Some("att-dup@example.com"),
+    };
+    seed(&conn, &acct, &t_att_remote, &[&m_att_remote]);
+    conn.execute(
+        "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+            latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, 'S', 'P', '2026-12-01T10:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+        params![t_att_local.as_str(), acct.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (message_id, account_id, thread_id, standard_folder, \
+            remote_folder_name, uidvalidity, uid, rfc_message_id, from_name, from_address, \
+            subject, snippet, received_at, received_at_ms, size_bytes, is_unread, is_starred, \
+            has_attachments, body_state, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, ?3, 'sent', NULL, NULL, NULL, 'att-dup@example.com', 'Me', 'me@example.test', \
+            'S', 'P', '2026-12-01T10:00:00Z', 1000, 10, 0, 0, 1, 'Cached', 1000, 1000)",
+        params![m_att_local.as_str(), acct.as_str(), t_att_local.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO attachments (attachment_id, account_id, message_id, content_id, filename, \
+            mime_type, size_bytes, is_inline, blob_uuid, blob_state, imap_section) \
+         VALUES ('01900000-0000-7000-8000-000000000901', ?1, ?2, NULL, 'doc.pdf', \
+            'application/pdf', 12, 0, 'blob-1', 'Cached', NULL)",
+        params![acct.as_str(), m_att_local.as_str()],
+    )
+    .unwrap();
+    let append_keep_m1 = insert_append_op(&conn, &m_att_local, "att-dup@example.com");
+    let out6 = store
+        .complete_append_to_sent(
+            &acct,
+            append_keep_m1,
+            String::from("Sent"),
+            Some(9),
+            None,
+            Some(92),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out6.pruned, Some(m_att_remote.id.clone()));
+    assert_eq!(
+        msg_coords(&conn, &m_att_local),
+        (Some(String::from("Sent")), Some(9), Some(92))
+    );
+    assert!(!exists(
+        &conn,
+        "messages",
+        "message_id",
+        m_att_remote.id.as_str()
+    ));
+
+    drop(conn);
+    store.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn adopt_local_sent_ignores_append_to_sent_and_scopes_null_op_folder() {
+    let (root, store, acct, conn) = open_with_account("adopt-local-sent-guards").await;
+
+    let seed_local = |tid: &ThreadId, mid: &MessageId, rfc: &str| {
+        conn.execute(
+            "INSERT INTO threads (thread_id, account_id, subject, snippet, latest_message_at, \
+                latest_message_at_ms, is_unread, is_starred, message_count, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'S', 'P', '2026-12-01T10:00:00Z', 1000, 0, 0, 1, 1000, 1000)",
+            params![tid.as_str(), acct.as_str()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (message_id, account_id, thread_id, standard_folder, \
+                remote_folder_name, uidvalidity, uid, rfc_message_id, from_name, from_address, \
+                subject, snippet, received_at, received_at_ms, size_bytes, is_unread, is_starred, \
+                has_attachments, body_state, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, 'sent', NULL, NULL, NULL, ?4, 'Me', 'me@example.test', \
+                'S', 'P', '2026-12-01T10:00:00Z', 1000, 10, 0, 0, 0, 'Cached', 1000, 1000)",
+            params![mid.as_str(), acct.as_str(), tid.as_str(), rfc],
+        )
+        .unwrap();
+    };
+
+    // Case A: only `append_to_sent` queued -> adopts server flags, keeps append coords NULL,
+    // and returns `rebound_pending_ops == false`.
+    let t_only = ThreadId::new_v7();
+    let m_only = MessageId::new_v7();
+    seed_local(&t_only, &m_only, "adopt-append-only@example.com");
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, outbox_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, NULL, NULL, NULL, 'adopt-append-only@example.com', \
+            '01900000-0000-7000-8000-000000000801', 'append_to_sent', '', 1000)",
+        params![acct.as_str(), m_only.as_str()],
+    )
+    .unwrap();
+    let append_only_seq = conn.last_insert_rowid();
+
+    let parsed_only = parse_imap_message(
+        &RawImapMessage {
+            standard_folder: StandardFolder::Sent,
+            remote_folder_name: String::from("Sent"),
+            uidvalidity: 15,
+            uid: 301,
+            internal_date_ms: Some(2000),
+            size_bytes: 64,
+            is_unread: true,
+            is_starred: true,
+            bodystructure_json: None,
+            raw_bytes: b"From: me@example.test\r\nSubject: S\r\nMessage-ID: <adopt-append-only@example.com>\r\n\r\nBody\r\n".to_vec(),
+            header_only: false,
+        },
+        2000,
+    );
+    let outcome_a = store
+        .ingest_parsed_messages(&acct, vec![parsed_only])
+        .await
+        .unwrap();
+    assert!(
+        !outcome_a.rebound_pending_ops,
+        "append_to_sent alone must not trigger rebound_pending_ops"
+    );
+    assert_eq!(
+        op_coords(&conn, append_only_seq),
+        (None, None, None),
+        "append_to_sent must retain NULL coords"
+    );
+    let flags_a: (i64, i64) = conn
+        .query_row(
+            "SELECT is_unread, is_starred FROM messages WHERE message_id = ?1",
+            params![m_only.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        flags_a,
+        (1, 1),
+        "server flags applied when only append_to_sent is queued"
+    );
+
+    // Case B: `append_to_sent` + `set_starred` (NULL folder) + Trash-detached op -> rebounds
+    // only `set_starred`, keeps local flags/folder, leaves `append_to_sent` and Trash op untouched.
+    let t_both = ThreadId::new_v7();
+    let m_both = MessageId::new_v7();
+    seed_local(&t_both, &m_both, "adopt-both@example.com");
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, outbox_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, NULL, NULL, NULL, 'adopt-both@example.com', \
+            '01900000-0000-7000-8000-000000000802', 'append_to_sent', '', 1000)",
+        params![acct.as_str(), m_both.as_str()],
+    )
+    .unwrap();
+    let append_both_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, NULL, NULL, NULL, 'adopt-both@example.com', 'set_starred', 'true', 1000)",
+        params![acct.as_str(), m_both.as_str()],
+    )
+    .unwrap();
+    let star_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, ?2, 'Trash', 400, NULL, 'adopt-both@example.com', 'set_read', 'true', 1000)",
+        params![acct.as_str(), m_both.as_str()],
+    )
+    .unwrap();
+    let trash_detached_seq = conn.last_insert_rowid();
+
+    let parsed_both = parse_imap_message(
+        &RawImapMessage {
+            standard_folder: StandardFolder::Sent,
+            remote_folder_name: String::from("Sent"),
+            uidvalidity: 15,
+            uid: 302,
+            internal_date_ms: Some(2000),
+            size_bytes: 64,
+            is_unread: true,
+            is_starred: false,
+            bodystructure_json: None,
+            raw_bytes: b"From: me@example.test\r\nSubject: S\r\nMessage-ID: <adopt-both@example.com>\r\n\r\nBody\r\n".to_vec(),
+            header_only: false,
+        },
+        2000,
+    );
+    let outcome_b = store
+        .ingest_parsed_messages(&acct, vec![parsed_both])
+        .await
+        .unwrap();
+    assert!(outcome_b.rebound_pending_ops);
+    assert_eq!(op_coords(&conn, append_both_seq), (None, None, None));
+    assert_eq!(
+        op_coords(&conn, star_seq),
+        (Some(String::from("Sent")), Some(15), Some(302))
+    );
+    assert_eq!(
+        op_coords(&conn, trash_detached_seq),
+        (Some(String::from("Trash")), Some(400), None),
+        "Trash-detached op must not be rewritten to Sent"
+    );
+    let flags_b: (i64, i64) = conn
+        .query_row(
+            "SELECT is_unread, is_starred FROM messages WHERE message_id = ?1",
+            params![m_both.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        flags_b,
+        (0, 0),
+        "local flags preserved while triage ops are pending"
+    );
+
+    drop(conn);
+    store.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
