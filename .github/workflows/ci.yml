@@ -16,7 +16,7 @@ jobs:
     name: Linux render tests and release audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Render unit tests
         run: cargo test -p mail-render --lib
@@ -27,7 +27,7 @@ jobs:
     name: Windows workspace tests, deny, and package
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-deny
       - name: Workspace tests
