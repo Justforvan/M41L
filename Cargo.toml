@@ -46,7 +46,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.7"
 uuid = { version = "1.29.3", features = ["v4", "v7"] }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_Foundation",
