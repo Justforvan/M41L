@@ -239,15 +239,13 @@ async fn expunge_from_trash_keeps_durable_pending_ops_protects_sync_and_cascades
     let tombstone_count: i64 = store
         .read_pool()
         .read("check_no_tombstones_for_bound_expunge", |conn| {
-            conn.query_row("SELECT COUNT(*) FROM sent_expunge_tombstones", [], |r| {
-                r.get(0)
-            })
+            conn.query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
         })
         .await
         .expect("count tombstones");
     assert_eq!(
         tombstone_count, 0,
-        "expunging bound Trash messages must not write sent_expunge_tombstones"
+        "expunging bound Trash messages must not write expunge_tombstones"
     );
 
     // 4. Account deletion cascades and cleans all pending_ops rows.
@@ -372,5 +370,141 @@ async fn core_handle_triage_thread_emits_mailbox_updated_and_purges_expunged_blo
     assert_eq!(sig, RefreshSignal::MailboxUpdated(acct.account_id.clone()));
 
     core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn expunge_from_trash_records_folder_scoped_tombstones_only_for_uidless_sent_and_trash() {
+    let (root, paths) = temp_paths("triage-expunge-tombstones");
+    let store = SqliteStore::open(paths).await.expect("open store");
+    let acct_id = AccountId::new_v7();
+    let tid = ThreadId::new_v7();
+
+    let a = acct_id.clone();
+    let t = tid.clone();
+    store
+        .write_immediate("seed_tombstone_cases", move |conn| {
+            insert_test_account(conn, a.as_str())?;
+            for (std_folder, remote_name) in [
+                ("inbox", "INBOX"),
+                ("sent", "Sent"),
+                ("trash", "Trash"),
+                ("archive", "Archive"),
+            ] {
+                conn.execute(
+                    "INSERT INTO folder_mappings ( \
+                        account_id, standard_folder, remote_folder_name, source, updated_at_ms \
+                     ) VALUES (?1, ?2, ?3, 'special_use', 1000)",
+                    params![a.as_str(), std_folder, remote_name],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO threads ( \
+                    thread_id, account_id, subject, snippet, latest_message_at, \
+                    latest_message_at_ms, is_unread, is_starred, message_count, \
+                    created_at_ms, updated_at_ms \
+                 ) VALUES (?1, ?2, 'S', 'P', '2026-12-01T10:00:00Z', 1000, 0, 0, 6, 1000, 1000)",
+                params![t.as_str(), a.as_str()],
+            )?;
+            let rows = [
+                (None, None, None, Some("  Local-Sent@Example.Test  ")),
+                (
+                    Some("Sent"),
+                    Some(300_i64),
+                    None,
+                    Some("Detached-Sent@Example.Test"),
+                ),
+                (
+                    Some("Trash"),
+                    None,
+                    None,
+                    Some("Detached-Trash@Example.Test"),
+                ),
+                (
+                    Some("INBOX"),
+                    None,
+                    None,
+                    Some("Detached-Inbox@Example.Test"),
+                ),
+                (Some("Trash"), Some(400_i64), None, Some("   ")),
+                (
+                    Some("Trash"),
+                    Some(400_i64),
+                    Some(10_i64),
+                    Some("Bound-Trash@Example.Test"),
+                ),
+            ];
+            for (idx, (remote, uv, uid, rfc)) in rows.into_iter().enumerate() {
+                let mid = MessageId::new_v7();
+                conn.execute(
+                    "INSERT INTO messages ( \
+                        message_id, account_id, thread_id, standard_folder, remote_folder_name, \
+                        uidvalidity, uid, rfc_message_id, from_name, from_address, subject, \
+                        snippet, received_at, received_at_ms, size_bytes, is_unread, is_starred, \
+                        has_attachments, body_state, created_at_ms, updated_at_ms \
+                     ) VALUES ( \
+                        ?1, ?2, ?3, 'trash', ?4, ?5, ?6, ?7, 'Me', 'me@example.test', 'S', 'P', \
+                        '2026-12-01T10:00:00Z', ?8, 32, 0, 0, 0, 'Cached', 1000, 1000 \
+                     )",
+                    params![
+                        mid.as_str(),
+                        a.as_str(),
+                        t.as_str(),
+                        remote,
+                        uv,
+                        uid,
+                        rfc,
+                        1000 + idx as i64,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed");
+
+    let (outcome, _) = store
+        .apply_thread_triage(
+            &acct_id,
+            &tid,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await
+        .expect("expunge all");
+    assert_eq!(outcome.affected_messages, 6);
+    assert_eq!(outcome.enqueued_ops, 6);
+
+    let tombstones: Vec<(String, String)> = store
+        .read_pool()
+        .read("read_tombstones", |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT standard_folder, rfc_message_id_lower FROM expunge_tombstones \
+                 ORDER BY standard_folder ASC, rfc_message_id_lower ASC",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .await
+        .expect("read tombstones");
+    assert_eq!(
+        tombstones,
+        vec![
+            (
+                String::from("sent"),
+                String::from("detached-sent@example.test")
+            ),
+            (
+                String::from("sent"),
+                String::from("local-sent@example.test")
+            ),
+            (
+                String::from("trash"),
+                String::from("detached-trash@example.test")
+            ),
+        ]
+    );
+
+    store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);
 }

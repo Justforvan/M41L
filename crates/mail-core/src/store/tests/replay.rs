@@ -358,6 +358,17 @@ async fn cancel_revert_stale_epoch_detach_and_prune_are_scoped() {
     );
     store.complete_pending_op(&acct, mv2).await.unwrap();
 
+    // Detached (`source_uid IS NULL`) ops carrying a stale `expected_uidvalidity` must survive
+    // `cancel_stale_epoch_ops` so they can still rebind or resolve by `rfc_message_id`.
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, NULL, 'INBOX', 1, NULL, 'detached-stale@x', 'expunge', '', 1005)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    let detached_stale_op = conn.last_insert_rowid();
+
     assert_eq!(
         store
             .cancel_stale_epoch_ops(&acct, "INBOX", 2)
@@ -365,6 +376,15 @@ async fn cancel_revert_stale_epoch_detach_and_prune_are_scoped() {
             .unwrap(),
         1
     );
+    assert_eq!(
+        op_coords(&conn, detached_stale_op),
+        (Some(String::from("INBOX")), Some(1), None),
+        "detached source_uid IS NULL op must not be deleted by cancel_stale_epoch_ops"
+    );
+    store
+        .complete_pending_op(&acct, detached_stale_op)
+        .await
+        .unwrap();
     assert_eq!(
         msg_coords(&conn, &stale.id),
         (Some(String::from("INBOX")), None, None),
@@ -995,6 +1015,13 @@ async fn confirm_move_collapse_handles_unconfounded_flags_chained_moves_attachme
     assert!(exists(&conn, "attachments", "attachment_id", "att-m1"));
 
     // Case 4 (BH-4/VG-O1/ECH-1 message_id IS NULL substring-collision guard):
+    conn.execute(
+        "INSERT OR REPLACE INTO folder_mappings ( \
+            account_id, standard_folder, remote_folder_name, source, updated_at_ms \
+         ) VALUES (?1, 'trash', 'Trash', 'special_use', 1000)",
+        params![acct.as_str()],
+    )
+    .unwrap();
     let t4 = ThreadId::new_v7();
     let unrelated = Seed {
         id: MessageId::new_v7(),
@@ -1043,6 +1070,19 @@ async fn confirm_move_collapse_handles_unconfounded_flags_chained_moves_attachme
         op_coords(&conn, op_null_expunge),
         (Some(String::from("Trash")), Some(9), None),
         "chained expunge must not target unrelated UID 77"
+    );
+    let trash_tomb_case4: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM expunge_tombstones \
+             WHERE account_id = ?1 AND standard_folder = 'trash' \
+               AND rfc_message_id_lower = 'foo@example.com'",
+            params![acct.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        trash_tomb_case4, 1,
+        "detaching a chained message_id IS NULL expunge op onto mapped Trash must upsert a 'trash' tombstone"
     );
     store
         .complete_pending_op(&acct, op_null_expunge)
@@ -2393,12 +2433,18 @@ async fn detached_rebind_and_already_bound_guard_ignore_append_to_sent_and_scope
         "non-append op alongside append_to_sent must keep already-bound local flags protected"
     );
 
-    // Case D: `bind_orphaned_sent_expunge_ops` binds a mixed `(NULL, NULL, NULL)` +
-    // `(Some("Sent"), Some(uv), None)` pair while leaving other-folder ops untouched and clearing
-    // the matched tombstone.
+    // Case D: `bind_orphaned_expunge_ops` scopes binding and tombstone clearing by folder:
+    // `Some(Sent)` binds `(NULL | 'Sent')` and clears `'sent'` only; `Some(Trash)` binds `'Trash'`
+    // only and clears `'trash'` only; `None` binds `'INBOX'` only without touching tombstones or
+    // `NULL`-folder Sent ops.
     conn.execute(
-        "INSERT INTO sent_expunge_tombstones (account_id, rfc_message_id_lower, created_at_ms) \
-         VALUES (?1, 'mixed-orphan@x', 1000)",
+        "INSERT INTO expunge_tombstones ( \
+            account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+         ) VALUES \
+            (?1, 'sent', 'mixed-orphan@x', 1000), \
+            (?1, 'trash', 'mixed-orphan@x', 1000), \
+            (?1, 'sent', 'inbox-orphan@x', 1000), \
+            (?1, 'trash', 'inbox-orphan@x', 1000)",
         params![acct.as_str()],
     )
     .unwrap();
@@ -2427,11 +2473,20 @@ async fn detached_rebind_and_already_bound_guard_ignore_append_to_sent_and_scope
     .unwrap();
     let orphan_expunge_trash = conn.last_insert_rowid();
 
-    let canonical = store
-        .bind_orphaned_sent_expunge_ops(&acct, "Sent", 15, 410, "mixed-orphan@x")
+    let (canonical, rebound_earlier_sent) = store
+        .bind_orphaned_expunge_ops(
+            &acct,
+            orphan_move,
+            "Sent",
+            15,
+            410,
+            "mixed-orphan@x",
+            Some(StandardFolder::Sent),
+        )
         .await
         .unwrap();
     assert_eq!(canonical, "Sent");
+    assert!(!rebound_earlier_sent);
     assert_eq!(
         op_coords(&conn, orphan_move),
         (Some(String::from("Sent")), Some(15), Some(410))
@@ -2445,15 +2500,262 @@ async fn detached_rebind_and_already_bound_guard_ignore_append_to_sent_and_scope
         (Some(String::from("Trash")), Some(400), None),
         "other-folder orphaned expunge op must not be rewritten to Sent"
     );
-    let remaining_tombstones: i64 = conn
+    let sent_tombstones: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sent_expunge_tombstones \
-             WHERE account_id = ?1 AND rfc_message_id_lower = 'mixed-orphan@x'",
+            "SELECT COUNT(*) FROM expunge_tombstones \
+             WHERE account_id = ?1 AND standard_folder = 'sent' \
+               AND rfc_message_id_lower = 'mixed-orphan@x'",
             params![acct.as_str()],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(remaining_tombstones, 0);
+    assert_eq!(sent_tombstones, 0);
+    let trash_tombstones_after_sent: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM expunge_tombstones \
+             WHERE account_id = ?1 AND standard_folder = 'trash' \
+               AND rfc_message_id_lower = 'mixed-orphan@x'",
+            params![acct.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        trash_tombstones_after_sent, 1,
+        "Sent bind must not delete matching Trash tombstone"
+    );
+
+    // Trash bind rewrites only `source_remote_folder = 'Trash'` (not NULL) and clears only 'trash'.
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, NULL, NULL, NULL, NULL, 'Mixed-Orphan@X', 'expunge', '', 1003)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    let orphan_null_after_sent = conn.last_insert_rowid();
+    let (canonical_trash, rebound_earlier_trash) = store
+        .bind_orphaned_expunge_ops(
+            &acct,
+            orphan_expunge_trash,
+            "Trash",
+            400,
+            420,
+            "mixed-orphan@x",
+            Some(StandardFolder::Trash),
+        )
+        .await
+        .unwrap();
+    assert_eq!(canonical_trash, "Trash");
+    assert!(!rebound_earlier_trash);
+    assert_eq!(
+        op_coords(&conn, orphan_expunge_trash),
+        (Some(String::from("Trash")), Some(400), Some(420))
+    );
+    assert_eq!(
+        op_coords(&conn, orphan_null_after_sent),
+        (None, None, None),
+        "Trash bind must leave NULL-folder Sent ops untouched"
+    );
+    let trash_tombstones_after_trash: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM expunge_tombstones \
+             WHERE account_id = ?1 AND standard_folder = 'trash' \
+               AND rfc_message_id_lower = 'mixed-orphan@x'",
+            params![acct.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(trash_tombstones_after_trash, 0);
+
+    // `None` bind (e.g. INBOX) binds only canonical INBOX ops, reports `rebound_earlier = true`
+    // when invoked from the later expunge op, and leaves NULL ops + tombstones intact.
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, NULL, 'INBOX', NULL, NULL, 'Inbox-Orphan@X', 'move_to_trash', '', 1004)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    let inbox_orphan_move = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, NULL, 'inbox', NULL, NULL, 'Inbox-Orphan@X', 'expunge', '', 1005)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    let inbox_orphan_expunge = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, message_id, source_remote_folder, \
+            expected_uidvalidity, source_uid, rfc_message_id, op_type, payload, created_at_ms) \
+         VALUES (?1, NULL, NULL, NULL, NULL, 'Inbox-Orphan@X', 'move_to_trash', '', 1006)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    let inbox_same_rfc_null = conn.last_insert_rowid();
+    let (canonical_inbox, rebound_earlier_inbox) = store
+        .bind_orphaned_expunge_ops(
+            &acct,
+            inbox_orphan_expunge,
+            "inbox",
+            100,
+            50,
+            "inbox-orphan@x",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(canonical_inbox, "INBOX");
+    assert!(
+        rebound_earlier_inbox,
+        "binding from later expunge op must report rebound_earlier = true for earlier move_to_trash"
+    );
+    assert_eq!(
+        op_coords(&conn, inbox_orphan_move),
+        (Some(String::from("INBOX")), Some(100), Some(50))
+    );
+    assert_eq!(
+        op_coords(&conn, inbox_orphan_expunge),
+        (Some(String::from("INBOX")), Some(100), Some(50))
+    );
+    assert_eq!(
+        op_coords(&conn, inbox_same_rfc_null),
+        (None, None, None),
+        "INBOX bind must leave NULL-folder Sent ops untouched"
+    );
+    let untouched_tombstones: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM expunge_tombstones \
+             WHERE account_id = ?1 AND rfc_message_id_lower = 'inbox-orphan@x'",
+            params![acct.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        untouched_tombstones, 2,
+        "None tombstone_folder must leave both sent and trash tombstones intact"
+    );
+
+    // Case E: remapping or removing Sent/Trash via `apply_account_preference_update` (and
+    // `persist_folder_discovery`) clears only that folder's `expunge_tombstones`.
+    conn.execute(
+        "INSERT OR REPLACE INTO folder_mappings ( \
+            account_id, standard_folder, remote_folder_name, source, updated_at_ms \
+         ) VALUES \
+            (?1, 'sent', 'Sent', 'special_use', 1000), \
+            (?1, 'trash', 'Trash', 'special_use', 1000)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    store
+        .apply_account_preference_update(
+            &acct,
+            crate::domain::AccountPreferenceUpdate::SetFolderMapping {
+                standard_folder: StandardFolder::Sent,
+                remote_folder_name: Some(String::from("Sent Items")),
+            },
+        )
+        .await
+        .unwrap();
+    let remaining_after_sent_remap: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT standard_folder FROM expunge_tombstones \
+                 WHERE account_id = ?1 ORDER BY standard_folder ASC",
+            )
+            .unwrap();
+        stmt.query_map(params![acct.as_str()], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(
+        remaining_after_sent_remap,
+        vec![String::from("trash")],
+        "remapping Sent must clear only 'sent' tombstones"
+    );
+    store
+        .apply_account_preference_update(
+            &acct,
+            crate::domain::AccountPreferenceUpdate::SetFolderMapping {
+                standard_folder: StandardFolder::Trash,
+                remote_folder_name: None,
+            },
+        )
+        .await
+        .unwrap();
+    let remaining_after_trash_remove: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM expunge_tombstones WHERE account_id = ?1",
+            params![acct.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        remaining_after_trash_remove, 0,
+        "removing Trash mapping must clear 'trash' tombstones"
+    );
+
+    // Also verify `persist_folder_discovery` clears stale tombstones when Sent/Trash changes.
+    conn.execute(
+        "INSERT OR REPLACE INTO folder_mappings ( \
+            account_id, standard_folder, remote_folder_name, source, updated_at_ms \
+         ) VALUES \
+            (?1, 'sent', 'Sent Old', 'special_use', 1000), \
+            (?1, 'trash', 'Trash Keep', 'special_use', 1000)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO expunge_tombstones ( \
+            account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+         ) VALUES \
+            (?1, 'sent', 'disc-sent@x', 1000), \
+            (?1, 'trash', 'disc-trash@x', 1000)",
+        params![acct.as_str()],
+    )
+    .unwrap();
+    store
+        .persist_folder_discovery(
+            &acct,
+            crate::domain::ProviderKind::Custom,
+            vec![
+                crate::sync::folders::RemoteMailbox {
+                    name: String::from("INBOX"),
+                    special_use: None,
+                    selectable: true,
+                },
+                crate::sync::folders::RemoteMailbox {
+                    name: String::from("Sent New"),
+                    special_use: Some(crate::sync::folders::SpecialUse::Sent),
+                    selectable: true,
+                },
+                crate::sync::folders::RemoteMailbox {
+                    name: String::from("Trash Keep"),
+                    special_use: Some(crate::sync::folders::SpecialUse::Trash),
+                    selectable: true,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let remaining_after_discovery: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT standard_folder FROM expunge_tombstones \
+                 WHERE account_id = ?1 ORDER BY standard_folder ASC",
+            )
+            .unwrap();
+        stmt.query_map(params![acct.as_str()], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(
+        remaining_after_discovery,
+        vec![String::from("trash")],
+        "persist_folder_discovery must clear tombstones only for changed/removed Sent/Trash"
+    );
 
     drop(conn);
     store.shutdown().await.unwrap();

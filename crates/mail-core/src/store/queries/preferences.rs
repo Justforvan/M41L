@@ -286,6 +286,25 @@ impl SqliteStore {
                                             &err,
                                         )
                                     })?;
+                                if matches!(
+                                    standard_folder,
+                                    StandardFolder::Sent | StandardFolder::Trash
+                                ) {
+                                    conn.execute(
+                                        "DELETE FROM expunge_tombstones \
+                                         WHERE account_id = ?1 AND standard_folder = ?2",
+                                        rusqlite::params![
+                                            acct_id.as_str(),
+                                            standard_folder.as_db_str()
+                                        ],
+                                    )
+                                    .map_err(|err| {
+                                        CoreError::from_rusqlite(
+                                            "apply_account_preference_update",
+                                            &err,
+                                        )
+                                    })?;
+                                }
                             }
 
                             conn.execute(
@@ -322,6 +341,25 @@ impl SqliteStore {
                                             &err,
                                         )
                                     })?;
+                                if matches!(
+                                    standard_folder,
+                                    StandardFolder::Sent | StandardFolder::Trash
+                                ) {
+                                    conn.execute(
+                                        "DELETE FROM expunge_tombstones \
+                                         WHERE account_id = ?1 AND standard_folder = ?2",
+                                        rusqlite::params![
+                                            acct_id.as_str(),
+                                            standard_folder.as_db_str()
+                                        ],
+                                    )
+                                    .map_err(|err| {
+                                        CoreError::from_rusqlite(
+                                            "apply_account_preference_update",
+                                            &err,
+                                        )
+                                    })?;
+                                }
                             }
                             conn.execute(
                                 "DELETE FROM folder_mappings \

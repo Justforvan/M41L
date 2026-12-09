@@ -17,7 +17,7 @@ use crate::store::fts::{sanitize_fts_body, upsert_message_fts_sync};
 use crate::sync::ingest::{BodyState, ParsedMessage};
 use crate::sync::threading::resolve_thread_candidates;
 
-const SENT_EXPUNGE_TOMBSTONE_TTL_MS: i64 = 7 * 86_400_000;
+const EXPUNGE_TOMBSTONE_TTL_MS: i64 = 7 * 86_400_000;
 
 impl SqliteStore {
     /// Atomically ingests a batch of parsed IMAP messages into `threads`, `messages`,
@@ -38,8 +38,8 @@ impl SqliteStore {
             let mut outcome = IngestOutcome::default();
 
             conn.execute(
-                "DELETE FROM sent_expunge_tombstones WHERE created_at_ms < ?1",
-                rusqlite::params![now_ms.saturating_sub(SENT_EXPUNGE_TOMBSTONE_TTL_MS)],
+                "DELETE FROM expunge_tombstones WHERE created_at_ms < ?1",
+                rusqlite::params![now_ms.saturating_sub(EXPUNGE_TOMBSTONE_TTL_MS)],
             )
             .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
 
@@ -203,37 +203,59 @@ impl SqliteStore {
                     continue;
                 }
 
-                // Suppress late-arriving Sent copies of expunged uid-less local Sent rows: consume
-                // the tombstone, skip insertion, and enqueue concrete remote move+expunge ops.
-                if msg.standard_folder == StandardFolder::Sent
-                    && let Some(norm_rfc) = msg
-                        .rfc_message_id
-                        .as_deref()
-                        .and_then(normalize_rfc_id_key)
+                // Suppress late-arriving Sent or Trash copies of expunged uid-less/detached rows:
+                // consume the folder-scoped tombstone, drop stale orphaned NULL-coord disposal ops,
+                // skip insertion, and enqueue concrete remote disposal ops.
+                if matches!(
+                    msg.standard_folder,
+                    StandardFolder::Sent | StandardFolder::Trash
+                ) && let Some(norm_rfc) = msg
+                    .rfc_message_id
+                    .as_deref()
+                    .and_then(normalize_rfc_id_key)
                 {
                     let consumed = conn
                         .execute(
-                            "DELETE FROM sent_expunge_tombstones \
-                             WHERE account_id = ?1 AND rfc_message_id_lower = ?2",
-                            rusqlite::params![acct_id.as_str(), &norm_rfc],
+                            "DELETE FROM expunge_tombstones \
+                             WHERE account_id = ?1 AND standard_folder = ?2 \
+                               AND rfc_message_id_lower = ?3",
+                            rusqlite::params![
+                                acct_id.as_str(),
+                                msg.standard_folder.as_db_str(),
+                                &norm_rfc,
+                            ],
                         )
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                     if consumed > 0 {
-                        // Drop any stale orphaned NULL-coord disposal ops (e.g. deferred while Sent
-                        // was unselectable) before enqueuing concrete ops so we never double-queue.
-                        conn.execute(
+                        // Drop any stale orphaned NULL-coord disposal ops (e.g. deferred while the
+                        // folder was unselectable) before enqueuing concrete ops so we never double-queue.
+                        let dedup_sql = if msg.standard_folder == StandardFolder::Sent {
                             "DELETE FROM pending_ops \
                              WHERE account_id = ?1 AND message_id IS NULL AND source_uid IS NULL \
                                AND (source_remote_folder IS NULL OR source_remote_folder = ?2) \
                                AND op_type IN ('move_to_trash', 'expunge') \
-                               AND LOWER(TRIM(rfc_message_id)) = ?3",
+                               AND LOWER(TRIM(rfc_message_id)) = ?3"
+                        } else {
+                            "DELETE FROM pending_ops \
+                             WHERE account_id = ?1 AND message_id IS NULL AND source_uid IS NULL \
+                               AND source_remote_folder = ?2 \
+                               AND op_type IN ('move_to_trash', 'expunge') \
+                               AND LOWER(TRIM(rfc_message_id)) = ?3"
+                        };
+                        conn.execute(
+                            dedup_sql,
                             rusqlite::params![acct_id.as_str(), msg.remote_folder_name, &norm_rfc],
                         )
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                         if msg.attachments.iter().any(|att| att.blob_uuid.is_some()) {
                             outcome.orphaned_parsed_ids.push(msg.message_id.clone());
                         }
-                        for op_type in [PendingOpType::MoveToTrash, PendingOpType::Expunge] {
+                        let ops: &[PendingOpType] = if msg.standard_folder == StandardFolder::Sent {
+                            &[PendingOpType::MoveToTrash, PendingOpType::Expunge]
+                        } else {
+                            &[PendingOpType::Expunge]
+                        };
+                        for &op_type in ops {
                             conn.execute(
                                 "INSERT INTO pending_ops ( \
                                     account_id, message_id, source_remote_folder, expected_uidvalidity, \

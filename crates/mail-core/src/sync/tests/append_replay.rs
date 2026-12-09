@@ -1268,8 +1268,9 @@ async fn expunge_local_sent_cancels_append_purges_outbox_and_expunges_immediate_
         assert_eq!(append_ops, 0, "append_to_sent must be deleted on expunge");
         let tombstones: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sent_expunge_tombstones \
-                 WHERE account_id = ?1 AND rfc_message_id_lower = 'cancel-append@example.com'",
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE account_id = ?1 AND standard_folder = 'sent' \
+                   AND rfc_message_id_lower = 'cancel-append@example.com'",
                 rusqlite::params![harness.acct_id.as_str()],
                 |r| r.get(0),
             )
@@ -1289,8 +1290,9 @@ async fn expunge_local_sent_cancels_append_purges_outbox_and_expunges_immediate_
         assert_eq!(pending_count(&conn), 0);
         let tombstones: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sent_expunge_tombstones \
-                 WHERE account_id = ?1 AND rfc_message_id_lower = 'cancel-append@example.com'",
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE account_id = ?1 AND standard_folder = 'sent' \
+                   AND rfc_message_id_lower = 'cancel-append@example.com'",
                 rusqlite::params![harness.acct_id.as_str()],
                 |r| r.get(0),
             )
@@ -1347,8 +1349,9 @@ async fn expunge_local_sent_cancels_append_purges_outbox_and_expunges_immediate_
         assert!(rows_for(&conn, "immediate-copy@example.com").is_empty());
         let tombstones: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sent_expunge_tombstones \
-                 WHERE account_id = ?1 AND rfc_message_id_lower = 'immediate-copy@example.com'",
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE account_id = ?1 AND standard_folder = 'sent' \
+                   AND rfc_message_id_lower = 'immediate-copy@example.com'",
                 rusqlite::params![harness.acct_id.as_str()],
                 |r| r.get(0),
             )
@@ -1438,8 +1441,8 @@ async fn expunge_local_sent_late_remote_copy_suppresses_cleans_inline_blobs_and_
         assert_eq!(inbox_rows, 1, "INBOX copy must stay inserted");
         let tombstones: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sent_expunge_tombstones \
-                 WHERE rfc_message_id_lower = 'late-sent@example.com'",
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE standard_folder = 'sent' AND rfc_message_id_lower = 'late-sent@example.com'",
                 [],
                 |r| r.get(0),
             )
@@ -1568,9 +1571,7 @@ async fn expunge_local_sent_late_remote_copy_suppresses_cleans_inline_blobs_and_
             "unrelated INBOX copy must remain intact"
         );
         let tombstones: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sent_expunge_tombstones", [], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tombstones, 0, "consumed tombstone must be deleted");
     }
@@ -1646,8 +1647,8 @@ async fn expunge_local_sent_error_paths_unselectable_defers_transport_aborts_and
         assert_eq!(pending_count(&conn), 2, "unselectable Sent must defer ops");
         let tombstones: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sent_expunge_tombstones \
-                 WHERE rfc_message_id_lower = 'err-sent@example.com'",
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE standard_folder = 'sent' AND rfc_message_id_lower = 'err-sent@example.com'",
                 [],
                 |r| r.get(0),
             )
@@ -1774,8 +1775,9 @@ async fn expunge_local_sent_error_paths_unselectable_defers_transport_aborts_and
         conn.execute("DELETE FROM pending_ops", []).unwrap();
         let stale_ts = Timestamp::now().as_millisecond() - (7 * 86_400_000 + 60_000);
         conn.execute(
-            "INSERT OR REPLACE INTO sent_expunge_tombstones (account_id, rfc_message_id_lower, created_at_ms) \
-             VALUES (?1, 'stale-tombstone@example.com', ?2)",
+            "INSERT OR REPLACE INTO expunge_tombstones ( \
+                account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+             ) VALUES (?1, 'sent', 'stale-tombstone@example.com', ?2)",
             rusqlite::params![harness.acct_id.as_str(), stale_ts],
         )
         .unwrap();
@@ -1800,7 +1802,7 @@ async fn expunge_local_sent_error_paths_unselectable_defers_transport_aborts_and
         );
         let stale_left: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sent_expunge_tombstones \
+                "SELECT COUNT(*) FROM expunge_tombstones \
                  WHERE rfc_message_id_lower = 'stale-tombstone@example.com'",
                 [],
                 |r| r.get(0),
@@ -1848,8 +1850,9 @@ async fn expunge_local_sent_error_paths_unselectable_defers_transport_aborts_and
         );
         let tombstones: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sent_expunge_tombstones \
-                 WHERE account_id = ?1 AND rfc_message_id_lower = 'unmapped-sent@example.com'",
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE account_id = ?1 AND standard_folder = 'sent' \
+                   AND rfc_message_id_lower = 'unmapped-sent@example.com'",
                 rusqlite::params![unmapped.acct_id.as_str()],
                 |r| r.get(0),
             )
@@ -1861,4 +1864,1328 @@ async fn expunge_local_sent_error_paths_unselectable_defers_transport_aborts_and
     }
 
     unmapped.finish().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_detached_row(
+    harness: &Harness,
+    tid: &ThreadId,
+    mid: &MessageId,
+    standard_folder: StandardFolder,
+    remote_folder_name: Option<&str>,
+    uidvalidity: Option<u32>,
+    rfc: Option<&str>,
+    subj: &str,
+) {
+    let conn = harness.db();
+    let now = Timestamp::now();
+    conn.execute(
+        "INSERT INTO threads (
+            thread_id, account_id, subject, snippet, latest_message_at, latest_message_at_ms,
+            is_unread, is_starred, message_count, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, 'P', ?4, ?5, 0, 0, 1, ?5, ?5)",
+        rusqlite::params![
+            tid.as_str(),
+            harness.acct_id.as_str(),
+            subj,
+            now.to_string(),
+            now.as_millisecond()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (
+            message_id, account_id, thread_id, standard_folder, remote_folder_name,
+            uidvalidity, uid, rfc_message_id, from_name, from_address, subject, snippet,
+            received_at, received_at_ms, size_bytes, is_unread, is_starred,
+            has_attachments, body_state, created_at_ms, updated_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 'Me', 'me@example.com', ?8, 'P',
+            ?9, ?10, 32, 0, 0, 0, 'Cached', ?10, ?10
+         )",
+        rusqlite::params![
+            mid.as_str(),
+            harness.acct_id.as_str(),
+            tid.as_str(),
+            standard_folder.as_db_str(),
+            remote_folder_name,
+            uidvalidity,
+            rfc,
+            subj,
+            now.to_string(),
+            now.as_millisecond()
+        ],
+    )
+    .unwrap();
+}
+
+fn mock_inline_png_msg(uid: u32, rfc_id: &str, subject: &str, now_ms: i64) -> MockMessage {
+    let header = format!(
+        "From: Me <me@example.com>\r\n\
+         To: to@example.com\r\n\
+         Subject: {subject}\r\n\
+         Message-ID: <{rfc_id}>\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/related; boundary=\"b1\"\r\n\r\n"
+    );
+    let full = format!(
+        "{header}--b1\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\r\n\
+         <p>Hi <img src=\"cid:logo@example.com\"></p>\r\n\
+         --b1\r\n\
+         Content-Type: image/png; name=\"logo.png\"\r\n\
+         Content-Disposition: inline; filename=\"logo.png\"\r\n\
+         Content-ID: <logo@example.com>\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n\
+         iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\r\n\
+         --b1--\r\n"
+    );
+    MockMessage {
+        uid,
+        internal_date_ms: now_ms,
+        size_bytes: full.len() as u64,
+        is_unread: false,
+        is_starred: false,
+        bodystructure: String::from("(\"TEXT\" \"HTML\")"),
+        header_bytes: header.as_bytes().to_vec(),
+        rfc822_bytes: full.into_bytes(),
+    }
+}
+
+#[tokio::test]
+async fn expunge_detached_sent_immediate_late_and_error_paths() {
+    use crate::domain::ThreadTriageAction;
+
+    let mut state = mock_state(Vec::new(), false);
+    state.supports_move = true;
+    state.supports_uidplus = true;
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    state.folders.insert(
+        String::from("Trash"),
+        mock_folder(400, Some(SpecialUse::Trash), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "expunge-detached-sent",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+
+    // Seed folder_mappings via an initial empty sync so ExpungeFromTrash sees mapped Sent/Trash.
+    let _ = harness.sync_once().await;
+
+    // A. Detached Sent `(Some("Sent"), Some(SENT_UV), None)` with UID 8 already in remote Sent.
+    let t_imm = ThreadId::new_v7();
+    let m_imm = MessageId::new_v7();
+    let rfc_imm = "Detached-Sent-Imm@Example.com";
+    seed_detached_row(
+        &harness,
+        &t_imm,
+        &m_imm,
+        StandardFolder::Sent,
+        Some("Sent"),
+        Some(SENT_UV),
+        Some(rfc_imm),
+        "Detached Sent A",
+    );
+    harness
+        .triage(
+            rfc_imm,
+            StandardFolder::Sent,
+            ThreadTriageAction::MoveToTrash,
+        )
+        .await;
+    harness
+        .triage(
+            rfc_imm,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+    {
+        let conn = harness.db();
+        let sent_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE account_id = ?1 AND standard_folder = 'sent' \
+                   AND rfc_message_id_lower = 'detached-sent-imm@example.com'",
+                rusqlite::params![harness.acct_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sent_tomb, 1,
+            "detached Sent expunge must write 'sent' tombstone"
+        );
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.folders.get_mut("Sent").unwrap().messages.push(mock_msg(
+            8,
+            Some("detached-sent-imm@example.com"),
+            "Detached Sent A",
+            false,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    let log = harness.ops_log();
+    assert!(
+        log.iter().any(|entry| entry == "UID MOVE 8 Trash"),
+        "detached Sent op must resolve UID 8 and move to Trash: {log:?}"
+    );
+    assert!(
+        log.iter().any(|entry| entry.starts_with("UID EXPUNGE ")),
+        "chained expunge must remove moved copy from Trash: {log:?}"
+    );
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        assert!(rows_for(&conn, "detached-sent-imm@example.com").is_empty());
+        let sent_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE rfc_message_id_lower = 'detached-sent-imm@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sent_tomb, 0,
+            "matched 'sent' tombstone must be cleared on bind"
+        );
+    }
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(g.folders["Sent"].messages.is_empty());
+        assert!(g.folders["Trash"].messages.is_empty());
+    }
+
+    // Blank RFC detached Sent cancels with zero tombstones.
+    let t_blank = ThreadId::new_v7();
+    let m_blank = MessageId::new_v7();
+    seed_detached_row(
+        &harness,
+        &t_blank,
+        &m_blank,
+        StandardFolder::Sent,
+        Some("Sent"),
+        Some(SENT_UV),
+        Some("   "),
+        "Blank RFC Sent",
+    );
+    harness
+        .core
+        .triage_thread(
+            &harness.acct_id,
+            &t_blank,
+            StandardFolder::Sent,
+            ThreadTriageAction::MoveToTrash,
+        )
+        .await
+        .unwrap();
+    harness
+        .core
+        .triage_thread(
+            &harness.acct_id,
+            &t_blank,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await
+        .unwrap();
+    let _ = harness.sync_once().await;
+    {
+        let conn = harness.db();
+        assert_eq!(
+            pending_count(&conn),
+            0,
+            "blank RFC detached Sent must cancel"
+        );
+        let tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tombs, 0, "blank RFC must write zero tombstones");
+    }
+
+    // B. Detached Sent with late remote arrival (plus unselectable defer & transport FIFO abort).
+    let t_late = ThreadId::new_v7();
+    let m_late = MessageId::new_v7();
+    let rfc_late = "Detached-Sent-Late@Example.com";
+    seed_detached_row(
+        &harness,
+        &t_late,
+        &m_late,
+        StandardFolder::Sent,
+        Some("Sent"),
+        Some(SENT_UV),
+        Some(rfc_late),
+        "Detached Sent B",
+    );
+    harness
+        .triage(
+            rfc_late,
+            StandardFolder::Sent,
+            ThreadTriageAction::MoveToTrash,
+        )
+        .await;
+    harness
+        .triage(
+            rfc_late,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+
+    // Unselectable Sent defers both detached Sent ops.
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.fail_select_folders.insert(String::from("Sent"));
+    }
+    let _ = harness.sync_once().await;
+    assert_eq!(
+        pending_count(&harness.db()),
+        2,
+        "unselectable Sent must defer"
+    );
+
+    // Transport error during resolve_dest_uid aborts FIFO (leaving a trailing valid op queued).
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.fail_select_folders.clear();
+        g.fail_header_search = true;
+        g.folders.get_mut("INBOX").unwrap().messages.push(mock_msg(
+            70,
+            Some("trailing-detached-sent@example.com"),
+            "Trailing",
+            true,
+        ));
+    }
+    let trailing_op_seq: i64 = {
+        let conn = harness.db();
+        conn.execute(
+            "INSERT INTO pending_ops ( \
+                account_id, message_id, source_remote_folder, expected_uidvalidity, source_uid, \
+                rfc_message_id, op_type, payload, created_at_ms \
+             ) VALUES (?1, NULL, 'INBOX', 100, 70, 'trailing-detached-sent@example.com', 'expunge', '', ?2)",
+            rusqlite::params![harness.acct_id.as_str(), Timestamp::now().as_millisecond()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let (status_err, _) = harness.sync_once().await;
+    assert_eq!(status_err.connectivity, SyncConnectivity::Offline);
+    assert_eq!(
+        pending_count(&harness.db()),
+        3,
+        "transport error must abort FIFO and leave both detached Sent ops plus the trailing valid op queued"
+    );
+    {
+        let conn = harness.db();
+        conn.execute(
+            "DELETE FROM pending_ops WHERE op_seq = ?1",
+            rusqlite::params![trailing_op_seq],
+        )
+        .unwrap();
+        let mut g = harness.imap.state.lock().unwrap();
+        g.folders.get_mut("INBOX").unwrap().messages.clear();
+    }
+
+    // Step 3b Unresolved cancels ops while keeping 'sent' tombstone.
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.fail_header_search = false;
+    }
+    let _ = harness.sync_once().await;
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        let tombs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE standard_folder = 'sent' AND rfc_message_id_lower = 'detached-sent-late@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombs, 1, "Unresolved cancel must keep 'sent' tombstone");
+    }
+
+    // Late UID 9 arrives in Sent -> tombstone suppresses, enqueues MoveToTrash+Expunge, follow-up removes it.
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.folders.get_mut("Sent").unwrap().messages.push(mock_msg(
+            9,
+            Some("DETACHED-SENT-LATE@EXAMPLE.COM"),
+            "Detached Sent B",
+            false,
+        ));
+    }
+    let opens_before = harness.imap.state.lock().unwrap().session_opens;
+    harness.set_interval(SyncInterval::Minutes5).await;
+    harness
+        .core
+        .manual_sync(Some(harness.acct_id.clone()))
+        .await
+        .expect("manual sync");
+    harness
+        .wait(|s| s.connectivity == SyncConnectivity::Online && s.pending_ops_count == 0)
+        .await;
+    assert_eq!(
+        harness.imap.state.lock().unwrap().session_opens - opens_before,
+        2,
+        "tombstone intercept + one bounded follow-up cycle"
+    );
+    let log = harness.ops_log();
+    assert!(log.iter().any(|e| e == "UID MOVE 9 Trash"), "{log:?}");
+    assert!(log.iter().any(|e| e.starts_with("UID EXPUNGE ")), "{log:?}");
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        assert!(rows_for(&conn, "detached-sent-late@example.com").is_empty());
+        let tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tombs, 0);
+    }
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(g.folders["Sent"].messages.is_empty());
+        assert!(g.folders["Trash"].messages.is_empty());
+    }
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn expunge_detached_trash_immediate_late_inline_blob_isolation_and_expiry() {
+    use crate::domain::ThreadTriageAction;
+
+    const TRASH_UV: u32 = 400;
+    let mut state = mock_state(Vec::new(), false);
+    state.supports_move = true;
+    state.supports_uidplus = true;
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    state.folders.insert(
+        String::from("Trash"),
+        mock_folder(TRASH_UV, Some(SpecialUse::Trash), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "expunge-detached-trash",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+    let _ = harness.sync_once().await;
+
+    // A. Detached Trash `(Some("Trash"), Some(TRASH_UV), None)` with UID 22 already in remote Trash.
+    // Pre-seed a 'sent' tombstone for the same rfc_message_id to verify Trash bind clears ONLY 'trash'.
+    let t_imm = ThreadId::new_v7();
+    let m_imm = MessageId::new_v7();
+    let rfc_imm = "Detached-Trash-Imm@Example.com";
+    seed_detached_row(
+        &harness,
+        &t_imm,
+        &m_imm,
+        StandardFolder::Trash,
+        Some("Trash"),
+        Some(TRASH_UV),
+        Some(rfc_imm),
+        "Detached Trash A",
+    );
+    {
+        let conn = harness.db();
+        conn.execute(
+            "INSERT INTO expunge_tombstones ( \
+                account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+             ) VALUES (?1, 'sent', 'detached-trash-imm@example.com', ?2)",
+            rusqlite::params![harness.acct_id.as_str(), Timestamp::now().as_millisecond()],
+        )
+        .unwrap();
+    }
+    harness
+        .triage(
+            rfc_imm,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+    {
+        let conn = harness.db();
+        let trash_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE standard_folder = 'trash' AND rfc_message_id_lower = 'detached-trash-imm@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trash_tomb, 1);
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.folders.get_mut("Trash").unwrap().messages.push(mock_msg(
+            22,
+            Some("detached-trash-imm@example.com"),
+            "Detached Trash A",
+            false,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    let log = harness.ops_log();
+    assert!(
+        log.iter().any(|e| e == "UID EXPUNGE 22"),
+        "detached Trash op must expunge UID 22: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|e| e.starts_with("UID MOVE ")),
+        "Trash expunge must never issue UID MOVE: {log:?}"
+    );
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        let trash_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE standard_folder = 'trash' AND rfc_message_id_lower = 'detached-trash-imm@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sent_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE standard_folder = 'sent' AND rfc_message_id_lower = 'detached-trash-imm@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trash_tomb, 0, "Trash bind must clear 'trash' tombstone");
+        assert_eq!(
+            sent_tomb, 1,
+            "Trash bind must leave 'sent' tombstone intact"
+        );
+        conn.execute("DELETE FROM expunge_tombstones", []).unwrap();
+    }
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(g.folders["Trash"].messages.is_empty());
+    }
+
+    // B. Detached Trash `(Some("Trash"), None, None)` -> Step 3b Unresolved -> late arrival in Trash
+    //    with inline cid: PNG; Sent/INBOX copies sharing rfc_message_id stay intact; 'sent' tombstone
+    //    does not affect Trash.
+    let t_late = ThreadId::new_v7();
+    let m_late = MessageId::new_v7();
+    let rfc_late = "late-trash@example.com";
+    seed_detached_row(
+        &harness,
+        &t_late,
+        &m_late,
+        StandardFolder::Trash,
+        Some("Trash"),
+        None,
+        Some(rfc_late),
+        "Detached Trash B",
+    );
+    harness
+        .triage(
+            rfc_late,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+
+    // Cycle 1: remote Trash empty -> Step 3b cancels op keeping 'trash' tombstone.
+    let _ = harness.sync_once().await;
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        let trash_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones \
+                 WHERE standard_folder = 'trash' AND rfc_message_id_lower = 'late-trash@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trash_tomb, 1);
+    }
+
+    // Isolation check 1: INBOX and Sent copies sharing `rfc_late` ingest normally without consuming
+    // the 'trash' tombstone or enqueuing disposal ops.
+    // Isolation check 2: a 'sent' tombstone for `sent-only-tomb@example.com` does not suppress a
+    // Trash copy with the same rfc_message_id.
+    {
+        let conn = harness.db();
+        conn.execute(
+            "INSERT INTO expunge_tombstones ( \
+                account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+             ) VALUES (?1, 'sent', 'sent-only-tomb@example.com', ?2)",
+            rusqlite::params![harness.acct_id.as_str(), Timestamp::now().as_millisecond()],
+        )
+        .unwrap();
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.folders.get_mut("INBOX").unwrap().messages.push(mock_msg(
+            11,
+            Some("LATE-TRASH@EXAMPLE.COM"),
+            "Inbox copy",
+            true,
+        ));
+        g.folders.get_mut("Sent").unwrap().messages.push(mock_msg(
+            12,
+            Some("LATE-TRASH@EXAMPLE.COM"),
+            "Sent copy",
+            false,
+        ));
+        g.folders.get_mut("Trash").unwrap().messages.push(mock_msg(
+            13,
+            Some("SENT-ONLY-TOMB@EXAMPLE.COM"),
+            "Trash unaffected by sent tombstone",
+            false,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        let inbox_sent: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages \
+                 WHERE standard_folder IN ('inbox', 'sent') \
+                   AND LOWER(rfc_message_id) = 'late-trash@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox_sent, 2, "INBOX and Sent copies must stay inserted");
+        let trash_from_sent_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages \
+                 WHERE standard_folder = 'trash' \
+                   AND LOWER(rfc_message_id) = 'sent-only-tomb@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            trash_from_sent_tomb, 1,
+            "'sent' tombstone must never suppress Trash ingest"
+        );
+        let both_tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            both_tombs, 2,
+            "cross-folder ingests must not consume tombstones"
+        );
+    }
+
+    // Late UID 22 with inline cid: PNG arrives in Trash -> tombstone suppresses, cleans inline
+    // blob, enqueues Expunge ONLY, bounded follow-up expunges UID 22.
+    let now_ms = Timestamp::now().as_millisecond();
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.folders
+            .get_mut("Trash")
+            .unwrap()
+            .messages
+            .push(mock_inline_png_msg(
+                22,
+                "LATE-TRASH@EXAMPLE.COM",
+                "Detached Trash B",
+                now_ms,
+            ));
+    }
+    let opens_before = harness.imap.state.lock().unwrap().session_opens;
+    harness.set_interval(SyncInterval::Minutes5).await;
+    harness
+        .core
+        .manual_sync(Some(harness.acct_id.clone()))
+        .await
+        .expect("manual sync");
+    harness
+        .wait(|s| s.connectivity == SyncConnectivity::Online && s.pending_ops_count == 0)
+        .await;
+    assert_eq!(
+        harness.imap.state.lock().unwrap().session_opens - opens_before,
+        2,
+        "Trash tombstone intercept + one bounded follow-up cycle"
+    );
+    let log = harness.ops_log();
+    assert!(
+        log.iter().any(|e| e == "UID EXPUNGE 22"),
+        "follow-up must expunge late Trash UID 22: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|e| e.starts_with("UID MOVE ")),
+        "Trash tombstone hit must never enqueue MoveToTrash: {log:?}"
+    );
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        let trash_late_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages \
+                 WHERE standard_folder = 'trash' AND LOWER(rfc_message_id) = 'late-trash@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            trash_late_rows, 0,
+            "late Trash copy must not resurrect locally"
+        );
+        let inbox_sent_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages \
+                 WHERE standard_folder IN ('inbox', 'sent') \
+                   AND LOWER(rfc_message_id) = 'late-trash@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            inbox_sent_rows, 2,
+            "unrelated INBOX and Sent copies sharing rfc_message_id must remain intact"
+        );
+        let trash_tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones WHERE standard_folder = 'trash'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trash_tomb, 0, "consumed 'trash' tombstone must be deleted");
+    }
+    let acct_blobs_dir = harness.paths.blobs_dir().join(harness.acct_id.as_str());
+    let leftover_blob_dirs = if acct_blobs_dir.exists() {
+        std::fs::read_dir(&acct_blobs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count()
+    } else {
+        0
+    };
+    assert_eq!(
+        leftover_blob_dirs, 0,
+        "staged inline blob for suppressed Trash copy must be cleaned"
+    );
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(
+            !g.folders["Trash"].messages.iter().any(|m| m.uid == 22),
+            "UID 22 must be expunged remotely"
+        );
+    }
+
+    // C. Unselectable Trash defers -> Step 4 dedups stale Trash orphan op without touching a
+    //    NULL-folder Sent op; >7d 'trash' tombstones prune.
+    harness.set_interval(SyncInterval::Manual).await;
+    let t_dedup = ThreadId::new_v7();
+    let m_dedup = MessageId::new_v7();
+    let rfc_dedup = "dedup-trash@example.com";
+    seed_detached_row(
+        &harness,
+        &t_dedup,
+        &m_dedup,
+        StandardFolder::Trash,
+        Some("Trash"),
+        None,
+        Some(rfc_dedup),
+        "Dedup Trash",
+    );
+    harness
+        .triage(
+            rfc_dedup,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+    {
+        let conn = harness.db();
+        // Also insert an unrelated NULL-folder Sent op for the same rfc_id + an expired >7d Trash tombstone.
+        conn.execute(
+            "INSERT INTO pending_ops ( \
+                account_id, message_id, source_remote_folder, expected_uidvalidity, source_uid, \
+                rfc_message_id, op_type, payload, created_at_ms \
+             ) VALUES (?1, NULL, NULL, NULL, NULL, ?2, 'move_to_trash', '', ?3)",
+            rusqlite::params![
+                harness.acct_id.as_str(),
+                rfc_dedup,
+                Timestamp::now().as_millisecond()
+            ],
+        )
+        .unwrap();
+        let stale_ts = Timestamp::now().as_millisecond() - (7 * 86_400_000 + 60_000);
+        conn.execute(
+            "INSERT INTO expunge_tombstones ( \
+                account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+             ) VALUES (?1, 'trash', 'stale-trash-tomb@example.com', ?2)",
+            rusqlite::params![harness.acct_id.as_str(), stale_ts],
+        )
+        .unwrap();
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.fail_select_folders.insert(String::from("Sent"));
+        g.fail_next_selects.insert(String::from("Trash"), 1);
+        g.folders.get_mut("Trash").unwrap().messages.push(mock_msg(
+            30,
+            Some(rfc_dedup),
+            "Dedup Trash",
+            false,
+        ));
+        g.folders.get_mut("Trash").unwrap().messages.push(mock_msg(
+            31,
+            Some("stale-trash-tomb@example.com"),
+            "Expired Trash Tombstone",
+            false,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    {
+        let conn = harness.db();
+        let ops: Vec<(String, Option<String>, Option<u32>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT op_type, source_remote_folder, source_uid \
+                     FROM pending_ops ORDER BY op_seq ASC",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ops,
+            vec![
+                (String::from("move_to_trash"), None, None),
+                (
+                    String::from("expunge"),
+                    Some(String::from("Trash")),
+                    Some(30)
+                ),
+            ],
+            "Trash tombstone dedup must replace stale Trash orphan with single Expunge while leaving NULL-folder Sent op intact"
+        );
+        assert_eq!(
+            rows_for(&conn, "stale-trash-tomb@example.com").len(),
+            1,
+            ">7d 'trash' tombstone must prune and not suppress ingest"
+        );
+    }
+
+    // Follow-up cycle expunges UID 30 remotely while leaving the deferred NULL-folder Sent op.
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+    }
+    let _ = harness.sync_once().await;
+    let followup_log = harness.ops_log();
+    assert!(
+        followup_log.iter().any(|e| e == "UID EXPUNGE 30"),
+        "follow-up cycle must expunge UID 30 remotely: {followup_log:?}"
+    );
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(
+            !g.folders["Trash"].messages.iter().any(|m| m.uid == 30),
+            "UID 30 must be removed from remote Trash"
+        );
+    }
+    {
+        let conn = harness.db();
+        assert_eq!(
+            pending_count(&conn),
+            1,
+            "only the deferred NULL-folder Sent op should remain after Trash UID 30 expunges"
+        );
+    }
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn expunge_detached_inbox_resolves_moves_expunges_without_tombstones_and_cancels_unmapped() {
+    use crate::domain::ThreadTriageAction;
+
+    let mut state = mock_state(Vec::new(), false);
+    state.supports_move = true;
+    state.supports_uidplus = true;
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    state.folders.insert(
+        String::from("Trash"),
+        mock_folder(400, Some(SpecialUse::Trash), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "expunge-detached-inbox",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+    let _ = harness.sync_once().await;
+
+    // Seed detached INBOX row `(Some("INBOX"), None, None)` after UIDVALIDITY reset.
+    let tid = ThreadId::new_v7();
+    let mid = MessageId::new_v7();
+    let rfc = "detached-inbox@example.com";
+    seed_detached_row(
+        &harness,
+        &tid,
+        &mid,
+        StandardFolder::Inbox,
+        Some("INBOX"),
+        None,
+        Some(rfc),
+        "Detached INBOX",
+    );
+    harness
+        .triage(rfc, StandardFolder::Inbox, ThreadTriageAction::MoveToTrash)
+        .await;
+    harness
+        .triage(
+            rfc,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+
+    {
+        let conn = harness.db();
+        let tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            tombs, 0,
+            "detached INBOX expunge must write zero tombstones"
+        );
+
+        // Seed same-RFC NULL-folder Sent op + 'sent'/'trash' tombstones + unmapped-folder op
+        // to prove INBOX replay binds INBOX ops only and unmapped folder cancels cleanly.
+        let now = Timestamp::now().as_millisecond();
+        conn.execute(
+            "INSERT INTO expunge_tombstones ( \
+                account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+             ) VALUES (?1, 'sent', ?2, ?3), (?1, 'trash', ?2, ?3)",
+            rusqlite::params![harness.acct_id.as_str(), rfc, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_ops ( \
+                account_id, message_id, source_remote_folder, expected_uidvalidity, source_uid, \
+                rfc_message_id, op_type, payload, created_at_ms \
+             ) VALUES \
+                (?1, NULL, NULL, NULL, NULL, ?2, 'move_to_trash', '', ?3), \
+                (?1, NULL, 'UnmappedCustom', NULL, NULL, 'unmapped@example.com', 'expunge', '', ?3)",
+            rusqlite::params![harness.acct_id.as_str(), rfc, now],
+        )
+        .unwrap();
+    }
+
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.fail_select_folders.insert(String::from("Sent"));
+        g.folders.get_mut("INBOX").unwrap().messages.push(mock_msg(
+            50,
+            Some("DETACHED-INBOX@EXAMPLE.COM"),
+            "Detached INBOX",
+            true,
+        ));
+    }
+
+    let _ = harness.sync_once().await;
+    let log = harness.ops_log();
+    assert!(
+        log.iter().any(|e| e == "UID MOVE 50 Trash"),
+        "detached INBOX op must resolve UID 50 and move to Trash: {log:?}"
+    );
+    assert!(
+        log.iter().any(|e| e.starts_with("UID EXPUNGE ")),
+        "chained expunge must remove moved INBOX copy from Trash: {log:?}"
+    );
+    {
+        let conn = harness.db();
+        let remaining_ops: Vec<(String, Option<String>, Option<u32>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT op_type, source_remote_folder, source_uid \
+                     FROM pending_ops ORDER BY op_seq ASC",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            remaining_ops,
+            vec![(String::from("move_to_trash"), None, None)],
+            "INBOX ops must complete, unmapped op must cancel, and NULL-folder Sent op must stay untouched"
+        );
+        let tombs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM expunge_tombstones WHERE rfc_message_id_lower = ?1",
+                rusqlite::params![rfc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tombs, 2,
+            "detached INBOX replay must leave 'sent' and 'trash' tombstones untouched"
+        );
+    }
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(g.folders["INBOX"].messages.is_empty());
+        assert!(g.folders["Trash"].messages.is_empty());
+    }
+
+    // Lowercase "inbox" detached ops also canonical-match INBOX through replay_one.
+    {
+        let conn = harness.db();
+        conn.execute("DELETE FROM pending_ops", []).unwrap();
+        let now = Timestamp::now().as_millisecond();
+        conn.execute(
+            "INSERT INTO pending_ops ( \
+                account_id, message_id, source_remote_folder, expected_uidvalidity, source_uid, \
+                rfc_message_id, op_type, payload, created_at_ms \
+             ) VALUES \
+                (?1, NULL, 'inbox', NULL, NULL, 'lower-inbox@example.com', 'move_to_trash', '', ?2), \
+                (?1, NULL, 'inbox', NULL, NULL, 'lower-inbox@example.com', 'expunge', '', ?2)",
+            rusqlite::params![harness.acct_id.as_str(), now],
+        )
+        .unwrap();
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.folders.get_mut("INBOX").unwrap().messages.push(mock_msg(
+            51,
+            Some("LOWER-INBOX@EXAMPLE.COM"),
+            "Lowercase INBOX",
+            true,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    let lower_log = harness.ops_log();
+    assert!(
+        lower_log.iter().any(|e| e == "UID MOVE 51 Trash"),
+        "lowercase 'inbox' detached op must resolve UID 51 and move to Trash: {lower_log:?}"
+    );
+    assert!(
+        lower_log.iter().any(|e| e.starts_with("UID EXPUNGE ")),
+        "chained expunge must remove UID 51 copy from Trash: {lower_log:?}"
+    );
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+    }
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(g.folders["INBOX"].messages.is_empty());
+        assert!(g.folders["Trash"].messages.is_empty());
+    }
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn expunge_edge_cases_sent_dedup_unresolved_move_tombstone_and_fifo_rewind() {
+    use crate::domain::ThreadTriageAction;
+
+    const TRASH_UV: u32 = 400;
+    let mut state = mock_state(Vec::new(), false);
+    state.supports_move = true;
+    state.supports_uidplus = true;
+    state.folders.insert(
+        String::from("Sent"),
+        mock_folder(SENT_UV, Some(SpecialUse::Sent), Vec::new()),
+    );
+    state.folders.insert(
+        String::from("Trash"),
+        mock_folder(TRASH_UV, Some(SpecialUse::Trash), Vec::new()),
+    );
+    let mut harness = Harness::boot(
+        "expunge-edge-cases",
+        state,
+        fast_timing(Duration::from_millis(50)),
+        true,
+    )
+    .await;
+    let _ = harness.sync_once().await;
+
+    // (a) 'sent' tombstone interception dedups stale detached Sent ops while keeping a
+    //     coexisting Trash orphan op for the same rfc_message_id intact.
+    let t_dedup = ThreadId::new_v7();
+    let m_dedup = MessageId::new_v7();
+    let rfc_dedup = "sent-dedup-keep-trash@example.com";
+    seed_detached_row(
+        &harness,
+        &t_dedup,
+        &m_dedup,
+        StandardFolder::Sent,
+        Some("Sent"),
+        Some(SENT_UV),
+        Some(rfc_dedup),
+        "Sent dedup",
+    );
+    harness
+        .triage(
+            rfc_dedup,
+            StandardFolder::Sent,
+            ThreadTriageAction::MoveToTrash,
+        )
+        .await;
+    harness
+        .triage(
+            rfc_dedup,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+    {
+        let conn = harness.db();
+        conn.execute(
+            "INSERT INTO pending_ops ( \
+                account_id, message_id, source_remote_folder, expected_uidvalidity, source_uid, \
+                rfc_message_id, op_type, payload, created_at_ms \
+             ) VALUES (?1, NULL, 'Trash', ?2, NULL, ?3, 'expunge', '', ?4)",
+            rusqlite::params![
+                harness.acct_id.as_str(),
+                TRASH_UV,
+                rfc_dedup,
+                Timestamp::now().as_millisecond()
+            ],
+        )
+        .unwrap();
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.fail_select_folders.insert(String::from("Trash"));
+        g.fail_next_selects.insert(String::from("Sent"), 2);
+        g.folders.get_mut("Sent").unwrap().messages.push(mock_msg(
+            40,
+            Some("SENT-DEDUP-KEEP-TRASH@EXAMPLE.COM"),
+            "Sent dedup",
+            false,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    {
+        let conn = harness.db();
+        let ops: Vec<(String, Option<String>, Option<u32>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT op_type, source_remote_folder, source_uid \
+                     FROM pending_ops ORDER BY op_seq ASC",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ops,
+            vec![
+                (String::from("expunge"), Some(String::from("Trash")), None),
+                (
+                    String::from("move_to_trash"),
+                    Some(String::from("Sent")),
+                    Some(40)
+                ),
+                (
+                    String::from("expunge"),
+                    Some(String::from("Sent")),
+                    Some(40)
+                ),
+            ],
+            "Sent tombstone dedup must replace detached Sent ops while leaving coexisting Trash orphan op intact"
+        );
+        conn.execute("DELETE FROM pending_ops", []).unwrap();
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.fail_select_folders.clear();
+        g.fail_next_selects.clear();
+        g.folders.get_mut("Sent").unwrap().messages.clear();
+    }
+
+    // (c) FIFO rewind: op 1 (MoveToTrash) defers via fail_next_selects while op 2 (Expunge)
+    //     resolves Sent UID 18 -> replay_one rewinds so UID MOVE executes strictly before UID EXPUNGE.
+    let t_fifo = ThreadId::new_v7();
+    let m_fifo = MessageId::new_v7();
+    let rfc_fifo = "fifo-rewind-sent@example.com";
+    seed_detached_row(
+        &harness,
+        &t_fifo,
+        &m_fifo,
+        StandardFolder::Sent,
+        Some("Sent"),
+        Some(SENT_UV),
+        Some(rfc_fifo),
+        "FIFO rewind",
+    );
+    harness
+        .triage(
+            rfc_fifo,
+            StandardFolder::Sent,
+            ThreadTriageAction::MoveToTrash,
+        )
+        .await;
+    harness
+        .triage(
+            rfc_fifo,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.fail_next_selects.insert(String::from("Sent"), 1);
+        g.folders.get_mut("Sent").unwrap().messages.push(mock_msg(
+            18,
+            Some("FIFO-REWIND-SENT@EXAMPLE.COM"),
+            "FIFO rewind",
+            false,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    let fifo_log = harness.ops_log();
+    let move_pos = fifo_log
+        .iter()
+        .position(|e| e == "UID MOVE 18 Trash")
+        .unwrap_or_else(|| panic!("expected UID MOVE 18 Trash in {fifo_log:?}"));
+    let expunge_pos = fifo_log
+        .iter()
+        .position(|e| e.starts_with("UID EXPUNGE "))
+        .unwrap_or_else(|| panic!("expected UID EXPUNGE in {fifo_log:?}"));
+    assert!(
+        move_pos < expunge_pos,
+        "FIFO rewind must run UID MOVE before UID EXPUNGE: {fifo_log:?}"
+    );
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        let tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tombs, 0);
+    }
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(g.folders["Sent"].messages.is_empty());
+        assert!(g.folders["Trash"].messages.is_empty());
+    }
+
+    // (b) Offline MoveToTrash -> ExpungeFromTrash on a bound INBOX message with
+    //     `hide_header_search = true`: confirm_move detaches the chained expunge onto Trash and
+    //     upserts a 'trash' tombstone, Step 4 suppresses resurrection and enqueues concrete
+    //     Expunge, and the bounded follow-up cycle expunges the remote Trash copy.
+    let rfc_hide = "move-unresolved-expunge@example.com";
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.folders.get_mut("INBOX").unwrap().messages.push(mock_msg(
+            60,
+            Some(rfc_hide),
+            "Unresolved move then expunge",
+            true,
+        ));
+    }
+    let _ = harness.sync_once().await;
+    assert_eq!(rows_for(&harness.db(), rfc_hide).len(), 1);
+
+    harness
+        .triage(
+            rfc_hide,
+            StandardFolder::Inbox,
+            ThreadTriageAction::MoveToTrash,
+        )
+        .await;
+    harness
+        .triage(
+            rfc_hide,
+            StandardFolder::Trash,
+            ThreadTriageAction::ExpungeFromTrash,
+        )
+        .await;
+    {
+        let conn = harness.db();
+        let tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            tombs, 0,
+            "bound row expunge must not write a tombstone before confirm_move detaches it"
+        );
+    }
+    {
+        let mut g = harness.imap.state.lock().unwrap();
+        g.ops_log.clear();
+        g.hide_header_search = true;
+    }
+    let opens_before = harness.imap.state.lock().unwrap().session_opens;
+    harness.set_interval(SyncInterval::Minutes5).await;
+    harness
+        .core
+        .manual_sync(Some(harness.acct_id.clone()))
+        .await
+        .expect("manual sync");
+    harness
+        .wait(|s| s.connectivity == SyncConnectivity::Online && s.pending_ops_count == 0)
+        .await;
+    assert_eq!(
+        harness.imap.state.lock().unwrap().session_opens - opens_before,
+        2,
+        "unresolved move + Trash tombstone intercept + one bounded follow-up expunge cycle"
+    );
+    let hide_log = harness.ops_log();
+    assert!(
+        hide_log.iter().any(|e| e == "UID MOVE 60 Trash"),
+        "MoveToTrash must move UID 60 to Trash: {hide_log:?}"
+    );
+    assert!(
+        hide_log.iter().any(|e| e.starts_with("UID EXPUNGE ")),
+        "follow-up cycle must expunge the suppressed Trash copy: {hide_log:?}"
+    );
+    {
+        let conn = harness.db();
+        assert_eq!(pending_count(&conn), 0);
+        assert!(
+            rows_for(&conn, rfc_hide).is_empty(),
+            "Trash copy must never resurrect locally"
+        );
+        let tombs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tombs, 0, "consumed 'trash' tombstone must be deleted");
+    }
+    {
+        let g = harness.imap.state.lock().unwrap();
+        assert!(g.folders["INBOX"].messages.is_empty());
+        assert!(g.folders["Trash"].messages.is_empty());
+    }
+
+    harness.finish().await;
 }

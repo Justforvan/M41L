@@ -207,6 +207,14 @@ impl SqliteStore {
                 if changed_or_removed {
                     clear_non_pending_folder_messages_sync(conn, &acct_id, old_remote)
                         .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    if matches!(sf_key.as_str(), "sent" | "trash") {
+                        conn.execute(
+                            "DELETE FROM expunge_tombstones \
+                             WHERE account_id = ?1 AND standard_folder = ?2",
+                            rusqlite::params![acct_id.as_str(), sf_key.as_str()],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("persist_folder_discovery", &e))?;
+                    }
                 }
             }
 

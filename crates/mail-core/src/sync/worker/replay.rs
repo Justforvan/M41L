@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use super::WorkerContext;
-use crate::domain::{MessageId, OutboxId, PendingOpType, StandardFolder};
+use crate::domain::{
+    MessageId, OutboxId, PendingOpType, StandardFolder, canonical_remote_folder_name,
+};
 use crate::error::CoreError;
 use crate::net::{ImapSyncSession, RemoteFlag};
 use crate::service::{CoreEvent, RefreshSignal};
@@ -235,7 +237,7 @@ async fn replay_one(
         (Some(source), Some(expected_uidvalidity), Some(uid)) => {
             (source.to_owned(), expected_uidvalidity, uid)
         }
-        (None, None, None)
+        (opt_folder, _, None)
             if op.message_id.is_none()
                 && matches!(
                     op.op_type,
@@ -247,32 +249,52 @@ async fn replay_one(
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty()) =>
         {
-            let Some(sent_folder) = cursors
-                .iter()
-                .find(|c| c.standard_folder == StandardFolder::Sent)
-                .map(|c| c.remote_folder_name.as_str())
-            else {
+            let target = match opt_folder {
+                None => cursors
+                    .iter()
+                    .find(|c| c.standard_folder == StandardFolder::Sent)
+                    .map(|c| (c.remote_folder_name.as_str(), c.standard_folder)),
+                Some(folder) => {
+                    let canonical = canonical_remote_folder_name(folder);
+                    cursors
+                        .iter()
+                        .find(|c| canonical_remote_folder_name(&c.remote_folder_name) == canonical)
+                        .map(|c| (c.remote_folder_name.as_str(), c.standard_folder))
+                }
+            };
+            let Some((target_folder, target_std)) = target else {
                 return cancel(ctx, op, drain, "cancelled_missing_coordinates").await;
             };
-            match resolve_dest_uid(ctx, session, sent_folder, op, drain).await? {
+            let tombstone_folder = match target_std {
+                StandardFolder::Sent | StandardFolder::Trash => Some(target_std),
+                _ => None,
+            };
+            match resolve_dest_uid(ctx, session, target_folder, op, drain).await? {
                 Some((uv, ResolvedDestUid::Unbound(uid) | ResolvedDestUid::AlreadyBound(uid))) => {
                     let rfc_id = op.rfc_message_id.as_deref().unwrap_or_default();
-                    let canonical_sent = with_store!(ctx, "replay_bind_orphaned_sent", |store| {
-                        store.bind_orphaned_sent_expunge_ops(
-                            &ctx.account_id,
-                            sent_folder,
-                            uv,
-                            uid,
-                            rfc_id,
-                        )
-                    })?;
-                    (canonical_sent, uv, uid)
+                    let (canonical_target, rebound_earlier) =
+                        with_store!(ctx, "replay_bind_orphaned_expunge", |store| {
+                            store.bind_orphaned_expunge_ops(
+                                &ctx.account_id,
+                                op.op_seq,
+                                target_folder,
+                                uv,
+                                uid,
+                                rfc_id,
+                                tombstone_folder,
+                            )
+                        })?;
+                    if rebound_earlier {
+                        drain.rebound_earlier_ops = true;
+                        return Ok(());
+                    }
+                    (canonical_target, uv, uid)
                 }
                 Some((_, ResolvedDestUid::Unresolved)) => {
                     return cancel(ctx, op, drain, "cancelled_missing_coordinates").await;
                 }
                 None => {
-                    log_op(ctx, op, "deferred_sent_unselectable");
+                    log_op(ctx, op, "deferred_source_unselectable");
                     return Ok(());
                 }
             }

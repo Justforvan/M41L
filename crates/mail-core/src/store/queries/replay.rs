@@ -7,7 +7,8 @@ use jiff::Timestamp;
 use rusqlite::{Connection as SyncConnection, OptionalExtension, params};
 
 use crate::domain::{
-    AccountId, MessageId, OutboxId, PendingOpType, ThreadId, canonical_remote_folder_name,
+    AccountId, MessageId, OutboxId, PendingOpType, StandardFolder, ThreadId,
+    canonical_remote_folder_name,
 };
 use crate::error::CoreError;
 use crate::store::SqliteStore;
@@ -255,7 +256,8 @@ impl SqliteStore {
             let cancelled = conn.execute(
                 "DELETE FROM pending_ops \
                  WHERE account_id = ?1 AND source_remote_folder = ?2 \
-                   AND expected_uidvalidity IS NOT NULL AND expected_uidvalidity != ?3",
+                   AND expected_uidvalidity IS NOT NULL AND expected_uidvalidity != ?3 \
+                   AND source_uid IS NOT NULL",
                 params![acct.as_str(), folder, server_uidvalidity],
             )?;
             Ok(cancelled)
@@ -417,6 +419,31 @@ impl SqliteStore {
                         }
                     }
                 } else {
+                    let rfc_lower = if resolved_uid.is_none() {
+                        taken
+                            .rfc_message_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_ascii_lowercase)
+                    } else {
+                        None
+                    };
+                    let rewrites_expunge = if rfc_lower.is_some() {
+                        conn.query_row(
+                            "SELECT 1 FROM pending_ops \
+                             WHERE account_id = ?1 AND message_id IS NULL \
+                               AND source_remote_folder = ?2 AND expected_uidvalidity = ?3 \
+                               AND source_uid = ?4 AND op_seq > ?5 AND op_type = 'expunge' \
+                             LIMIT 1",
+                            params![acct.as_str(), src, uv, uid, op_seq],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some()
+                    } else {
+                        false
+                    };
                     conn.execute(
                         "UPDATE pending_ops SET source_remote_folder = ?1, \
                          expected_uidvalidity = ?2, source_uid = ?3 \
@@ -434,6 +461,27 @@ impl SqliteStore {
                             op_seq,
                         ],
                     )?;
+                    if rewrites_expunge
+                        && let Some(rfc_lower) = rfc_lower
+                        && let Some(mapped_trash) = conn
+                            .query_row(
+                                "SELECT remote_folder_name FROM folder_mappings \
+                                 WHERE account_id = ?1 AND standard_folder = 'trash'",
+                                params![acct.as_str()],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?
+                        && canonical_remote_folder_name(&mapped_trash) == dest_remote_folder
+                    {
+                        conn.execute(
+                            "INSERT INTO expunge_tombstones ( \
+                                account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+                             ) VALUES (?1, 'trash', ?2, ?3) \
+                             ON CONFLICT(account_id, standard_folder, rfc_message_id_lower) \
+                             DO UPDATE SET created_at_ms = excluded.created_at_ms",
+                            params![acct.as_str(), rfc_lower, now_ms],
+                        )?;
+                    }
                 }
 
                 return Ok(ConfirmMoveOutcome {
@@ -556,38 +604,78 @@ impl SqliteStore {
         .await
     }
 
-    /// Binds orphaned (`message_id IS NULL`, `NULL`-coord) `move_to_trash`/`expunge` ops for
-    /// `(account_id, LOWER(TRIM(rfc_message_id)))` to concrete Sent coordinates and clears the
-    /// matching `sent_expunge_tombstones` row in one transaction.
-    pub(crate) async fn bind_orphaned_sent_expunge_ops(
+    /// Binds orphaned (`message_id IS NULL`, `source_uid IS NULL`) `move_to_trash`/`expunge` ops
+    /// for `(account_id, LOWER(TRIM(rfc_message_id)))` in `remote_folder` to concrete coordinates,
+    /// returning `(canonical_folder, rebound_earlier)` where `rebound_earlier` is true if any bound
+    /// op had `op_seq < current_op_seq`. `Some(Sent)` also binds `source_remote_folder IS NULL`
+    /// and clears the `'sent'` tombstone; `Some(Trash)` clears the `'trash'` tombstone; `None`
+    /// leaves `expunge_tombstones` untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bind_orphaned_expunge_ops(
         &self,
         account_id: &AccountId,
+        current_op_seq: i64,
         remote_folder: &str,
         uidvalidity: u32,
         uid: u32,
         rfc_message_id: &str,
-    ) -> Result<String, CoreError> {
+        tombstone_folder: Option<StandardFolder>,
+    ) -> Result<(String, bool), CoreError> {
         let acct = account_id.clone();
         let canonical_folder = canonical_remote_folder_name(remote_folder);
         let rfc_lower = rfc_message_id.trim().to_ascii_lowercase();
-        self.write_immediate("bind_orphaned_sent_expunge_ops", move |conn| {
-            conn.execute(
+        self.write_immediate("bind_orphaned_expunge_ops", move |conn| {
+            let folder_predicate = if tombstone_folder == Some(StandardFolder::Sent) {
+                "(source_remote_folder IS NULL OR source_remote_folder = ?1 \
+                 OR (?1 = 'INBOX' AND LOWER(source_remote_folder) = 'inbox'))"
+            } else {
+                "(source_remote_folder = ?1 \
+                 OR (?1 = 'INBOX' AND LOWER(source_remote_folder) = 'inbox'))"
+            };
+            let check_earlier_sql = format!(
+                "SELECT 1 FROM pending_ops \
+                 WHERE account_id = ?2 \
+                   AND op_seq < ?3 \
+                   AND message_id IS NULL \
+                   AND source_uid IS NULL \
+                   AND {folder_predicate} \
+                   AND op_type IN ('move_to_trash', 'expunge') \
+                   AND LOWER(TRIM(rfc_message_id)) = ?4 \
+                 LIMIT 1"
+            );
+            let rebound_earlier = conn
+                .query_row(
+                    &check_earlier_sql,
+                    params![canonical_folder, acct.as_str(), current_op_seq, rfc_lower],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            let update_sql = format!(
                 "UPDATE pending_ops \
                  SET source_remote_folder = ?1, expected_uidvalidity = ?2, source_uid = ?3 \
                  WHERE account_id = ?4 \
                    AND message_id IS NULL \
                    AND source_uid IS NULL \
-                   AND (source_remote_folder IS NULL OR source_remote_folder = ?1) \
+                   AND {folder_predicate} \
                    AND op_type IN ('move_to_trash', 'expunge') \
-                   AND LOWER(TRIM(rfc_message_id)) = ?5",
+                   AND LOWER(TRIM(rfc_message_id)) = ?5"
+            );
+            conn.execute(
+                &update_sql,
                 params![canonical_folder, uidvalidity, uid, acct.as_str(), rfc_lower],
             )?;
-            conn.execute(
-                "DELETE FROM sent_expunge_tombstones \
-                 WHERE account_id = ?1 AND rfc_message_id_lower = ?2",
-                params![acct.as_str(), rfc_lower],
-            )?;
-            Ok(canonical_folder)
+            if let Some(std_folder) = tombstone_folder
+                .filter(|f| matches!(f, StandardFolder::Sent | StandardFolder::Trash))
+            {
+                conn.execute(
+                    "DELETE FROM expunge_tombstones \
+                     WHERE account_id = ?1 AND standard_folder = ?2 \
+                       AND rfc_message_id_lower = ?3",
+                    params![acct.as_str(), std_folder.as_db_str(), rfc_lower],
+                )?;
+            }
+            Ok((canonical_folder, rebound_earlier))
         })
         .await
     }

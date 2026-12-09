@@ -38,7 +38,7 @@ pub use queries::{
 pub use sync::ThreadMergeRecord;
 
 /// Current local SQLite schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 7;
+pub const LATEST_SCHEMA_VERSION: u32 = 8;
 
 pub(crate) const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
 pub(crate) const MIGRATION_0002_MAILBOX_SYNC: &str =
@@ -52,6 +52,8 @@ pub(crate) const MIGRATION_0006_OUTBOX_ITEMS: &str =
     include_str!("migrations/0006_outbox_items.sql");
 pub(crate) const MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES: &str =
     include_str!("migrations/0007_sent_expunge_tombstones.sql");
+pub(crate) const MIGRATION_0008_EXPUNGE_TOMBSTONES: &str =
+    include_str!("migrations/0008_expunge_tombstones.sql");
 const READ_POOL_MAX_CONNECTIONS: usize = 4;
 
 /// Bounded pool of read-only `rusqlite` connections (`SQLITE_OPEN_READ_ONLY` + `query_only = ON`).
@@ -222,6 +224,7 @@ impl SqliteStore {
                     MIGRATION_0005_LOCAL_DRAFTS,
                     MIGRATION_0006_OUTBOX_ITEMS,
                     MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES,
+                    MIGRATION_0008_EXPUNGE_TOMBSTONES,
                 )
             })
             .await
@@ -399,6 +402,7 @@ fn apply_migrations(
     v5_sql: &str,
     v6_sql: &str,
     v7_sql: &str,
+    v8_sql: &str,
 ) -> rusqlite::Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version >= LATEST_SCHEMA_VERSION {
@@ -445,6 +449,11 @@ fn apply_migrations(
         if version == 6 {
             conn.execute_batch(v7_sql)?;
             conn.execute_batch("PRAGMA user_version = 7;")?;
+            version = 7;
+        }
+        if version == 7 {
+            conn.execute_batch(v8_sql)?;
+            conn.execute_batch("PRAGMA user_version = 8;")?;
         }
         Ok(())
     })();

@@ -5,7 +5,7 @@ use rusqlite::{Connection as SyncConnection, params};
 
 use crate::domain::{
     AccountId, MessageId, OutboxId, PendingOpType, StandardFolder, ThreadId, ThreadTriageAction,
-    TriageOutcome,
+    TriageOutcome, canonical_remote_folder_name,
 };
 use crate::error::CoreError;
 use crate::store::SqliteStore;
@@ -177,6 +177,32 @@ impl SqliteStore {
                     }
                 }
                 ThreadTriageAction::ExpungeFromTrash => {
+                    let mut mapped_sent: Option<String> = None;
+                    let mut mapped_trash: Option<String> = None;
+                    if candidates.iter().any(|msg| msg.uid.is_none()) {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT standard_folder, remote_folder_name FROM folder_mappings \
+                                 WHERE account_id = ?1 AND standard_folder IN ('sent', 'trash')",
+                            )
+                            .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        let rows = stmt
+                            .query_map(params![acct_id.as_str()], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                        for row in rows {
+                            let (std_folder, remote_name) = row
+                                .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                            let canonical = canonical_remote_folder_name(&remote_name);
+                            match std_folder.as_str() {
+                                "sent" => mapped_sent = Some(canonical),
+                                "trash" => mapped_trash = Some(canonical),
+                                _ => {}
+                            }
+                        }
+                    }
+
                     for msg in &candidates {
                         // Cancel queued append_to_sent ops before DELETE triggers ON DELETE SET NULL
                         // so expunged local Sent rows never upload `sent.eml`.
@@ -208,10 +234,9 @@ impl SqliteStore {
                         )
                         .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
 
-                        // Record a suppression tombstone for uid-less local Sent rows so late
-                        // provider auto-save copies are expunged instead of resurrected.
-                        if msg.remote_folder_name.is_none()
-                            && msg.uid.is_none()
+                        // Record a folder-scoped suppression tombstone for uid-less/detached Sent
+                        // or Trash rows so late remote copies are expunged instead of resurrected.
+                        if msg.uid.is_none()
                             && let Some(rfc_lower) = msg
                                 .rfc_message_id
                                 .as_deref()
@@ -219,15 +244,36 @@ impl SqliteStore {
                                 .filter(|id| !id.is_empty())
                                 .map(str::to_ascii_lowercase)
                         {
-                            conn.execute(
-                                "INSERT INTO sent_expunge_tombstones ( \
-                                    account_id, rfc_message_id_lower, created_at_ms \
-                                 ) VALUES (?1, ?2, ?3) \
-                                 ON CONFLICT(account_id, rfc_message_id_lower) \
-                                 DO UPDATE SET created_at_ms = excluded.created_at_ms",
-                                params![acct_id.as_str(), rfc_lower, now_ms],
-                            )
-                            .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                            let tombstone_folder = match msg.remote_folder_name.as_deref() {
+                                None => Some(StandardFolder::Sent),
+                                Some(remote) => {
+                                    let canonical = canonical_remote_folder_name(remote);
+                                    if mapped_sent.as_deref() == Some(canonical.as_str()) {
+                                        Some(StandardFolder::Sent)
+                                    } else if mapped_trash.as_deref() == Some(canonical.as_str()) {
+                                        Some(StandardFolder::Trash)
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(tombstone_folder) = tombstone_folder {
+                                conn.execute(
+                                    "INSERT INTO expunge_tombstones ( \
+                                        account_id, standard_folder, rfc_message_id_lower, \
+                                        created_at_ms \
+                                     ) VALUES (?1, ?2, ?3, ?4) \
+                                     ON CONFLICT(account_id, standard_folder, rfc_message_id_lower) \
+                                     DO UPDATE SET created_at_ms = excluded.created_at_ms",
+                                    params![
+                                        acct_id.as_str(),
+                                        tombstone_folder.as_db_str(),
+                                        rfc_lower,
+                                        now_ms,
+                                    ],
+                                )
+                                .map_err(|e| CoreError::from_rusqlite("apply_thread_triage", &e))?;
+                            }
                         }
 
                         // Insert durable pending_op first; DELETE FROM messages triggers ON DELETE SET NULL

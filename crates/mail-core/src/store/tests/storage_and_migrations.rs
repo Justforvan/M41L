@@ -11,8 +11,8 @@ use crate::error::{CoreError, StorageErrorKind};
 use crate::store::{
     LATEST_SCHEMA_VERSION, MIGRATION_0001_INIT, MIGRATION_0002_MAILBOX_SYNC,
     MIGRATION_0003_PENDING_OPS, MIGRATION_0004_MESSAGES_FTS, MIGRATION_0005_LOCAL_DRAFTS,
-    MIGRATION_0006_OUTBOX_ITEMS, MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES, SqliteStore,
-    apply_migrations, load_snapshot_sync,
+    MIGRATION_0006_OUTBOX_ITEMS, MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES,
+    MIGRATION_0008_EXPUNGE_TOMBSTONES, SqliteStore, apply_migrations, load_snapshot_sync,
 };
 
 #[tokio::test]
@@ -48,6 +48,7 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
             "accounts",
             "app_settings",
             "attachments",
+            "expunge_tombstones",
             "folder_mappings",
             "local_drafts",
             "message_bodies",
@@ -62,7 +63,6 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
             "pending_ops",
             "remote_folders",
             "sender_identities",
-            "sent_expunge_tombstones",
             "threads",
         ]
     );
@@ -470,6 +470,7 @@ async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
             MIGRATION_0005_LOCAL_DRAFTS,
             MIGRATION_0006_OUTBOX_ITEMS,
             MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES,
+            MIGRATION_0008_EXPUNGE_TOMBSTONES,
         )
         .expect_err("broken SQL must fail");
         let _ = err;
@@ -1122,7 +1123,7 @@ async fn pre_migration_checkpoints_wal_frames_into_backup() {
 }
 
 #[tokio::test]
-async fn v6_to_v7_adds_sent_expunge_tombstones_backup_cascade_and_rollback() {
+async fn v6_to_latest_adds_expunge_tombstones_backup_cascade_and_rollback() {
     let (root, paths) = temp_paths("v6-to-v7");
     paths.ensure_protected_dirs().expect("dirs");
 
@@ -1155,6 +1156,7 @@ async fn v6_to_v7_adds_sent_expunge_tombstones_backup_cascade_and_rollback() {
             MIGRATION_0005_LOCAL_DRAFTS,
             MIGRATION_0006_OUTBOX_ITEMS,
             "CREATE TABLE partial_v7 (id INT); THIS IS INVALID SQL;",
+            MIGRATION_0008_EXPUNGE_TOMBSTONES,
         )
         .expect_err("broken v7 SQL must fail");
         let ver: u32 = conn
@@ -1171,7 +1173,7 @@ async fn v6_to_v7_adds_sent_expunge_tombstones_backup_cascade_and_rollback() {
         assert_eq!(partial, 0);
     }
 
-    let store = SqliteStore::open(paths.clone()).await.expect("migrate v7");
+    let store = SqliteStore::open(paths.clone()).await.expect("migrate v6");
     assert!(paths.db_backup_path().exists());
     assert_eq!(
         std::fs::read(paths.db_backup_path()).expect("read backup"),
@@ -1180,25 +1182,30 @@ async fn v6_to_v7_adds_sent_expunge_tombstones_backup_cascade_and_rollback() {
 
     let (version, columns, indexes): (u32, Vec<String>, Vec<String>) = store
         .read_pool()
-        .read("check_v7_schema", |conn| {
+        .read("check_latest_schema", |conn| {
             let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
             Ok((
                 ver,
-                table_columns(conn, "sent_expunge_tombstones")?,
-                table_indexes(conn, "sent_expunge_tombstones")?,
+                table_columns(conn, "expunge_tombstones")?,
+                table_indexes(conn, "expunge_tombstones")?,
             ))
         })
         .await
-        .expect("check v7 schema");
-    assert_eq!(version, 7);
+        .expect("check latest schema");
+    assert_eq!(version, LATEST_SCHEMA_VERSION);
     assert_eq!(
         columns,
-        vec!["account_id", "rfc_message_id_lower", "created_at_ms"]
+        vec![
+            "account_id",
+            "standard_folder",
+            "rfc_message_id_lower",
+            "created_at_ms"
+        ]
     );
     assert!(
         indexes
             .iter()
-            .any(|name| name == "idx_sent_expunge_tombstones_created"),
+            .any(|name| name == "idx_expunge_tombstones_created"),
         "missing tombstone created index: {indexes:?}"
     );
 
@@ -1206,8 +1213,9 @@ async fn v6_to_v7_adds_sent_expunge_tombstones_backup_cascade_and_rollback() {
     store
         .write_immediate("seed_tombstone", move |conn| {
             conn.execute(
-                "INSERT INTO sent_expunge_tombstones (account_id, rfc_message_id_lower, created_at_ms) \
-                 VALUES (?1, 'expunged@example.test', 1234)",
+                "INSERT INTO expunge_tombstones ( \
+                    account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+                 ) VALUES (?1, 'sent', 'expunged@example.test', 1234)",
                 rusqlite::params![acct_str],
             )
         })
@@ -1227,9 +1235,196 @@ async fn v6_to_v7_adds_sent_expunge_tombstones_backup_cascade_and_rollback() {
     let remaining: i64 = store
         .read_pool()
         .read("count_tombstones", |conn| {
-            conn.query_row("SELECT COUNT(*) FROM sent_expunge_tombstones", [], |r| {
+            conn.query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
+        })
+        .await
+        .expect("count tombstones");
+    assert_eq!(remaining, 0, "account deletion must cascade tombstones");
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v7_to_v8_migrates_sent_expunge_tombstones_backup_check_cascade_and_rollback() {
+    let (root, paths) = temp_paths("v7-to-v8");
+    paths.ensure_protected_dirs().expect("dirs");
+
+    let acct = AccountId::new_v7();
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open v7 db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        conn.execute_batch(MIGRATION_0001_INIT).expect("v1");
+        conn.execute_batch(MIGRATION_0002_MAILBOX_SYNC).expect("v2");
+        conn.execute_batch(MIGRATION_0003_PENDING_OPS).expect("v3");
+        conn.execute_batch(MIGRATION_0004_MESSAGES_FTS).expect("v4");
+        conn.execute_batch(MIGRATION_0005_LOCAL_DRAFTS).expect("v5");
+        conn.execute_batch(MIGRATION_0006_OUTBOX_ITEMS).expect("v6");
+        conn.execute_batch(MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES)
+            .expect("v7");
+        conn.execute_batch("PRAGMA user_version = 7;")
+            .expect("ver 7");
+        insert_test_account(&conn, acct.as_str()).expect("account");
+        conn.execute(
+            "INSERT INTO sent_expunge_tombstones (account_id, rfc_message_id_lower, created_at_ms) \
+             VALUES (?1, 'legacy-one@example.test', 1111), (?1, 'legacy-two@example.test', 2222)",
+            rusqlite::params![acct.as_str()],
+        )
+        .expect("seed v7 tombstones");
+    }
+    let pre_bytes = std::fs::read(paths.db_path()).expect("read v7 bytes");
+
+    // Broken v8 SQL must roll back atomically without leaving partial objects or advancing user_version.
+    {
+        let mut conn = SyncConnection::open(paths.db_path()).expect("open for failed v8");
+        let _ = apply_migrations(
+            &mut conn,
+            100,
+            MIGRATION_0001_INIT,
+            MIGRATION_0002_MAILBOX_SYNC,
+            MIGRATION_0003_PENDING_OPS,
+            MIGRATION_0004_MESSAGES_FTS,
+            MIGRATION_0005_LOCAL_DRAFTS,
+            MIGRATION_0006_OUTBOX_ITEMS,
+            MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES,
+            "CREATE TABLE partial_v8 (id INT); DROP TABLE sent_expunge_tombstones; THIS IS INVALID SQL;",
+        )
+        .expect_err("broken v8 SQL must fail");
+        let ver: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("ver");
+        assert_eq!(ver, 7);
+        let partial: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'partial_v8'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check rollback");
+        assert_eq!(partial, 0);
+        let preserved_v7: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sent_expunge_tombstones", [], |r| {
                 r.get(0)
             })
+            .expect("v7 rows preserved");
+        assert_eq!(preserved_v7, 2);
+    }
+
+    let store = SqliteStore::open(paths.clone()).await.expect("migrate v8");
+    assert!(paths.db_backup_path().exists());
+    assert_eq!(
+        std::fs::read(paths.db_backup_path()).expect("read backup"),
+        pre_bytes
+    );
+
+    let (version, old_exists, columns, indexes, migrated) = store
+        .read_pool()
+        .read("check_v8_schema", |conn| {
+            let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            let old_exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'sent_expunge_tombstones'",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT standard_folder, rfc_message_id_lower, created_at_ms \
+                 FROM expunge_tombstones ORDER BY created_at_ms ASC",
+            )?;
+            let migrated: Vec<(String, String, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((
+                ver,
+                old_exists,
+                table_columns(conn, "expunge_tombstones")?,
+                table_indexes(conn, "expunge_tombstones")?,
+                migrated,
+            ))
+        })
+        .await
+        .expect("check v8 schema");
+    assert_eq!(version, 8);
+    assert_eq!(old_exists, 0, "sent_expunge_tombstones must be dropped");
+    assert_eq!(
+        columns,
+        vec![
+            "account_id",
+            "standard_folder",
+            "rfc_message_id_lower",
+            "created_at_ms"
+        ]
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|name| name == "idx_expunge_tombstones_created"),
+        "missing idx_expunge_tombstones_created: {indexes:?}"
+    );
+    assert_eq!(
+        migrated,
+        vec![
+            (
+                String::from("sent"),
+                String::from("legacy-one@example.test"),
+                1111
+            ),
+            (
+                String::from("sent"),
+                String::from("legacy-two@example.test"),
+                2222
+            ),
+        ]
+    );
+
+    // Same (account_id, rfc_message_id_lower) can coexist across 'sent' and 'trash'.
+    store
+        .write_immediate("insert_trash_same_rfc", {
+            let acct_str = acct.as_str().to_owned();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO expunge_tombstones ( \
+                        account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+                     ) VALUES (?1, 'trash', 'legacy-one@example.test', 3333)",
+                    rusqlite::params![acct_str],
+                )
+            }
+        })
+        .await
+        .expect("trash tombstone coexists with sent tombstone");
+
+    // CHECK constraint rejects folders outside ('sent', 'trash').
+    for bad_folder in ["inbox", "archive", "junk", "drafts"] {
+        let acct_str = acct.as_str().to_owned();
+        let bad = store
+            .write_immediate("insert_bad_folder", move |conn| {
+                conn.execute(
+                    "INSERT INTO expunge_tombstones ( \
+                        account_id, standard_folder, rfc_message_id_lower, created_at_ms \
+                     ) VALUES (?1, ?2, 'bad@example.test', 4444)",
+                    rusqlite::params![acct_str, bad_folder],
+                )
+            })
+            .await;
+        assert!(
+            bad.is_err(),
+            "CHECK constraint must reject standard_folder={bad_folder}"
+        );
+    }
+
+    // Account deletion cascades expunge_tombstones.
+    store
+        .write_immediate("delete_account", move |conn| {
+            conn.execute(
+                "DELETE FROM accounts WHERE account_id = ?1",
+                rusqlite::params![acct.as_str()],
+            )
+        })
+        .await
+        .expect("delete account");
+    let remaining: i64 = store
+        .read_pool()
+        .read("count_v8_tombstones", |conn| {
+            conn.query_row("SELECT COUNT(*) FROM expunge_tombstones", [], |r| r.get(0))
         })
         .await
         .expect("count tombstones");
