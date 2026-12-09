@@ -1,0 +1,32 @@
+name: Feature request
+description: Propose a focused improvement or new capability for M41L.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For open-ended ideas or provider questions, consider starting a thread in GitHub Discussions first.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: Describe the workflow friction or missing capability.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the smallest behavior change that solves the problem.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Optional notes on email providers, accessibility, keyboard workflows, or constraints.
+    validations:
+      required: false

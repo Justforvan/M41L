@@ -10,7 +10,10 @@ members = [
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.89.0"
-version = "0.1.0"
+version = "1.0.0"
+description = "Native Windows desktop email client built in Rust with local SQLite WAL storage and Iced."
+homepage = "https://m41l.my.id/"
+repository = "https://github.com/Justforvan/M41L"
 
 [workspace.dependencies]
 ammonia = "4.2.5"

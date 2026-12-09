@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a crash, sync issue, rendering bug, or unexpected behavior in M41L.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste passwords, app-specific passwords, or unredacted personal email addresses or message contents into a public issue.
+        For security vulnerabilities, use Private Vulnerability Reporting instead of opening an issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: M41L version
+      description: Release version or commit hash (check File Properties on m41-mail.exe).
+      placeholder: "1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      description: Output of `winver` or `systeminfo`.
+      placeholder: "Windows 11 24H2 (Build 26100)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Email provider
+      options:
+        - iCloud
+        - Fastmail
+        - Gmail
+        - Custom IMAP/SMTP
+        - Not provider-specific
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps that trigger the bug.
+      placeholder: |
+        1. Open M41L
+        2. Select ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+      description: What you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or screenshots
+      description: Optional. Check any logs from `%LOCALAPPDATA%\m41-mail\logs\` and remove personal details before pasting.
+    validations:
+      required: false

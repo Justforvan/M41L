@@ -55,7 +55,7 @@ The normal `cargo test` suite does not run `perf_baseline`; the test is
 
 ## Results
 
-Measured on Windows 11 (2026-12-08, commit `710dd14`, interactive desktop session, release archive `m41l-windows-x64.zip` = 12.06 MB):
+Measured on Windows 11 (2026-12-08, commit `253ff3b`, interactive desktop session, release archive `m41l-windows-x64.zip` = 12.06 MB):
 
 | Metric | M41L | Reference |
 |---|---:|---:|

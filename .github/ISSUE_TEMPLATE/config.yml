@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and Discussions
+    url: https://github.com/Justforvan/M41L/discussions
+    about: Ask usage questions, share custom IMAP/SMTP provider tips, or discuss ideas before opening an issue.
+  - name: Security Vulnerability Report
+    url: https://github.com/Justforvan/M41L/security/advisories/new
+    about: Report a security flaw privately through GitHub Security Advisories.
