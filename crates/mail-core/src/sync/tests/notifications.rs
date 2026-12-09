@@ -423,3 +423,248 @@ async fn same_batch_mixed_case_rfc_message_ids_emit_only_one_toast() {
 
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn first_sync_guard2_defers_initial_sync_completed_and_avoids_toast_burst() {
+    let (root, paths) = temp_paths("first-sync-guard2");
+    let creds = Arc::new(InMemoryCredentialStore::default());
+
+    let mut folders = HashMap::new();
+    let inbox_msgs: Vec<MockMessage> = (1..=5)
+        .map(|uid| {
+            mock_msg(
+                uid,
+                Some(&format!("init-{uid}@example.com")),
+                &format!("Init {uid}"),
+                true,
+            )
+        })
+        .collect();
+    folders.insert(String::from("INBOX"), mock_folder(100, None, inbox_msgs));
+    folders.insert(
+        String::from("Archive"),
+        mock_folder(300, Some(SpecialUse::Archive), Vec::new()),
+    );
+
+    let mut empty_search_all_folders = std::collections::HashSet::new();
+    empty_search_all_folders.insert(String::from("INBOX"));
+    let imap = Arc::new(MockImapBackend::new(MockImapState {
+        folders,
+        supports_idle: false,
+        empty_search_all_folders,
+        ..Default::default()
+    }));
+
+    let core = CoreHandle::boot_with_ports_hook_and_timing(
+        paths.clone(),
+        creds,
+        Arc::clone(&imap) as Arc<dyn ImapBackend>,
+        Arc::new(OkSmtpBackend),
+        Arc::new(NoopAccountRemovalHook),
+        SyncTimingConfig {
+            initial_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(40),
+            max_idle_cycle: Duration::from_secs(60),
+            poll_override: Some(Duration::from_secs(60)),
+        },
+    )
+    .await
+    .expect("boot core");
+    let recorder = Arc::new(RecordingNotifier::default());
+    core.install_notifier(recorder.clone());
+    let mut control_rx = core
+        .take_control_receiver()
+        .await
+        .expect("take control receiver");
+    let mut refresh_rx = core.subscribe_refresh();
+
+    let acct_id = core
+        .add_account(sample_add_request())
+        .await
+        .expect("add account")
+        .account_id;
+
+    // First sync hits Guard 2 (`all_uids = []`, `exists = 5`): Online, but initial sync NOT done.
+    let first_status = wait_status(&mut refresh_rx, &acct_id, |s| {
+        s.connectivity == SyncConnectivity::Online
+    })
+    .await;
+    assert!(
+        !first_status.initial_sync_completed,
+        "Guard 2 on first-sync INBOX must not mark initial_sync_completed"
+    );
+    assert!(recorder.take().is_empty());
+    let mut initial_events = 0usize;
+    while let Ok(ev) = control_rx.try_recv() {
+        if matches!(ev, CoreEvent::InitialSyncCompleted(ref id) if id == &acct_id) {
+            initial_events += 1;
+        }
+    }
+    assert_eq!(
+        initial_events, 0,
+        "InitialSyncCompleted must not fire while first-sync INBOX hits Guard 2"
+    );
+
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("db");
+        let cursor: (Option<u32>, Option<u32>) = conn
+            .query_row(
+                "SELECT uidvalidity, last_synced_uid FROM folder_mappings \
+                 WHERE account_id = ?1 AND standard_folder = 'inbox'",
+                rusqlite::params![acct_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("inbox cursor");
+        assert_eq!(
+            cursor,
+            (None, None),
+            "Guard 2 must skip Step 4d cursor write on first-sync INBOX"
+        );
+        let init_flag: i64 = conn
+            .query_row(
+                "SELECT initial_sync_completed FROM accounts WHERE account_id = ?1",
+                rusqlite::params![acct_id.as_str()],
+                |r| r.get(0),
+            )
+            .expect("init flag");
+        assert_eq!(init_flag, 0);
+    }
+
+    // Clear Guard 2 and run the healthy sync: completes initial sync once with zero toasts.
+    imap.state.lock().unwrap().empty_search_all_folders.clear();
+    core.manual_sync(Some(acct_id.clone()))
+        .await
+        .expect("healthy manual sync");
+    let healthy_status = wait_status(&mut refresh_rx, &acct_id, |s| {
+        s.connectivity == SyncConnectivity::Online && s.initial_sync_completed
+    })
+    .await;
+    assert!(healthy_status.initial_sync_completed);
+    assert!(
+        recorder.take().is_empty(),
+        "healthy first sync after Guard 2 must not burst initial-mail toasts"
+    );
+    while let Ok(ev) = control_rx.try_recv() {
+        if matches!(ev, CoreEvent::InitialSyncCompleted(ref id) if id == &acct_id) {
+            initial_events += 1;
+        }
+    }
+    assert_eq!(
+        initial_events, 1,
+        "InitialSyncCompleted must fire exactly once on the healthy recovery cycle"
+    );
+
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("db");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .expect("msg count");
+        assert_eq!(count, 5, "all 5 initial INBOX messages ingested");
+    }
+
+    // Subsequent incremental Guard 2 preserves `initial_sync_completed = true` and existing rows.
+    imap.state
+        .lock()
+        .unwrap()
+        .empty_search_all_folders
+        .insert(String::from("INBOX"));
+    core.manual_sync(Some(acct_id.clone()))
+        .await
+        .expect("incremental guard2 sync");
+    let mut saw_syncing = false;
+    let inc_status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RefreshSignal::SyncStatusChanged(status)) = refresh_rx.recv().await
+                && status.account_id == acct_id
+            {
+                if status.connectivity == SyncConnectivity::Syncing {
+                    saw_syncing = true;
+                } else if saw_syncing {
+                    return status;
+                }
+            }
+        }
+    })
+    .await
+    .expect("incremental cycle");
+    assert!(
+        inc_status.initial_sync_completed,
+        "incremental Guard 2 must preserve initial_sync_completed = true"
+    );
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("db");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .expect("msg count after incremental guard2");
+        assert_eq!(count, 5, "incremental Guard 2 must preserve existing rows");
+        let cursor: (Option<u32>, Option<u32>) = conn
+            .query_row(
+                "SELECT uidvalidity, last_synced_uid FROM folder_mappings \
+                 WHERE account_id = ?1 AND standard_folder = 'inbox'",
+                rusqlite::params![acct_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("inbox cursor after incremental guard2");
+        assert_eq!(
+            cursor,
+            (Some(100), Some(5)),
+            "incremental Guard 2 must preserve existing INBOX cursor"
+        );
+    }
+
+    core.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Empty INBOX (`exists == 0`) still completes initial sync on the first cycle.
+    let (empty_root, empty_paths) = temp_paths("first-sync-empty-inbox");
+    let mut empty_folders = HashMap::new();
+    empty_folders.insert(String::from("INBOX"), mock_folder(100, None, Vec::new()));
+    let empty_imap = Arc::new(MockImapBackend::new(MockImapState {
+        folders: empty_folders,
+        supports_idle: false,
+        ..Default::default()
+    }));
+    let empty_core = CoreHandle::boot_with_ports_hook_and_timing(
+        empty_paths.clone(),
+        Arc::new(InMemoryCredentialStore::default()),
+        empty_imap as Arc<dyn ImapBackend>,
+        Arc::new(OkSmtpBackend),
+        Arc::new(NoopAccountRemovalHook),
+        SyncTimingConfig {
+            initial_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(40),
+            max_idle_cycle: Duration::from_secs(60),
+            poll_override: Some(Duration::from_secs(60)),
+        },
+    )
+    .await
+    .expect("boot empty core");
+    let mut empty_ctrl = empty_core
+        .take_control_receiver()
+        .await
+        .expect("take control");
+    let mut empty_refresh = empty_core.subscribe_refresh();
+    let empty_acct = empty_core
+        .add_account(sample_add_request())
+        .await
+        .expect("add empty account")
+        .account_id;
+    let empty_status = wait_status(&mut empty_refresh, &empty_acct, |s| {
+        s.connectivity == SyncConnectivity::Online && s.initial_sync_completed
+    })
+    .await;
+    assert!(empty_status.initial_sync_completed);
+    let mut empty_init_events = 0usize;
+    while let Ok(ev) = empty_ctrl.try_recv() {
+        if matches!(ev, CoreEvent::InitialSyncCompleted(ref id) if id == &empty_acct) {
+            empty_init_events += 1;
+        }
+    }
+    assert_eq!(
+        empty_init_events, 1,
+        "truly empty INBOX (exists == 0) must complete initial sync"
+    );
+
+    empty_core.shutdown().await.expect("shutdown empty");
+    let _ = std::fs::remove_dir_all(&empty_root);
+}

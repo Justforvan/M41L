@@ -236,6 +236,20 @@ async fn expunge_from_trash_keeps_durable_pending_ops_protects_sync_and_cascades
     assert_eq!(ops[2].op_type, "expunge");
     assert_eq!(ops[2].source_uid, Some(602));
 
+    let tombstone_count: i64 = store
+        .read_pool()
+        .read("check_no_tombstones_for_bound_expunge", |conn| {
+            conn.query_row("SELECT COUNT(*) FROM sent_expunge_tombstones", [], |r| {
+                r.get(0)
+            })
+        })
+        .await
+        .expect("count tombstones");
+    assert_eq!(
+        tombstone_count, 0,
+        "expunging bound Trash messages must not write sent_expunge_tombstones"
+    );
+
     // 4. Account deletion cascades and cleans all pending_ops rows.
     store
         .delete_account(&acct_id)

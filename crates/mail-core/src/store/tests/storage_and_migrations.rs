@@ -11,7 +11,8 @@ use crate::error::{CoreError, StorageErrorKind};
 use crate::store::{
     LATEST_SCHEMA_VERSION, MIGRATION_0001_INIT, MIGRATION_0002_MAILBOX_SYNC,
     MIGRATION_0003_PENDING_OPS, MIGRATION_0004_MESSAGES_FTS, MIGRATION_0005_LOCAL_DRAFTS,
-    MIGRATION_0006_OUTBOX_ITEMS, SqliteStore, apply_migrations, load_snapshot_sync,
+    MIGRATION_0006_OUTBOX_ITEMS, MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES, SqliteStore,
+    apply_migrations, load_snapshot_sync,
 };
 
 #[tokio::test]
@@ -61,6 +62,7 @@ async fn clean_v1_boot_sets_wal_pragmas_tables_and_default_settings() {
             "pending_ops",
             "remote_folders",
             "sender_identities",
+            "sent_expunge_tombstones",
             "threads",
         ]
     );
@@ -335,7 +337,7 @@ async fn v5_to_v6_adds_outbox_items_and_rebuilds_pending_ops() {
         })
         .await
         .expect("check v6 schema");
-    assert_eq!(version, 6);
+    assert_eq!(version, LATEST_SCHEMA_VERSION);
     assert!(outbox_columns.contains(&String::from("eml_blob_path")));
     assert!(outbox_columns.contains(&String::from("rfc_message_id")));
     assert!(pending_columns.contains(&String::from("outbox_id")));
@@ -467,6 +469,7 @@ async fn pre_migration_creates_backup_and_rolls_back_cleanly_on_failure() {
             MIGRATION_0004_MESSAGES_FTS,
             MIGRATION_0005_LOCAL_DRAFTS,
             MIGRATION_0006_OUTBOX_ITEMS,
+            MIGRATION_0007_SENT_EXPUNGE_TOMBSTONES,
         )
         .expect_err("broken SQL must fail");
         let _ = err;
@@ -1113,6 +1116,124 @@ async fn pre_migration_checkpoints_wal_frames_into_backup() {
         .expect("wal frame must have been checkpointed into m41.db.bak");
     assert_eq!(backed_up, "wal-frame-row");
     drop(bak_conn);
+
+    store.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v6_to_v7_adds_sent_expunge_tombstones_backup_cascade_and_rollback() {
+    let (root, paths) = temp_paths("v6-to-v7");
+    paths.ensure_protected_dirs().expect("dirs");
+
+    let acct = AccountId::new_v7();
+    {
+        let conn = SyncConnection::open(paths.db_path()).expect("open v6 db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        conn.execute_batch(MIGRATION_0001_INIT).expect("v1");
+        conn.execute_batch(MIGRATION_0002_MAILBOX_SYNC).expect("v2");
+        conn.execute_batch(MIGRATION_0003_PENDING_OPS).expect("v3");
+        conn.execute_batch(MIGRATION_0004_MESSAGES_FTS).expect("v4");
+        conn.execute_batch(MIGRATION_0005_LOCAL_DRAFTS).expect("v5");
+        conn.execute_batch(MIGRATION_0006_OUTBOX_ITEMS).expect("v6");
+        conn.execute_batch("PRAGMA user_version = 6;")
+            .expect("ver 6");
+        insert_test_account(&conn, acct.as_str()).expect("account");
+    }
+    let pre_bytes = std::fs::read(paths.db_path()).expect("read v6 bytes");
+
+    // Broken v7 SQL must roll back atomically without leaving partial objects or advancing user_version.
+    {
+        let mut conn = SyncConnection::open(paths.db_path()).expect("open for failed v7");
+        let _ = apply_migrations(
+            &mut conn,
+            100,
+            MIGRATION_0001_INIT,
+            MIGRATION_0002_MAILBOX_SYNC,
+            MIGRATION_0003_PENDING_OPS,
+            MIGRATION_0004_MESSAGES_FTS,
+            MIGRATION_0005_LOCAL_DRAFTS,
+            MIGRATION_0006_OUTBOX_ITEMS,
+            "CREATE TABLE partial_v7 (id INT); THIS IS INVALID SQL;",
+        )
+        .expect_err("broken v7 SQL must fail");
+        let ver: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("ver");
+        assert_eq!(ver, 6);
+        let partial: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'partial_v7'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check rollback");
+        assert_eq!(partial, 0);
+    }
+
+    let store = SqliteStore::open(paths.clone()).await.expect("migrate v7");
+    assert!(paths.db_backup_path().exists());
+    assert_eq!(
+        std::fs::read(paths.db_backup_path()).expect("read backup"),
+        pre_bytes
+    );
+
+    let (version, columns, indexes): (u32, Vec<String>, Vec<String>) = store
+        .read_pool()
+        .read("check_v7_schema", |conn| {
+            let ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            Ok((
+                ver,
+                table_columns(conn, "sent_expunge_tombstones")?,
+                table_indexes(conn, "sent_expunge_tombstones")?,
+            ))
+        })
+        .await
+        .expect("check v7 schema");
+    assert_eq!(version, 7);
+    assert_eq!(
+        columns,
+        vec!["account_id", "rfc_message_id_lower", "created_at_ms"]
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|name| name == "idx_sent_expunge_tombstones_created"),
+        "missing tombstone created index: {indexes:?}"
+    );
+
+    let acct_str = acct.as_str().to_owned();
+    store
+        .write_immediate("seed_tombstone", move |conn| {
+            conn.execute(
+                "INSERT INTO sent_expunge_tombstones (account_id, rfc_message_id_lower, created_at_ms) \
+                 VALUES (?1, 'expunged@example.test', 1234)",
+                rusqlite::params![acct_str],
+            )
+        })
+        .await
+        .expect("insert tombstone");
+
+    store
+        .write_immediate("delete_account", move |conn| {
+            conn.execute(
+                "DELETE FROM accounts WHERE account_id = ?1",
+                rusqlite::params![acct.as_str()],
+            )
+        })
+        .await
+        .expect("delete account");
+
+    let remaining: i64 = store
+        .read_pool()
+        .read("count_tombstones", |conn| {
+            conn.query_row("SELECT COUNT(*) FROM sent_expunge_tombstones", [], |r| {
+                r.get(0)
+            })
+        })
+        .await
+        .expect("count tombstones");
+    assert_eq!(remaining, 0, "account deletion must cascade tombstones");
 
     store.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&root);

@@ -10,12 +10,14 @@ use super::threading::{
     recompute_thread_aggregates_sync,
 };
 use super::{IngestOutcome, ThreadMergeRecord};
-use crate::domain::{AccountId, MessageId, OutboxId, StandardFolder};
+use crate::domain::{AccountId, MessageId, OutboxId, PendingOpType, StandardFolder};
 use crate::error::CoreError;
 use crate::store::SqliteStore;
 use crate::store::fts::{sanitize_fts_body, upsert_message_fts_sync};
 use crate::sync::ingest::{BodyState, ParsedMessage};
 use crate::sync::threading::resolve_thread_candidates;
+
+const SENT_EXPUNGE_TOMBSTONE_TTL_MS: i64 = 7 * 86_400_000;
 
 impl SqliteStore {
     /// Atomically ingests a batch of parsed IMAP messages into `threads`, `messages`,
@@ -34,6 +36,12 @@ impl SqliteStore {
 
         self.write_immediate_core("ingest_parsed_messages", move |conn| {
             let mut outcome = IngestOutcome::default();
+
+            conn.execute(
+                "DELETE FROM sent_expunge_tombstones WHERE created_at_ms < ?1",
+                rusqlite::params![now_ms.saturating_sub(SENT_EXPUNGE_TOMBSTONE_TTL_MS)],
+            )
+            .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
 
             let mut needed_rfc: HashSet<String> = HashSet::new();
             let mut needed_irt: HashSet<String> = HashSet::new();
@@ -98,8 +106,8 @@ impl SqliteStore {
                 )) = existing
                 {
                     // Idempotent update: refresh flags without duplicating rows.
-                    // Never overwrite flags if a future Story 2.3 pending_ops row exists for this message.
-                    let has_pending = has_pending_op_sync(conn, &existing_msg_id)
+                    // Never overwrite flags while non-append pending_ops exist for this message.
+                    let has_pending = has_pending_non_append_op_sync(conn, &acct_id, &existing_msg_id)
                         .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
                     if !has_pending {
                         conn.execute(
@@ -193,6 +201,59 @@ impl SqliteStore {
                     }
                     outcome.updated += 1;
                     continue;
+                }
+
+                // Suppress late-arriving Sent copies of expunged uid-less local Sent rows: consume
+                // the tombstone, skip insertion, and enqueue concrete remote move+expunge ops.
+                if msg.standard_folder == StandardFolder::Sent
+                    && let Some(norm_rfc) = msg
+                        .rfc_message_id
+                        .as_deref()
+                        .and_then(normalize_rfc_id_key)
+                {
+                    let consumed = conn
+                        .execute(
+                            "DELETE FROM sent_expunge_tombstones \
+                             WHERE account_id = ?1 AND rfc_message_id_lower = ?2",
+                            rusqlite::params![acct_id.as_str(), &norm_rfc],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                    if consumed > 0 {
+                        // Drop any stale orphaned NULL-coord disposal ops (e.g. deferred while Sent
+                        // was unselectable) before enqueuing concrete ops so we never double-queue.
+                        conn.execute(
+                            "DELETE FROM pending_ops \
+                             WHERE account_id = ?1 AND message_id IS NULL AND source_uid IS NULL \
+                               AND (source_remote_folder IS NULL OR source_remote_folder = ?2) \
+                               AND op_type IN ('move_to_trash', 'expunge') \
+                               AND LOWER(TRIM(rfc_message_id)) = ?3",
+                            rusqlite::params![acct_id.as_str(), msg.remote_folder_name, &norm_rfc],
+                        )
+                        .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                        if msg.attachments.iter().any(|att| att.blob_uuid.is_some()) {
+                            outcome.orphaned_parsed_ids.push(msg.message_id.clone());
+                        }
+                        for op_type in [PendingOpType::MoveToTrash, PendingOpType::Expunge] {
+                            conn.execute(
+                                "INSERT INTO pending_ops ( \
+                                    account_id, message_id, source_remote_folder, expected_uidvalidity, \
+                                    source_uid, rfc_message_id, op_type, payload, created_at_ms \
+                                 ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, '', ?7)",
+                                rusqlite::params![
+                                    acct_id.as_str(),
+                                    msg.remote_folder_name,
+                                    msg.uidvalidity,
+                                    msg.uid,
+                                    msg.rfc_message_id,
+                                    op_type.as_db_str(),
+                                    now_ms,
+                                ],
+                            )
+                            .map_err(|e| CoreError::from_rusqlite("ingest_parsed_messages", &e))?;
+                        }
+                        outcome.rebound_pending_ops = true;
+                        continue;
+                    }
                 }
 
                 // Header-only JWZ-lite thread lookup strictly within `acct_id`.
@@ -806,14 +867,18 @@ fn rebind_detached_message_sync(
         rusqlite::params![msg.uidvalidity, msg.uid, now_ms, &detached.message_id],
     )?;
     let mut rebound_pending_ops = false;
-    if has_pending_op_sync(conn, &detached.message_id)? {
+    if has_pending_non_append_op_sync(conn, acct_id, &detached.message_id)? {
         let updated = conn.execute(
-            "UPDATE pending_ops SET source_remote_folder = ?1, expected_uidvalidity = ?2, \
-             source_uid = ?3 WHERE message_id = ?4",
+            "UPDATE pending_ops \
+             SET source_remote_folder = ?1, expected_uidvalidity = ?2, source_uid = ?3 \
+             WHERE account_id = ?4 AND message_id = ?5 \
+               AND op_type != 'append_to_sent' AND source_uid IS NULL \
+               AND (source_remote_folder IS NULL OR source_remote_folder = ?1)",
             rusqlite::params![
                 msg.remote_folder_name,
                 msg.uidvalidity,
                 msg.uid,
+                acct_id.as_str(),
                 &detached.message_id,
             ],
         )?;
@@ -1064,27 +1129,6 @@ fn has_pending_non_append_op_sync(
          WHERE account_id = ?1 AND message_id = ?2 AND op_type != 'append_to_sent' \
          LIMIT 1",
         rusqlite::params![account_id.as_str(), message_id],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|opt| opt.is_some())
-}
-
-fn has_pending_op_sync(conn: &SyncConnection, message_id: &str) -> rusqlite::Result<bool> {
-    let has_pending_table: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_ops'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !has_pending_table {
-        return Ok(false);
-    }
-    conn.query_row(
-        "SELECT 1 FROM pending_ops WHERE message_id = ?1 LIMIT 1",
-        rusqlite::params![message_id],
         |_| Ok(()),
     )
     .optional()

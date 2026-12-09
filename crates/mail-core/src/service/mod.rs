@@ -315,7 +315,7 @@ impl CoreHandle {
         }
         self.ensure_not_fenced(account_id)?;
 
-        let (outcome, expunged_message_ids) = {
+        let (outcome, expunged_message_ids, cancelled_outbox_ids) = {
             let guard = self.store.lock().await;
             let Some(store) = guard.as_ref() else {
                 return Err(CoreError::Runtime {
@@ -324,11 +324,16 @@ impl CoreHandle {
                 });
             };
             store
-                .apply_thread_triage(account_id, thread_id, active_folder, action)
+                .apply_thread_triage_with_outbox_cleanup(
+                    account_id,
+                    thread_id,
+                    active_folder,
+                    action,
+                )
                 .await?
         };
 
-        if !expunged_message_ids.is_empty() {
+        if !expunged_message_ids.is_empty() || !cancelled_outbox_ids.is_empty() {
             let paths = self.paths.clone();
             let acct_id = account_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -340,6 +345,17 @@ impl CoreHandle {
                             message_id = %message_id,
                             error = %err,
                             "expunge_blob_cleanup_failed"
+                        );
+                    }
+                }
+                for outbox_id in cancelled_outbox_ids {
+                    if let Err(err) = paths.purge_outbox_blobs(&acct_id, &outbox_id) {
+                        tracing::warn!(
+                            target: "mail_core::triage",
+                            account_id = %acct_id,
+                            outbox_id = %outbox_id,
+                            error = %err,
+                            "expunge_outbox_blob_cleanup_failed"
                         );
                     }
                 }

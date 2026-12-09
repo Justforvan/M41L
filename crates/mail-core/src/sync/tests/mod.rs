@@ -95,6 +95,8 @@ struct MockImapState {
     empty_search_all_folders: HashSet<String>,
     /// Folder names for which `EXAMINE`/`SELECT` fails with `folder_not_found`.
     fail_select_folders: HashSet<String>,
+    /// Remaining count of `EXAMINE`/`SELECT` failures per folder name (case-insensitive).
+    fail_next_selects: HashMap<String, usize>,
 }
 
 impl MockImapState {
@@ -207,6 +209,20 @@ impl MockImapSession {
     fn select_inner(&mut self, name: &str, verb: &str) -> Result<SelectedMailbox, CoreError> {
         let mut g = self.state.lock().unwrap();
         g.ops_log.push(format!("{verb} {name}"));
+        if let Some(remaining) = g
+            .fail_next_selects
+            .iter_mut()
+            .find(|(f, _)| f.eq_ignore_ascii_case(name))
+            .map(|(_, count)| count)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return Err(CoreError::ConnectionFailed {
+                host: String::from("mock.imap"),
+                port: 993,
+                reason: "folder_not_found",
+            });
+        }
         if g.fail_select_folders
             .iter()
             .any(|f| f.eq_ignore_ascii_case(name))

@@ -196,7 +196,18 @@ pub(super) async fn execute_sync_cycle(
             .then_some(notification_gate);
         let all_uids = session.uid_search_all().await?;
         let guard2_triggered = all_uids.is_empty() && selected.exists > 0;
-        if uidvalidity_changed && !guard2_triggered {
+        if guard2_triggered {
+            tracing::warn!(
+                target: "mail_core::sync",
+                account_id = %ctx.account_id,
+                folder = cursor.standard_folder.as_db_str(),
+                exists = selected.exists,
+                "sync_guard2_empty_search_skipped"
+            );
+            any_folder_skipped = true;
+            continue;
+        }
+        if uidvalidity_changed {
             let deleted = {
                 let guard = ctx.store.lock().await;
                 match guard.as_ref() {
@@ -370,19 +381,13 @@ pub(super) async fn execute_sync_cycle(
 
         // 4c. Defer UIDVALIDITY-reset detached purge and cursor update to Step 4e so later
         //     folders ingest remote moves into the detached thread before cleanup.
-        if guard2_triggered {
-            any_folder_skipped = true;
-        }
-
         if uidvalidity_changed {
-            if !guard2_triggered {
-                reset_targets.push((
-                    cursor.standard_folder,
-                    cursor.remote_folder_name.clone(),
-                    selected.uidvalidity,
-                    max_seen_uid,
-                ));
-            }
+            reset_targets.push((
+                cursor.standard_folder,
+                cursor.remote_folder_name.clone(),
+                selected.uidvalidity,
+                max_seen_uid,
+            ));
         } else {
             // 4d. Persist non-reset folder cursor.
             let guard = ctx.store.lock().await;
@@ -397,13 +402,11 @@ pub(super) async fn execute_sync_cycle(
                     )
                     .await?;
             }
-            if !guard2_triggered {
-                prune_targets.push((
-                    cursor.remote_folder_name.clone(),
-                    selected.uidvalidity,
-                    all_uids.into_iter().collect(),
-                ));
-            }
+            prune_targets.push((
+                cursor.remote_folder_name.clone(),
+                selected.uidvalidity,
+                all_uids.into_iter().collect(),
+            ));
         }
         if cursor.standard_folder == crate::domain::StandardFolder::Inbox {
             inbox_synced = true;

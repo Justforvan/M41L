@@ -227,25 +227,73 @@ async fn replay_one(
         return replay_append_to_sent(ctx, session, cursors, op, drain).await;
     }
 
-    let (Some(source), Some(expected_uidvalidity), Some(uid)) = (
+    let (source, expected_uidvalidity, uid) = match (
         op.source_remote_folder.as_deref(),
         op.expected_uidvalidity,
         op.source_uid,
-    ) else {
-        if op.message_id.is_some()
-            && op
-                .rfc_message_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            && op.source_uid.is_none()
-            && (op.source_remote_folder.is_some() || op.expected_uidvalidity.is_none())
-        {
-            log_op(ctx, op, "deferred_awaiting_rebind");
-            return Ok(());
+    ) {
+        (Some(source), Some(expected_uidvalidity), Some(uid)) => {
+            (source.to_owned(), expected_uidvalidity, uid)
         }
-        return cancel(ctx, op, drain, "cancelled_missing_coordinates").await;
+        (None, None, None)
+            if op.message_id.is_none()
+                && matches!(
+                    op.op_type,
+                    PendingOpType::MoveToTrash | PendingOpType::Expunge
+                )
+                && op
+                    .rfc_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()) =>
+        {
+            let Some(sent_folder) = cursors
+                .iter()
+                .find(|c| c.standard_folder == StandardFolder::Sent)
+                .map(|c| c.remote_folder_name.as_str())
+            else {
+                return cancel(ctx, op, drain, "cancelled_missing_coordinates").await;
+            };
+            match resolve_dest_uid(ctx, session, sent_folder, op, drain).await? {
+                Some((uv, ResolvedDestUid::Unbound(uid) | ResolvedDestUid::AlreadyBound(uid))) => {
+                    let rfc_id = op.rfc_message_id.as_deref().unwrap_or_default();
+                    let canonical_sent = with_store!(ctx, "replay_bind_orphaned_sent", |store| {
+                        store.bind_orphaned_sent_expunge_ops(
+                            &ctx.account_id,
+                            sent_folder,
+                            uv,
+                            uid,
+                            rfc_id,
+                        )
+                    })?;
+                    (canonical_sent, uv, uid)
+                }
+                Some((_, ResolvedDestUid::Unresolved)) => {
+                    return cancel(ctx, op, drain, "cancelled_missing_coordinates").await;
+                }
+                None => {
+                    log_op(ctx, op, "deferred_sent_unselectable");
+                    return Ok(());
+                }
+            }
+        }
+        _ => {
+            if op.message_id.is_some()
+                && op
+                    .rfc_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                && op.source_uid.is_none()
+                && (op.source_remote_folder.is_some() || op.expected_uidvalidity.is_none())
+            {
+                log_op(ctx, op, "deferred_awaiting_rebind");
+                return Ok(());
+            }
+            return cancel(ctx, op, drain, "cancelled_missing_coordinates").await;
+        }
     };
+    let source = source.as_str();
 
     let server_uidvalidity = match &drain.selected {
         Some((name, uv)) if name == source => *uv,

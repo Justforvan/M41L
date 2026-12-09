@@ -47,7 +47,7 @@ pub struct ConfirmMoveOutcome {
     pub pruned: Option<MessageId>,
     /// True when an op with `op_seq < current` was retargeted onto concrete destination coordinates.
     pub rebound_earlier_ops: bool,
-    /// Populated when a cross-thread collapse emptied and deleted `loser.thread_id`.
+    /// Populated when a cross-thread collapse merged two distinct threads.
     pub merged_thread: Option<ThreadMergeRecord>,
 }
 
@@ -555,6 +555,42 @@ impl SqliteStore {
         })
         .await
     }
+
+    /// Binds orphaned (`message_id IS NULL`, `NULL`-coord) `move_to_trash`/`expunge` ops for
+    /// `(account_id, LOWER(TRIM(rfc_message_id)))` to concrete Sent coordinates and clears the
+    /// matching `sent_expunge_tombstones` row in one transaction.
+    pub(crate) async fn bind_orphaned_sent_expunge_ops(
+        &self,
+        account_id: &AccountId,
+        remote_folder: &str,
+        uidvalidity: u32,
+        uid: u32,
+        rfc_message_id: &str,
+    ) -> Result<String, CoreError> {
+        let acct = account_id.clone();
+        let canonical_folder = canonical_remote_folder_name(remote_folder);
+        let rfc_lower = rfc_message_id.trim().to_ascii_lowercase();
+        self.write_immediate("bind_orphaned_sent_expunge_ops", move |conn| {
+            conn.execute(
+                "UPDATE pending_ops \
+                 SET source_remote_folder = ?1, expected_uidvalidity = ?2, source_uid = ?3 \
+                 WHERE account_id = ?4 \
+                   AND message_id IS NULL \
+                   AND source_uid IS NULL \
+                   AND (source_remote_folder IS NULL OR source_remote_folder = ?1) \
+                   AND op_type IN ('move_to_trash', 'expunge') \
+                   AND LOWER(TRIM(rfc_message_id)) = ?5",
+                params![canonical_folder, uidvalidity, uid, acct.as_str(), rfc_lower],
+            )?;
+            conn.execute(
+                "DELETE FROM sent_expunge_tombstones \
+                 WHERE account_id = ?1 AND rfc_message_id_lower = ?2",
+                params![acct.as_str(), rfc_lower],
+            )?;
+            Ok(canonical_folder)
+        })
+        .await
+    }
 }
 
 pub(super) struct CollapseRow {
@@ -842,58 +878,78 @@ pub(super) fn collapse_moved_duplicate_sync(
     )?;
 
     let mut merged_thread = None;
-    if loser.thread_id != keeper.thread_id {
+    let surviving_tid: &str = if loser.thread_id != keeper.thread_id {
         let loser_remaining: i64 = conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
             params![loser.thread_id],
             |row| row.get(0),
         )?;
-        if loser_remaining == 0 {
-            let quick_replies: Vec<(String, i64)> = {
-                let mut stmt = conn.prepare(
-                    "SELECT draft_id, updated_at_ms FROM local_drafts \
-                     WHERE account_id = ?1 AND thread_id IN (?2, ?3) \
-                       AND draft_kind = 'QuickReply' \
-                     ORDER BY updated_at_ms ASC, draft_id ASC",
+        let keeper_remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+            params![keeper.thread_id],
+            |row| row.get(0),
+        )?;
+        let (surviving, absorbed) = if loser_remaining == 0 {
+            (keeper.thread_id.as_str(), loser.thread_id.as_str())
+        } else if keeper_remaining == 1 {
+            (loser.thread_id.as_str(), keeper.thread_id.as_str())
+        } else if keeper.thread_id <= loser.thread_id {
+            (keeper.thread_id.as_str(), loser.thread_id.as_str())
+        } else {
+            (loser.thread_id.as_str(), keeper.thread_id.as_str())
+        };
+
+        conn.execute(
+            "UPDATE messages SET thread_id = ?1, updated_at_ms = ?2 \
+             WHERE thread_id = ?3 AND account_id = ?4",
+            params![surviving, now_ms, absorbed, account_id.as_str()],
+        )?;
+
+        let quick_replies: Vec<(String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT draft_id, updated_at_ms FROM local_drafts \
+                 WHERE account_id = ?1 AND thread_id IN (?2, ?3) \
+                   AND draft_kind = 'QuickReply' \
+                 ORDER BY updated_at_ms ASC, draft_id ASC",
+            )?;
+            stmt.query_map(params![account_id.as_str(), surviving, absorbed], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        if quick_replies.len() > 1 {
+            for (draft_id, _) in &quick_replies[..quick_replies.len() - 1] {
+                conn.execute(
+                    "UPDATE local_drafts SET draft_kind = 'Composer' WHERE draft_id = ?1",
+                    params![draft_id],
                 )?;
-                stmt.query_map(
-                    params![account_id.as_str(), keeper.thread_id, loser.thread_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?
-                .collect::<rusqlite::Result<_>>()?
-            };
-            if quick_replies.len() > 1 {
-                for (draft_id, _) in &quick_replies[..quick_replies.len() - 1] {
-                    conn.execute(
-                        "UPDATE local_drafts SET draft_kind = 'Composer' WHERE draft_id = ?1",
-                        params![draft_id],
-                    )?;
-                }
-            }
-            conn.execute(
-                "UPDATE local_drafts SET thread_id = ?1 \
-                 WHERE thread_id = ?2 AND account_id = ?3",
-                params![keeper.thread_id, loser.thread_id, account_id.as_str()],
-            )?;
-            conn.execute(
-                "UPDATE outbox_items SET thread_id = ?1 \
-                 WHERE thread_id = ?2 AND account_id = ?3",
-                params![keeper.thread_id, loser.thread_id, account_id.as_str()],
-            )?;
-            if let (Ok(surviving_thread_id), Ok(loser_tid)) = (
-                ThreadId::parse(&keeper.thread_id),
-                ThreadId::parse(&loser.thread_id),
-            ) {
-                merged_thread = Some(ThreadMergeRecord {
-                    account_id: account_id.clone(),
-                    surviving_thread_id,
-                    merged_thread_ids: vec![loser_tid],
-                });
             }
         }
-        recompute_thread_aggregates_sync(conn, &loser.thread_id, now_ms)?;
-    }
-    recompute_thread_aggregates_sync(conn, &keeper.thread_id, now_ms)?;
+        conn.execute(
+            "UPDATE local_drafts SET thread_id = ?1 \
+             WHERE thread_id = ?2 AND account_id = ?3",
+            params![surviving, absorbed, account_id.as_str()],
+        )?;
+        conn.execute(
+            "UPDATE outbox_items SET thread_id = ?1 \
+             WHERE thread_id = ?2 AND account_id = ?3",
+            params![surviving, absorbed, account_id.as_str()],
+        )?;
+        recompute_thread_aggregates_sync(conn, absorbed, now_ms)?;
+        if let (Ok(surviving_thread_id), Ok(absorbed_tid)) =
+            (ThreadId::parse(surviving), ThreadId::parse(absorbed))
+        {
+            merged_thread = Some(ThreadMergeRecord {
+                account_id: account_id.clone(),
+                surviving_thread_id,
+                merged_thread_ids: vec![absorbed_tid],
+            });
+        }
+        surviving
+    } else {
+        keeper.thread_id.as_str()
+    };
+    recompute_thread_aggregates_sync(conn, surviving_tid, now_ms)?;
 
     Ok(ConfirmMoveOutcome {
         resolved: true,
