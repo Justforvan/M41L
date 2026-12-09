@@ -10,9 +10,21 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # Defer breaking 0.x API migrations until after v1.0.0.
+      - dependency-name: "windows"
+        versions:
+          - ">= 0.63.0"
+      - dependency-name: "html5ever"
+        versions:
+          - ">= 0.40.0"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 3
+    groups:
+      github-actions:
+        patterns:
+          - "*"
