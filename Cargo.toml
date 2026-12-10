@@ -27,7 +27,7 @@ iced_selection = "0.5.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 jiff = "1.0.3"
 keyring-core = "1.1.0"
-lettre = { version = "0.11.24", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier", "builder", "smtp-transport", "pool", "hostname"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier", "builder", "smtp-transport", "pool", "hostname"] }
 mail-parser = "1.0.2"
 open = "5.4.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream", "http2"] }
