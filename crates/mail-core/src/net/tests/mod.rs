@@ -40,6 +40,8 @@ const TEST_SELF_SIGNED_KEY_PKCS8_DER: &[u8] = &[
 ];
 
 fn test_tls_acceptor() -> TlsAcceptor {
+    // deny.toml bans aws-lc-rs to keep static-CRT Windows builds toolchain-free.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = CertificateDer::from(TEST_SELF_SIGNED_CERT_DER.to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -55,6 +57,8 @@ fn test_tls_acceptor() -> TlsAcceptor {
 }
 
 fn test_trusted_client_config() -> Arc<rustls::ClientConfig> {
+    // deny.toml bans aws-lc-rs to keep static-CRT Windows builds toolchain-free.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots

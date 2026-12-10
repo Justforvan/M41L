@@ -100,7 +100,8 @@ fn main() -> iced::Result {
     let toast_activated = notifications::is_toast_activated_args(&cli_args);
     let launch_intent = ipc::launch_intent_from_args(cli_args);
 
-    // Install ring as the sole rustls crypto provider before any TLS or async work.
+    // Install ring as the sole rustls crypto provider (deny.toml bans aws-lc-rs).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Redact any early boot panics before opening m41-mail.log (upgraded inside init_logging).

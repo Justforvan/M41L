@@ -283,6 +283,8 @@ pub struct SmtpFailure {
 
 /// Builds a strict TLS 1.2+ `rustls` client configuration using `ring` and the Windows OS cert store.
 pub fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, CoreError> {
+    // deny.toml bans aws-lc-rs to keep static-CRT Windows builds toolchain-free.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
